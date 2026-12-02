@@ -2,7 +2,7 @@
 
 This guide deploys the service in your Cloudflare account and gives your repository its own cache endpoint. You can bind any **public repository on GitHub.com**. Setup reads its default branch and permits uploads from GitHub Actions `push` jobs on that branch. You can also [allow pull request uploads](#allow-pull-request-uploads), with the risk described there. All cache reads are public. Private repositories and other Git providers are not supported.
 
-**Current status:** the server and operator CLI work in this source tree. The `vp run` remote-cache client adapter is not implemented here. You can deploy and verify the HTTP service now. Automatic task uploads and reuse require a compatible client; the proposed Vite+ settings are described separately below.
+**Status:** Experimental. This repository provides the Cloudflare remote cache server and operator CLI for Vite+ (`vp run`), which supports remote caching for sharing task outputs across CI runs. See the [Vite+ Remote Caching guide](https://viteplus.dev/guide/remote-caching) for full client setup details.
 
 ## Quick start: Deploy to Cloudflare
 
@@ -44,7 +44,7 @@ Use the following steps for direct deployment or custom domains. If you already 
 
 ## 1. Prepare the deployment checkout
 
-Clone this repository. Install Node.js 22.12 or newer and the pnpm version in `package.json`. From the repository root, run:
+Clone this repository. Install Node.js 22.18 or newer (`^22.18.0 || ^24.11.0 || >=26.0.0`) and the pnpm version in `package.json`. From the repository root, run:
 
 ```sh
 pnpm install --frozen-lockfile
@@ -167,38 +167,39 @@ An empty cache also returns `404` for a valid lookup until an authorized client 
 
 ## 5. Connect your application build
 
-A compatible client needs two settings: the complete namespace endpoint and whether it can upload. Developer machines and PR jobs can read without credentials. For uploads, the job must run in the bound public repository on a `push` to its registered default branch. Grant that job `id-token: write`; GitHub documents this [OIDC permission and custom audiences](https://docs.github.com/en/actions/reference/security/oidc).
+`vp run` needs the complete namespace endpoint and a remote cache mode (`off`, `read`, or `read-write`). Pull request and other read-only CI jobs can read without credentials. For uploads, the job must run in the bound public repository on a `push` to its registered default branch. Grant that job `id-token: write`; GitHub documents this [OIDC permission and custom audiences](https://docs.github.com/en/actions/reference/security/oidc).
 
-The client requests a GitHub OIDC token whose audience is the endpoint, then sends the token as `Authorization: Bearer <token>` to `/store`. `GITHUB_TOKEN`, personal access tokens, and Cloudflare API tokens are not accepted as cache upload credentials. Tag and `workflow_dispatch` tokens cannot upload. PR tokens cannot upload unless the namespace [allows pull request uploads](#allow-pull-request-uploads). A default branch named `master` works when that is the branch saved by setup.
+`vp run` requests a GitHub OIDC token whose audience is the endpoint (without a trailing slash), then sends the token as `Authorization: Bearer <token>` to `/store`. `GITHUB_TOKEN`, personal access tokens, and Cloudflare API tokens are not accepted as cache upload credentials. Tag and `workflow_dispatch` tokens cannot upload. PR tokens cannot upload unless the namespace [allows pull request uploads](#allow-pull-request-uploads). A default branch named `master` works when that is the branch saved by setup.
 
-### Proposed Vite+ configuration — client implementation required
+### Vite+ configuration
 
-The following examples describe the [RFC's client configuration](../rfcs/0001-remote-cache.md#client-configuration-and-remote-cache-modes). They do **not** enable remote caching in the client code currently in this repository.
-
-Once a compatible `vp run` client implements that contract, merge this setting into your application's `vite.config.ts`:
+Add `run.cache.remote.url` to your workspace root's `vite.config.ts`:
 
 ```ts
-export default {
+import { defineConfig } from 'vite-plus';
+
+export default defineConfig({
   run: {
-    remoteCache: {
-      url: 'https://acme-build-cache.my-team.workers.dev/projects/web-app',
+    cache: {
+      remote: {
+        url: 'https://acme-build-cache.my-team.workers.dev/projects/web-app',
+      },
     },
   },
-};
+});
 ```
 
-The proposed default is public reads when an endpoint is configured. `VP_REMOTE_CACHE_URL` overrides the endpoint. To enable uploads, add these settings to the existing build job that runs only on default-branch pushes:
+With an endpoint configured, `vp run` defaults to `read` mode (downloading hits without uploading). `VP_REMOTE_CACHE_URL` overrides `run.cache.remote.url` (or can be set in CI instead of putting `url` in `vite.config.ts`). To enable uploads, add these settings to the build job that runs on default-branch pushes:
 
 ```yaml
 permissions:
   contents: read
   id-token: write
 env:
-  VP_REMOTE_CACHE_URL: https://acme-build-cache.my-team.workers.dev/projects/web-app
   VP_REMOTE_CACHE: read-write
 ```
 
-Keep the job's checkout, dependency installation, and `vp run` build steps. For PR builds, use `VP_REMOTE_CACHE: read` and omit `id-token: write`, unless the namespace [allows pull request uploads](#allow-pull-request-uploads). The RFC also proposes `VP_REMOTE_CACHE: off` to disable remote caching. The URL is public and can be stored as a GitHub repository variable. No Cloudflare secrets or GitHub environment are required for application cache access.
+Keep the job's checkout, Vite+ setup, dependency installation, and `vp run` build steps. For PR builds, keep `VP_REMOTE_CACHE: read` (the default when an endpoint is configured) and omit `id-token: write`, unless the namespace [allows pull request uploads](#allow-pull-request-uploads). Use `VP_REMOTE_CACHE=off` or `--remote-cache off` to disable remote caching. The URL is public and can also be stored as a GitHub repository variable (`VP_REMOTE_CACHE_URL`). No Cloudflare secrets or GitHub environment are required for application cache access. See the [Vite+ Remote Caching guide](https://viteplus.dev/guide/remote-caching) for custom headers, per-task opt-out (`cache: { remote: false }`), and verification steps.
 
 ## Add or update repository bindings
 
@@ -243,14 +244,14 @@ Fork PR runs carry your repository's IDs, so the server cannot tell them from sa
 
 ## Troubleshooting
 
-| Symptom                               | Check                                                                                                |
-| ------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| Setup cannot find the repository      | `--repo` must be an existing public GitHub.com `owner/repository`                                    |
-| Cloudflare API returns `403`          | Token permissions, account scope, and R2 activation                                                  |
-| Namespace requests return `404`       | Exact endpoint, namespace, and scope/deployment switches; fetch misses are also `404`                |
-| `/store` returns `401`                | Missing, invalid, or expired GitHub OIDC token                                                       |
-| `/store` returns `403`                | Token audience, repository/owner IDs, registered branch, `push` event or PR opt-in, and write switch |
-| `/store` returns `503`                | Quotas, concurrent uploads, storage availability, and policy changes; inspect `pnpm operator status` |
-| `vp run` does not contact the service | This source tree has no remote-cache client adapter; the RFC settings alone cannot add it            |
+| Symptom                               | Check                                                                                                                                                                                                                                          |
+| ------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Setup cannot find the repository      | `--repo` must be an existing public GitHub.com `owner/repository`                                                                                                                                                                              |
+| Cloudflare API returns `403`          | Token permissions, account scope, and R2 activation                                                                                                                                                                                            |
+| Namespace requests return `404`       | Exact endpoint, namespace, and scope/deployment switches; fetch misses are also `404`                                                                                                                                                          |
+| `/store` returns `401`                | Missing, invalid, or expired GitHub OIDC token                                                                                                                                                                                                 |
+| `/store` returns `403`                | Token audience, repository/owner IDs, registered branch, `push` event or PR opt-in, and write switch                                                                                                                                           |
+| `/store` returns `503`                | Quotas, concurrent uploads, storage availability, and policy changes; inspect `pnpm operator status`                                                                                                                                           |
+| `vp run` does not contact the service | Check `run.cache.remote.url` (workspace root) or `VP_REMOTE_CACHE_URL`, confirm mode is not `off` (`VP_REMOTE_CACHE` / `--remote-cache`), verify the task is cacheable and not `cache: { remote: false }`, and inspect `vp run --last-details` |
 
 The `REMOTE_CACHE_*` variables in this project's staging workflow configure its own test deployment. They are not application-client settings. Use the dedicated resources and namespace you created above for your repository.
