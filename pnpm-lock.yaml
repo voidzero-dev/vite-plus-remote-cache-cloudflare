@@ -189,7 +189,6 @@ catalogs:
 
 overrides:
   vite@*: npm:@voidzero-dev/vite-plus-core@8.4.0
-  vitest@*: 5.1.2
 
 importers:
 
@@ -326,7 +325,7 @@ packages:
   '@cloudflare/workers-utils@0.61.0':
     resolution: {integrity: sha512-xJaWBTrLAn/umnvegxIrGemY8wUnKQecmHlPKOcvOHMiLrpKklipTK1XbOk2Qzivpx5yZsiDIjAv9uU8TTIJ6Q==}
     peerDependencies:
-      vitest: 5.1.2
+      vitest: ^4.1.0 || ^5.0.0
     peerDependenciesMeta:
       vitest:
         optional: true
