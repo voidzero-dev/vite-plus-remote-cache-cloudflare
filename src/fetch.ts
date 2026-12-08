@@ -1,9 +1,9 @@
-import { cborResponse, cborString, decodeEnvelope, header } from './cbor.ts';
-import { selectEntries } from './database.ts';
+import { cborResponse, cborString, decodeEnvelope, header, type FetchRequest } from './cbor.ts';
+import { getScope, selectEntries } from './database.ts';
 import { badRequest, HttpError, unavailable } from './errors.ts';
 import type { Limits } from './limits.ts';
 import { parameters } from './multipart.ts';
-import type { Observations } from './observations.ts';
+import { timedR2, type Observations } from './observations.ts';
 import { contentLength, Deadline, readBody } from './streams.ts';
 
 export async function fetchMetadata(
@@ -15,12 +15,18 @@ export async function fetchMetadata(
   deadline: Deadline,
   stats: Observations,
 ): Promise<{ kind: 'exact' | 'fallback'; response: Response }> {
-  if (parameters(request.headers.get('Content-Type') ?? '').type !== 'application/cbor')
-    badRequest();
-  contentLength(request, limits.fetch);
-  const body = await readBody(request.body, limits.fetch, deadline);
-  stats.request_bytes = body.length;
-  const data = decodeEnvelope(body, false, limits);
+  let data: FetchRequest;
+  try {
+    if (parameters(request.headers.get('Content-Type') ?? '').type !== 'application/cbor')
+      badRequest();
+    contentLength(request, limits.fetch);
+    const body = await readBody(request.body, limits.fetch, deadline);
+    stats.request_bytes = body.length;
+    data = decodeEnvelope(body, false, limits);
+  } catch (error) {
+    await deadline.run(getScope(env.INDEX, scope, stats));
+    throw error;
+  }
   const selected = await deadline.run(
     selectEntries(env.INDEX, scope, data.key, data.secondary_key, stats),
   );
@@ -30,9 +36,12 @@ export async function fetchMetadata(
     return { kind: 'fallback', response: cborResponse({ kind: 'fallback', key: selected.key }) };
 
   const { entries } = selected;
-  stats.r2_operations += entries.length;
   const settled = await deadline
-    .run(Promise.allSettled(entries.map((entry) => env.ARTIFACTS.get(entry.value_object))))
+    .run(
+      Promise.allSettled(
+        entries.map((entry) => timedR2(env.ARTIFACTS.get(entry.value_object), stats)),
+      ),
+    )
     .catch(() => unavailable());
   const objects = settled.map((result) => (result.status === 'fulfilled' ? result.value : null));
   // Check every value before responding, so a missing, failed, or resized object is still a 503.
