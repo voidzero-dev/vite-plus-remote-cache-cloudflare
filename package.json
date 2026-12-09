@@ -26,7 +26,7 @@
     "cborg": "7.0.0",
     "esbuild": "0.28.2",
     "jsonc-parser": "3.3.1",
-    "miniflare": "5.20260911.0-alpha",
+    "miniflare": "5.20261207.1",
     "tsx": "4.23.15",
     "typescript": "7.0.2",
     "vite-plus": "catalog:",
