@@ -79,6 +79,68 @@ test('Workers D1/R2: exact/fallback, appended entries, empty blobs, namespace is
   }
 });
 
+test('an invalid fetch answers 400, or 404 when its namespace is disabled', async () => {
+  const h = await harness();
+  try {
+    const invalid = async () => [
+      (
+        await h.mf.dispatchFetch(`${endpoint}/fetch`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/cbor' },
+          body: new Uint8Array(),
+        })
+      ).status,
+      (
+        await h.mf.dispatchFetch(`${endpoint}/fetch`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'text/plain' },
+          body: 'x',
+        })
+      ).status,
+    ];
+    assert.deepEqual(await invalid(), [400, 400]);
+    await h.db.prepare("UPDATE scopes SET enabled = 0 WHERE scope_id = 'test'").run();
+    assert.deepEqual(await invalid(), [404, 404]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('responses carry Server-Timing with total, d1, and r2 durations', async () => {
+  const h = await harness();
+  try {
+    assert.equal((await h.store(bytes('A'), bytes('S'), bytes('V'))).status, 200);
+    const hit = await h.fetch(bytes('A'), bytes('S'));
+    assert.equal(hit.status, 200);
+    const invalid = await h.mf.dispatchFetch(`${endpoint}/fetch`, { method: 'POST' });
+    assert.equal(invalid.status, 400);
+    for (const response of [hit, invalid])
+      assert.match(
+        response.headers.get('Server-Timing') ?? '',
+        /^total;dur=\d+, d1;dur=\d+, r2;dur=\d+$/,
+      );
+  } finally {
+    await h.close();
+  }
+});
+
+test('a failed D1 read answers 503 unavailable', async () => {
+  const h = await harness();
+  try {
+    for (const table of ['associations', 'entries', 'generations'])
+      await h.db.prepare(`DROP TABLE ${table}`).run();
+    for (const response of [
+      await h.fetch(bytes('A'), bytes('S')),
+      await h.mf.dispatchFetch(`${endpoint}/blob/00000000-0000-0000-0000-000000000000`),
+    ]) {
+      assert.equal(response.status, 503);
+      assert.equal(await response.text(), 'Service unavailable (unavailable)');
+    }
+  } finally {
+    await h.close();
+  }
+});
+
 test('a key keeps its newest entries_per_key entries and counts as one entry', async () => {
   const h = await harness();
   try {

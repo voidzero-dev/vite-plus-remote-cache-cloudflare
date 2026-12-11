@@ -6,7 +6,7 @@ import { limitsFrom } from './limits.ts';
 import { store } from './store.ts';
 import { Deadline } from './streams.ts';
 import { Admission } from './admission.ts';
-import { Observations } from './observations.ts';
+import { Observations, timedR2 } from './observations.ts';
 
 const keys = githubKeys();
 const admission = new Admission();
@@ -49,8 +49,8 @@ export default {
       if (!known || url.search || request.method !== (operation === 'blob' ? 'GET' : 'POST'))
         throw new HttpError(404, 'unknown_route');
       release = await admission.acquire(operation === 'store', deadline.abortSignal);
-      const scope = await deadline.run(getScope(env.INDEX, scopeId, stats));
       if (operation === 'store') {
+        const scope = await deadline.run(getScope(env.INDEX, scopeId, stats));
         identity = await deadline.run(authorize(request, scope, keys));
         response = await store(request, env, ctx, scope, identity, limits, deadline, stats);
         outcome = 'stored';
@@ -61,9 +61,8 @@ export default {
       } else {
         const selected = await deadline.run(selectBlob(env.INDEX, scopeId, route[3]!, stats));
         if (!selected) throw new HttpError(404, 'blob_missing');
-        stats.r2_operations++;
         const object = await deadline
-          .run(env.ARTIFACTS.get(selected.blob_object))
+          .run(timedR2(env.ARTIFACTS.get(selected.blob_object), stats))
           .catch(() => unavailable());
         if (!object) throw new HttpError(404, 'blob_missing');
         if (object.size !== selected.blob_size) unavailable();
@@ -85,6 +84,10 @@ export default {
     }
     response.headers.set('X-Request-Id', id);
     response.headers.set('X-Remote-Cache-Deployment', env.DEPLOYMENT_ID ?? 'local');
+    response.headers.set(
+      'Server-Timing',
+      `total;dur=${Date.now() - started}, d1;dur=${stats.d1_ms}, r2;dur=${stats.r2_ms}`,
+    );
     const sample = Math.min(1, Math.max(0, Number(env.LOG_SAMPLE_RATE) || 0));
     // Fixed sampling bounds error volume as well as successful request volume.
     if (Math.random() < sample)
