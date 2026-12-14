@@ -87,7 +87,6 @@ test('Workers D1/R2: stored and appended entries, empty blobs, namespace isolati
 test('a version 1 client reads protected entries, and its secondary key is ignored', async () => {
   const h = await harness();
   try {
-    await h.db.prepare("UPDATE scopes SET pull_requests = 1 WHERE scope_id = 'test'").run();
     const key = bytes('A'),
       secondary = bytes('S');
     // A version 1 client's store and fetch carry `secondary_key` and no partition.
@@ -268,7 +267,7 @@ test('signed GitHub policy denies forks, wrong owners, private repos, other even
   }
 });
 
-test('pull request tokens publish only to opted-in namespaces, whatever the base, under the head branch', async () => {
+test('pull request tokens publish under the head branch, whatever the base, unless the namespace turns them off', async () => {
   const h = await harness();
   const pr = pullRequest('renovate/vite-plus');
   const status = async (claims: Record<string, unknown>, scope = 'test') =>
@@ -279,13 +278,12 @@ test('pull request tokens publish only to opted-in namespaces, whatever the base
       })
     ).status;
   try {
-    assert.equal(await status(pr), 403);
-    await h.db.prepare("UPDATE scopes SET pull_requests = 1 WHERE scope_id = 'test'").run();
     assert.equal(await status(pr), 200);
     // A stacked pull request targets another pull request's branch.
     for (const base of ['feature', 'release/1.x', '', undefined])
       assert.equal(await status({ ...pr, base_ref: base }), 200, String(base));
-    // Namespaces without the opt-in keep the push policy.
+    // A namespace that turned pull request uploads off keeps the push policy.
+    await h.db.prepare("UPDATE scopes SET pull_requests = 0 WHERE scope_id = 'other'").run();
     assert.equal(await status(pr, 'other'), 403);
     assert.equal(await status({}, 'other'), 200);
     for (const claims of [
@@ -309,7 +307,7 @@ test('pull request tokens publish only to opted-in namespaces, whatever the base
       assert.equal(await status({ ...pr, ...claims }), 403, JSON.stringify(claims));
     // A pull request can't claim a push: its ref isn't a protected branch.
     assert.equal(await status({ ...pr, event_name: 'push' }), 403);
-    // Push tokens are unaffected by the opt-in.
+    // Push tokens are unaffected by the switch.
     assert.equal(await status({}), 200);
     assert.equal(await status({ ref: 'refs/heads/feature' }), 403);
     // Every pull request store went to its head branch's partition.
@@ -320,7 +318,7 @@ test('pull request tokens publish only to opted-in namespaces, whatever the base
       partitions.results.map((row) => row.partition),
       ['protected', 'shared:renovate/vite-plus'],
     );
-    // Turning the opt-in off also stops PR uploads that were already admitted.
+    // Turning uploads off also stops PR uploads that were already admitted.
     const admitted = await reserve(
       h.db,
       await getScope(h.db, 'test'),
@@ -342,7 +340,7 @@ test('merge queue tokens publish under the commit they build, for a protected br
   const status = async (claims: Record<string, unknown>) =>
     (await h.store(bytes('A'), bytes('V'), undefined, { token: await h.token(claims) })).status;
   try {
-    // No opt-in: the queue builds what a protected branch is about to get.
+    // No switch turns this off: the queue builds what a protected branch is about to get.
     assert.equal(await status(queue), 200);
     assert.equal(await status({ ...queue, sha: 'f'.repeat(64) }), 200);
     for (const claims of [
@@ -441,9 +439,7 @@ test('a fetch answers from the partitions it names, in their order, and each kee
     );
   };
   try {
-    await h.db
-      .prepare("UPDATE scopes SET pull_requests = 1, entries_per_key = 2 WHERE scope_id = 'test'")
-      .run();
+    await h.db.prepare("UPDATE scopes SET entries_per_key = 2 WHERE scope_id = 'test'").run();
     await store('main-1');
     await store('feature-1', pullRequest('feature'));
     await store('feature-2', pullRequest('feature', 'main', 28));
@@ -614,7 +610,6 @@ test('a store that names an older blob gets a copy, within the byte budget', asy
   const share = async (blobId: string, value = 'pr') =>
     h.store(key, bytes(value), undefined, { blobId, token: await h.token(pullRequest('stacked')) });
   try {
-    await h.db.prepare("UPDATE scopes SET pull_requests = 1 WHERE scope_id = 'test'").run();
     const base = await h.store(key, bytes('base'), blob, {
       token: await h.token(pullRequest('feature')),
     });
@@ -860,7 +855,6 @@ test('publication guard and quotas preserve entries and charged bytes', async ()
     assert.equal((await h.fetch(bytes('B'))).status, 404);
     assert.equal((await h.store(bytes('A'), bytes('update'))).status, 200);
     // A key counts once for each partition that holds it.
-    await h.db.prepare("UPDATE scopes SET pull_requests = 1 WHERE scope_id = 'test'").run();
     assert.equal(
       (
         await h.store(bytes('A'), bytes('pr'), undefined, {
@@ -1104,14 +1098,14 @@ test('configured field and streamed request limits return 413 without publicatio
   }
 });
 
-test('migration 0004 upgrades a populated version 1 database and keeps its policy', async () => {
+test('migration 0004 upgrades a populated version 1 database, keeps its policy and turns pull request uploads on', async () => {
   const h = await harness({ initializeDatabase: false });
   try {
     await h.migrate((name) => name < '0004');
     await h.db
       .prepare(`INSERT INTO scopes (scope_id, endpoint, repository, repository_id, repository_owner_id, branch,
         pull_requests, entry_limit, association_limit, entries_per_key)
-      VALUES ('test', ?, 'owner/repo', '123', '456', 'refs/heads/main', 1, 5000, 7000, 4)`)
+      VALUES ('test', ?, 'owner/repo', '123', '456', 'refs/heads/main', 0, 5000, 7000, 4)`)
       .bind(endpoint)
       .run();
     // An entry and an association, published through the version 1 trigger.
@@ -1146,6 +1140,7 @@ test('migration 0004 upgrades a populated version 1 database and keeps its polic
       charged_bytes: 0,
       entry_count: 0,
       protected_branches: '[]',
+      pull_requests: 1,
     });
     const deployment = await h.db.prepare('SELECT * FROM deployment').first();
     assert.deepEqual(
@@ -1161,7 +1156,7 @@ test('migration 0004 upgrades a populated version 1 database and keeps its polic
     for (const name of ['associations', 'maintenance']) assert.ok(!names.includes(name), name);
     assert.equal((await h.db.prepare('SELECT count(*) AS n FROM generations').first())!.n, 0);
 
-    // The upgraded namespace takes version 2 stores under the policy it had.
+    // The upgraded namespace takes version 2 stores, a pull request's included.
     assert.equal((await h.fetch(bytes('A'))).status, 404);
     assert.equal((await h.store(bytes('A'), bytes('push'))).status, 200);
     assert.equal(

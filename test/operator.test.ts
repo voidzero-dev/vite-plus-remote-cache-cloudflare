@@ -107,17 +107,17 @@ test('operator setup validates before writes and preserves withdrawal on retries
     const row = await h.db.prepare("SELECT * FROM scopes WHERE scope_id = 'new'").first();
     assert.equal(row!.enabled, 0);
     assert.equal(row!.writes_enabled, 0);
-    assert.equal(row!.pull_requests, 0);
+    assert.equal(row!.pull_requests, 1);
     assert.equal(row!.policy_version, 2);
     await assert.rejects(
       runOperator(['policy', '--namespace', 'new', '--pull-requests', 'yes'], io),
       /on or off/,
     );
-    await runOperator(['policy', '--namespace', 'new', '--pull-requests', 'on'], io);
-    const opted = await h.db.prepare("SELECT * FROM scopes WHERE scope_id = 'new'").first();
-    assert.equal(opted!.pull_requests, 1);
-    assert.equal(opted!.policy_version, 3);
-    assert.equal(opted!.entries_per_key, 8);
+    await runOperator(['policy', '--namespace', 'new', '--pull-requests', 'off'], io);
+    const switched = await h.db.prepare("SELECT * FROM scopes WHERE scope_id = 'new'").first();
+    assert.equal(switched!.pull_requests, 0);
+    assert.equal(switched!.policy_version, 3);
+    assert.equal(switched!.entries_per_key, 8);
     for (const value of ['0', '17', 'many'])
       await assert.rejects(
         runOperator(['policy', '--namespace', 'new', '--entries-per-key', value], io),
@@ -211,6 +211,11 @@ test('operator setup validates before writes and preserves withdrawal on retries
     assert.equal(commands.length, attempts + 1);
     assert.equal(commands.at(-1)![0], 'deploy');
     assert.ok(JSON.parse(config.vars.NAMESPACES!).includes('retry'));
+    // A bound namespace accepts pull request uploads, as one that setup creates does.
+    const bound = await h.db
+      .prepare("SELECT pull_requests FROM scopes WHERE scope_id = 'retry'")
+      .first();
+    assert.equal(bound!.pull_requests, 1);
   } finally {
     await h.close();
   }
@@ -305,7 +310,7 @@ test('operator setup creates resources and initializes an empty database', async
         '--origin',
         'https://cache.example.com',
         '--pull-requests',
-        'on',
+        'off',
         '--entries-per-key',
         '4',
         '--protected-branches',
@@ -323,7 +328,7 @@ test('operator setup creates resources and initializes an empty database', async
       )
       .first();
     assert.equal(scope!.endpoint, 'https://cache.example.com/projects/test');
-    assert.equal(scope!.pull_requests, 1);
+    assert.equal(scope!.pull_requests, 0);
     assert.equal(scope!.entries_per_key, 4);
     assert.equal(scope!.protected_branches, '["refs/heads/release/1.x"]');
   } finally {

@@ -37,8 +37,9 @@ const repositoriesFile = new URL('../../.github/production-repositories.jsonc', 
 
 export interface ProductionRepository {
   repository: string;
-  // Also accept uploads from same-repository `pull_request` runs. Their entries go to the
-  // partition of the pull request's branch, which protected-branch builds never read.
+  // Accept uploads from same-repository `pull_request` runs. Their entries go to the partition of
+  // the pull request's branch, which protected-branch builds never read. On unless the list says
+  // false.
   pullRequests: boolean;
   // Branches besides the default branch whose pushes and merge queues store protected entries,
   // as the policy holds them: a JSON array of full refs.
@@ -56,14 +57,14 @@ export function parseRepositories(text: string): Record<string, ProductionReposi
   const repositories: Record<string, ProductionRepository> = {};
   for (const [namespace, entry] of entries) {
     // "owner/repo" is shorthand for
-    // { "repository": "owner/repo", "pullRequests": false, "protectedBranches": [] }.
+    // { "repository": "owner/repo", "pullRequests": true, "protectedBranches": [] }.
     const fields: Record<string, unknown> =
       typeof entry === 'string'
         ? { repository: entry }
         : entry && typeof entry === 'object' && !Array.isArray(entry)
           ? entry
           : {};
-    const { repository, pullRequests = false, protectedBranches = [], ...unknown } = fields;
+    const { repository, pullRequests = true, protectedBranches = [], ...unknown } = fields;
     if (
       !/^[a-z0-9][a-z0-9-]{0,62}$/.test(namespace) ||
       typeof repository !== 'string' ||
@@ -150,10 +151,11 @@ export function productionTarget(
       const switched = await query(
         io,
         deployed,
-        `UPDATE scopes SET pull_requests = (scope_id IN (SELECT value FROM json_each(?)))
-        WHERE pull_requests != (scope_id IN (SELECT value FROM json_each(?)))
+        `UPDATE scopes SET pull_requests = (scope_id IN (SELECT value FROM json_each(?1)))
+        WHERE scope_id IN (SELECT value FROM json_each(?2))
+          AND pull_requests != (scope_id IN (SELECT value FROM json_each(?1)))
         RETURNING scope_id, pull_requests`,
-        [pullRequests, pullRequests],
+        [pullRequests, listed],
       );
       for (const scope of switched)
         io.print(

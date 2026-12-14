@@ -241,14 +241,14 @@ test('production repository lists map namespaces to public owner/repo names', ()
         '"six": { "repository": "acme/six", "protectedBranches": ["release/1.x", "next", "next"] }, }',
     ),
     {
-      one: { repository: 'acme/one', pullRequests: false, protectedBranches: '[]' },
-      'two-x': { repository: 'Acme/two.js', pullRequests: false, protectedBranches: '[]' },
+      one: { repository: 'acme/one', pullRequests: true, protectedBranches: '[]' },
+      'two-x': { repository: 'Acme/two.js', pullRequests: true, protectedBranches: '[]' },
       three: { repository: 'acme/three', pullRequests: true, protectedBranches: '[]' },
       four: { repository: 'acme/four', pullRequests: false, protectedBranches: '[]' },
-      five: { repository: 'acme/five', pullRequests: false, protectedBranches: '[]' },
+      five: { repository: 'acme/five', pullRequests: true, protectedBranches: '[]' },
       six: {
         repository: 'acme/six',
-        pullRequests: false,
+        pullRequests: true,
         protectedBranches: '["refs/heads/release/1.x","refs/heads/next"]',
       },
     },
@@ -341,7 +341,7 @@ test('production deployments enable listed namespaces and disable all others', a
   }
 });
 
-test('production deployments accept pull request uploads only for opted-in namespaces', async () => {
+test('production deployments turn pull request uploads off only for the namespaces the list says', async () => {
   const { h, printed, prepare } = await productionDatabase();
   const policies = async () =>
     (
@@ -350,20 +350,20 @@ test('production deployments accept pull request uploads only for opted-in names
         .all()
     ).results;
   const list =
-    '{ "test": { "repository": "owner/repo", "pullRequests": true }, "other": "owner/repo" }';
+    '{ "test": { "repository": "owner/repo", "pullRequests": false }, "other": "owner/repo" }';
   const expected = [
-    { scope_id: 'other', pull_requests: 0, policy_version: 3 },
-    { scope_id: 'test', pull_requests: 1, policy_version: 2 },
+    { scope_id: 'other', pull_requests: 1, policy_version: 3 },
+    { scope_id: 'test', pull_requests: 0, policy_version: 2 },
   ];
   try {
-    // A manual opt-in that the list doesn't make lasts only until the next deployment.
+    // A manual switch that the list doesn't make lasts only until the next deployment.
     // Each switch bumps policy_version, which stops uploads admitted under the old policy.
-    await h.db.prepare("UPDATE scopes SET pull_requests = 1 WHERE scope_id = 'other'").run();
+    await h.db.prepare("UPDATE scopes SET pull_requests = 0 WHERE scope_id = 'other'").run();
     await prepare(list);
     assert.deepEqual(await policies(), expected);
     assert.deepEqual(printed.sort(), [
-      'Disabled pull request uploads for namespace other',
-      'Enabled pull request uploads for namespace test',
+      'Disabled pull request uploads for namespace test',
+      'Enabled pull request uploads for namespace other',
     ]);
 
     printed.length = 0;
@@ -371,14 +371,24 @@ test('production deployments accept pull request uploads only for opted-in names
     assert.deepEqual(await policies(), expected);
     assert.deepEqual(printed, []);
 
-    // Switching back to the string form withdraws the opt-in.
+    // Switching back to the string form turns the uploads on again.
     printed.length = 0;
     await prepare('{ "test": "owner/repo", "other": "owner/repo" }');
     assert.deepEqual(await policies(), [
-      { scope_id: 'other', pull_requests: 0, policy_version: 3 },
-      { scope_id: 'test', pull_requests: 0, policy_version: 3 },
+      { scope_id: 'other', pull_requests: 1, policy_version: 3 },
+      { scope_id: 'test', pull_requests: 1, policy_version: 3 },
     ]);
-    assert.deepEqual(printed, ['Disabled pull request uploads for namespace test']);
+    assert.deepEqual(printed, ['Enabled pull request uploads for namespace test']);
+
+    // A namespace the list drops is disabled, and its switch is left as it is.
+    printed.length = 0;
+    await h.db.prepare("UPDATE scopes SET pull_requests = 0 WHERE scope_id = 'other'").run();
+    await prepare('{ "test": "owner/repo" }');
+    assert.deepEqual(await policies(), [
+      { scope_id: 'other', pull_requests: 0, policy_version: 5 },
+      { scope_id: 'test', pull_requests: 1, policy_version: 3 },
+    ]);
+    assert.deepEqual(printed, ['Disabled namespace other: it is not in the repository list']);
   } finally {
     await h.close();
   }

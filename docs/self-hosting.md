@@ -1,6 +1,6 @@
 # Deploy a remote cache for your GitHub repository
 
-This guide deploys the service in your Cloudflare account and gives your repository its own cache endpoint. You can bind any **public repository on GitHub.com**. Setup reads its default branch and permits uploads from GitHub Actions `push` jobs on that branch and from its merge queue. You can also [allow pull request uploads](#allow-pull-request-uploads), which the server keeps apart from the default branch's entries. All cache reads are public. Private repositories and other Git providers are not supported.
+This guide deploys the service in your Cloudflare account and gives your repository its own cache endpoint. You can bind any **public repository on GitHub.com**. Setup reads its default branch and permits uploads from GitHub Actions `push` jobs on that branch, from its merge queue, and from the repository's own pull requests. The server keeps [pull request uploads](#pull-request-uploads) apart from the default branch's entries. All cache reads are public. Private repositories and other Git providers are not supported.
 
 **Status:** Experimental. This repository provides the Cloudflare remote cache server and operator CLI for Vite+ (`vp run`), which supports remote caching for sharing task outputs across CI runs. See the [Vite+ Remote Caching guide](https://viteplus.dev/guide/remote-caching) for full client setup details.
 
@@ -153,7 +153,7 @@ Inspect the deployed repository binding and storage state:
 pnpm operator status
 ```
 
-In `scopes`, confirm that `scope_id` is `web-app`, `repository` is your repository, `branch` matches its default branch, and `endpoint` matches the printed URL. `enabled` and `writes_enabled` should both be `1` for a new namespace, and `pull_requests` should be `0` unless you [allowed pull request uploads](#allow-pull-request-uploads). The deployment-level switches must also be enabled.
+In `scopes`, confirm that `scope_id` is `web-app`, `repository` is your repository, `branch` matches its default branch, and `endpoint` matches the printed URL. `enabled` and `writes_enabled` should both be `1` for a new namespace, and `pull_requests` should be `1` unless you [turned pull request uploads off](#pull-request-uploads). The deployment-level switches must also be enabled.
 
 Check that an anonymous upload is rejected:
 
@@ -167,9 +167,9 @@ An empty cache also returns `404` for a valid lookup until an authorized client 
 
 ## 5. Connect your application build
 
-`vp run` needs the complete namespace endpoint and a remote cache mode (`off`, `read`, or `read-write`). Pull request and other read-only CI jobs can read without credentials. For uploads, the job must run in the bound public repository on a `push` to its registered default branch, or in that branch's merge queue. To take pushes to release branches too, [register them as protected branches](README.md#protected-branches-and-merge-queues). Grant that job `id-token: write`; GitHub documents this [OIDC permission and custom audiences](https://docs.github.com/en/actions/reference/security/oidc).
+`vp run` needs the complete namespace endpoint and a remote cache mode (`off`, `read`, or `read-write`). Read-only CI jobs can read without credentials. For uploads, the job must run in the bound public repository on a `push` to its registered default branch, in that branch's merge queue, or on a `pull_request` of the repository. To take pushes to release branches too, [register them as protected branches](README.md#protected-branches-and-merge-queues). Grant that job `id-token: write`; GitHub documents this [OIDC permission and custom audiences](https://docs.github.com/en/actions/reference/security/oidc).
 
-`vp run` requests a GitHub OIDC token whose audience is the endpoint (without a trailing slash), then sends the token as `Authorization: Bearer <token>` to `/store`. `GITHUB_TOKEN`, personal access tokens, and Cloudflare API tokens are not accepted as cache upload credentials. Tag and `workflow_dispatch` tokens cannot upload. PR tokens cannot upload unless the namespace [allows pull request uploads](#allow-pull-request-uploads). A default branch named `master` works when that is the branch saved by setup.
+`vp run` requests a GitHub OIDC token whose audience is the endpoint (without a trailing slash), then sends the token as `Authorization: Bearer <token>` to `/store`. `GITHUB_TOKEN`, personal access tokens, and Cloudflare API tokens are not accepted as cache upload credentials. Tag and `workflow_dispatch` tokens cannot upload. PR tokens upload to their pull request's partition unless the namespace [turned pull request uploads off](#pull-request-uploads). A default branch named `master` works when that is the branch saved by setup.
 
 ### Vite+ configuration
 
@@ -189,7 +189,7 @@ export default defineConfig({
 });
 ```
 
-With an endpoint configured, `vp run` defaults to `read` mode (downloading hits without uploading). `VP_REMOTE_CACHE_URL` overrides `run.cache.remote.url` (or can be set in CI instead of putting `url` in `vite.config.ts`). To enable uploads, add these settings to the build job that runs on default-branch pushes:
+With an endpoint configured, `vp run` defaults to `read` mode (downloading hits without uploading). `VP_REMOTE_CACHE_URL` overrides `run.cache.remote.url` (or can be set in CI instead of putting `url` in `vite.config.ts`). To enable uploads, add these settings to the build job that runs on default-branch pushes and same-repository pull requests:
 
 ```yaml
 permissions:
@@ -199,7 +199,7 @@ env:
   VP_REMOTE_CACHE: read-write
 ```
 
-Keep the job's checkout, Vite+ setup, dependency installation, and `vp run` build steps. For PR builds, keep `VP_REMOTE_CACHE: read` (the default when an endpoint is configured) and omit `id-token: write`, unless the namespace [allows pull request uploads](#allow-pull-request-uploads). Use `VP_REMOTE_CACHE=off` or `--remote-cache off` to disable remote caching. The URL is public and can also be stored as a GitHub repository variable (`VP_REMOTE_CACHE_URL`). No Cloudflare secrets or GitHub environment are required for application cache access. See the [Vite+ Remote Caching guide](https://viteplus.dev/guide/remote-caching) for custom headers, per-task opt-out (`cache: { remote: false }`), and verification steps.
+Keep the job's checkout, Vite+ setup, dependency installation, and `vp run` build steps. To keep PR builds from uploading, keep `VP_REMOTE_CACHE: read` (the default when an endpoint is configured) for them and omit `id-token: write`, or [turn pull request uploads off](#pull-request-uploads) for the namespace. Fork PR runs get no token and only read. Use `VP_REMOTE_CACHE=off` or `--remote-cache off` to disable remote caching. The URL is public and can also be stored as a GitHub repository variable (`VP_REMOTE_CACHE_URL`). No Cloudflare secrets or GitHub environment are required for application cache access. See the [Vite+ Remote Caching guide](https://viteplus.dev/guide/remote-caching) for custom headers, per-task opt-out (`cache: { remote: false }`), and verification steps.
 
 ## Add or update repository bindings
 
@@ -228,15 +228,15 @@ pnpm operator policy --namespace web-app --enabled off
 
 Making the GitHub repository private does not withdraw previously published cache data. Use the operator to disable or purge the namespace. The [operations reference](README.md#operations) covers retention changes, upgrades, backups, purge, and teardown.
 
-## Allow pull request uploads
+## Pull request uploads
 
-By default, only `push` jobs on a protected branch and runs of its merge queue can upload. You can also accept uploads from `pull_request` runs in the bound repository, whatever branch the PR targets:
+Besides `push` jobs on a protected branch and runs of its merge queue, `pull_request` runs in the bound repository can upload, whatever branch the PR targets. To turn that off for a namespace:
 
 ```sh
-pnpm operator policy --namespace web-app --pull-requests on
+pnpm operator policy --namespace web-app --pull-requests off
 ```
 
-For a new namespace, you can instead add `--pull-requests on` to its `setup` command. `--pull-requests off` withdraws the opt-in, and uploads already in progress then fail to publish. Same-repository PR jobs can then use the upload settings above, including `id-token: write`. `pull_request_target`, `workflow_run`, tags, and workflows in fork repositories stay denied. The [authorization reference](README.md#pull-request-uploads) lists the signed claims the server checks.
+For a new namespace, you can instead add `--pull-requests off` to its `setup` command. Uploads already in progress then fail to publish, and `--pull-requests on` turns the uploads on again. Same-repository PR jobs use the upload settings above, including `id-token: write`. `pull_request_target`, `workflow_run`, tags, and workflows in fork repositories stay denied. The [authorization reference](README.md#pull-request-uploads) lists the signed claims the server checks.
 
 The server files each PR's entries under the PR's head branch (`shared:<branch>`), apart from the `protected` entries that pushes store. A default-branch build reads `protected` entries and what its merge queue built, so it never restores what unreviewed code stored. A PR restores from `protected`, its own branch, and its base branch. PR entries still count against the namespace's byte and entry limits: watch `pnpm operator status`, and raise `--entry-limit` or `--byte-limit` before PR uploads fill the namespace.
 
@@ -250,7 +250,7 @@ Fork PR runs carry your repository's IDs, so the server cannot tell them from sa
 | Cloudflare API returns `403`          | Token permissions, account scope, and R2 activation                                                                                                                                                                                            |
 | Namespace requests return `404`       | Exact endpoint, namespace, and scope/deployment switches; fetch misses are also `404`                                                                                                                                                          |
 | `/store` returns `401`                | Missing, invalid, or expired GitHub OIDC token                                                                                                                                                                                                 |
-| `/store` returns `403`                | Token audience, repository/owner IDs, registered branch, `push` event or PR opt-in, and write switch                                                                                                                                           |
+| `/store` returns `403`                | Token audience, repository/owner IDs, registered branch, event, pull request switch, and write switch                                                                                                                                          |
 | `/store` returns `503`                | Quotas, concurrent uploads, storage availability, and policy changes; inspect `pnpm operator status`                                                                                                                                           |
 | `vp run` does not contact the service | Check `run.cache.remote.url` (workspace root) or `VP_REMOTE_CACHE_URL`, confirm mode is not `off` (`VP_REMOTE_CACHE` / `--remote-cache`), verify the task is cacheable and not `cache: { remote: false }`, and inspect `vp run --last-details` |
 

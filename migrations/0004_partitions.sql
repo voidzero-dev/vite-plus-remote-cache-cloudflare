@@ -16,6 +16,11 @@ UPDATE deployment SET charged_bytes = 0, entry_count = 0;
 -- Branches whose pushes store protected entries, besides the default branch in `branch`:
 -- a JSON array of full refs, such as ["refs/heads/release/1.x"].
 ALTER TABLE scopes ADD COLUMN protected_branches TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(protected_branches));
+-- Pull request uploads are on from this version, in every namespace: a pull request's entries live
+-- in the partition of its head branch, which no protected-branch build reads. An operator can turn
+-- them off.
+ALTER TABLE scopes DROP COLUMN pull_requests;
+ALTER TABLE scopes ADD COLUMN pull_requests INTEGER NOT NULL DEFAULT 1 CHECK (pull_requests IN (0, 1));
 
 -- Direct policy edits must invalidate uploads that captured the previous policy.
 CREATE TRIGGER changed_policy AFTER UPDATE OF endpoint, repository_id, repository_owner_id, branch,

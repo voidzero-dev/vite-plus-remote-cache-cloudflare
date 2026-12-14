@@ -34,7 +34,7 @@ Each entry lives in the partition its writer's token earns. The server derives t
 | ----------------------------------------------------- | ----------------- |
 | `push` to a protected branch                          | `protected`       |
 | `merge_group` run of a protected branch's merge queue | `queue:<commit>`  |
-| `pull_request` run, in a namespace that opted in      | `shared:<branch>` |
+| `pull_request` run                                    | `shared:<branch>` |
 
 `<commit>` is the token's `sha`, the commit the queue builds. `<branch>` is the token's `head_ref`, the pull request's head branch.
 
@@ -100,15 +100,15 @@ For a deployment on Workers Paid, explicitly select `--profile paid` when you ne
 pnpm operator setup --name my-public-cache --namespace docs --repo owner/repository --origin https://cache.example.com --profile paid --retention-days 30 --byte-limit 30000000000
 ```
 
-Set GitHub Actions `id-token: write` only on the trusted publishing job. The token audience must equal the printed endpoint. No cache secret is needed in GitHub. A token with a customized `sub` can work because policy uses signed IDs, branch, visibility, and event claims. Tokens for fork repositories, tags, pushes to other branches, scheduled or manual runs, `pull_request_target`, or `workflow_run` are denied. PR tokens are denied too, unless the namespace opts in to pull request uploads.
+Set GitHub Actions `id-token: write` only on the trusted publishing job. The token audience must equal the printed endpoint. No cache secret is needed in GitHub. A token with a customized `sub` can work because policy uses signed IDs, branch, visibility, and event claims. Tokens for fork repositories, tags, pushes to other branches, scheduled or manual runs, `pull_request_target`, or `workflow_run` are denied. A PR token stores under its pull request's partition, unless the namespace turned pull request uploads off.
 
 ### Pull request uploads
 
-`pull_request` tokens are denied by default. An operator opts a namespace in with `pnpm operator policy --namespace docs --pull-requests on`, or passes `--pull-requests on` to the setup that creates the namespace. `--pull-requests off` withdraws the opt-in. An opted-in namespace accepts a `pull_request` token that passes the same audience, repository/owner ID, and visibility checks as a push and also has `ref` `refs/pull/<number>/merge`, `ref_type` `branch`, and a `head_ref`. The base branch doesn't matter, so a stacked pull request stores too. `pull_request_target`, `workflow_run`, tags, and workflows in fork repositories remain denied.
+A namespace accepts uploads from `pull_request` runs of its repository. An operator turns them off with `pnpm operator policy --namespace docs --pull-requests off`, or passes `--pull-requests off` to the setup that creates the namespace. `--pull-requests on` turns them on again. The namespace accepts a `pull_request` token that passes the same audience, repository/owner ID, and visibility checks as a push and also has `ref` `refs/pull/<number>/merge`, `ref_type` `branch`, and a `head_ref`. The base branch doesn't matter, so a stacked pull request stores too. `pull_request_target`, `workflow_run`, tags, and workflows in fork repositories remain denied.
 
 A pull request's entries go to `shared:<head branch>`. A build of a protected branch reads `protected` and its merge queue's partition, so it never restores what unreviewed code stored. The readers of a `shared` partition are the runs that name it: the pull request's later runs, the pull requests stacked on it, and developer machines on those branches. They trust that branch's code as much as the repository does.
 
-Pull request entries count against the namespace's byte and entry limits. A namespace at its limit rejects every store that needs room, a protected branch's included.
+Pull request entries count against the namespace's byte and entry limits. A namespace at its limit rejects every store that needs room, a protected branch's included: raise `--byte-limit` and `--entry-limit`, or turn pull request uploads off.
 
 Fork PR workflows run in the base repository, so their tokens carry its repository and owner IDs; the server cannot tell them from same-repository PRs. The policy depends on GitHub not granting `id-token: write` to fork PR workflows. GitHub grants write permissions to them only when the repository enables **Send write tokens to workflows from pull requests**, a setting [GitHub offers for private repositories only](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#enabling-workflows-for-forks-of-private-repositories). GitHub treats Dependabot PRs like fork PRs.
 
@@ -116,7 +116,7 @@ Fork PR workflows run in the base repository, so their tokens carry its reposito
 
 A push to the repository's default branch stores `protected` entries. `pnpm operator policy --namespace docs --protected-branches release/1.x,next` registers more branches, such as release branches, and replaces the earlier list. An empty value clears it. A namespace registers up to 16 branches besides the default one. The client must name the same branches in its config.
 
-A `merge_group` run stores under `queue:` and the commit it builds, with no opt-in. Its `ref` must be a queue branch of a protected branch (`refs/heads/gh-readonly-queue/<branch>/<name>`), and its `sha` must be a full commit ID. The queue's commit isn't on the branch yet, so its entries reach `protected` when the push to that commit stores them again, [sharing their blobs](#shared-blobs).
+A `merge_group` run stores under `queue:` and the commit it builds. Its `ref` must be a queue branch of a protected branch (`refs/heads/gh-readonly-queue/<branch>/<name>`), and its `sha` must be a full commit ID. The queue's commit isn't on the branch yet, so its entries reach `protected` when the push to that commit stores them again, [sharing their blobs](#shared-blobs).
 
 ## Limits and authorization
 
@@ -158,7 +158,7 @@ pnpm operator status
 pnpm operator bind --namespace another-project --repo owner/another-repository
 pnpm operator bind --namespace docs --repo owner/repository
 pnpm operator policy --namespace docs --writes off
-pnpm operator policy --namespace docs --pull-requests on
+pnpm operator policy --namespace docs --pull-requests off
 pnpm operator policy --namespace docs --protected-branches release/1.x,next
 pnpm operator policy --namespace docs --enabled off
 pnpm operator policy --namespace docs --enabled on --writes on
@@ -200,7 +200,7 @@ Public data can include logs, source maps, and input metadata. Only publish resu
 
 ### Upgrade and recovery
 
-Keep the lockfile and compatibility date pinned. `upgrade` applies migrations before deploying the Worker. Migration `0004_partitions` moves a deployment to protocol version 2. It clears cache data and keeps policy rows, like `0003_entries_per_key` before it: entries stored earlier carry no record of their writer, so the server can't file them under a partition. The bucket's lifecycle rules delete the old objects. The migration also drops the association limits, so remove `--association-limit` from scripts that call the operator. Between the migration and the Worker deployment, a few seconds apart, the running Worker answers `503`, which clients treat as a miss. Back up `wrangler.operator.json` and the `scopes`/`deployment` policy rows separately from disposable cache data. `status` exports readable policy data. Before a migration that changes the schema contract, retain a compatible Worker bundle; do not roll back to code that predates a required schema change.
+Keep the lockfile and compatibility date pinned. `upgrade` applies migrations before deploying the Worker. Migration `0004_partitions` moves a deployment to protocol version 2. It clears cache data and keeps policy rows, like `0003_entries_per_key` before it: entries stored earlier carry no record of their writer, so the server can't file them under a partition. The bucket's lifecycle rules delete the old objects. The migration also drops the association limits, so remove `--association-limit` from scripts that call the operator. It turns pull request uploads on in every namespace: after the upgrade, run `pnpm operator policy --namespace <namespace> --pull-requests off` for a namespace that should refuse them. Between the migration and the Worker deployment, a few seconds apart, the running Worker answers `503`, which clients treat as a miss. Back up `wrangler.operator.json` and the `scopes`/`deployment` policy rows separately from disposable cache data. `status` exports readable policy data. Before a migration that changes the schema contract, retain a compatible Worker bundle; do not roll back to code that predates a required schema change.
 
 A D1 restore cannot restore deleted R2 objects. Missing live values return `503`; missing blobs return `404`. After partial recovery, create a new namespace and retire the old one, or reconcile the generation records and objects before enabling it. Do not restore stale policy over an intentional withdrawal.
 

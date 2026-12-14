@@ -353,7 +353,7 @@ export async function runOperator(
         repo.owner,
         repo.branch,
         protectedBranches(values['protected-branches']) ?? '[]',
-        toggle(values['pull-requests']) ?? 0,
+        toggle(values['pull-requests']) ?? 1,
         positive(values['retention-days'], 7) * 86400,
         positive(values['byte-limit'], 8000000000),
         positive(values['entry-limit'], 20000),

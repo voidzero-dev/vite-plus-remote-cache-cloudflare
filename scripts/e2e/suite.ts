@@ -340,7 +340,8 @@ export async function runSuite(options: Options): Promise<Report> {
         status: 403,
       }),
     );
-    if (!options.writes)
+    // A pull request's token stores under its own branch, which a later check covers.
+    if (!options.writes && options.pullRequest === undefined)
       await body(await store(fixture.key, bytes('rejected'), undefined, { status: 403 }));
     assert.ok(
       (await admin.sql('SELECT generation_id FROM generations')).every((row) =>
@@ -376,17 +377,17 @@ export async function runSuite(options: Options): Promise<Report> {
 
   if (options.pullRequest !== undefined)
     await check(
-      'a pull request token stores under its branch once the namespace opts in',
+      'a pull request token stores under its branch until the namespace turns that off',
       async () => {
         const key = bytes(`${prefix}-pull-request`),
           partition = `shared:${options.pullRequest}`;
+        assert.deepEqual(await envelope(await store(key, bytes('branch'))), { blob_id: null });
         try {
-          await admin.sql("UPDATE scopes SET pull_requests = 1 WHERE scope_id = 'e2e'");
-          assert.deepEqual(await envelope(await store(key, bytes('branch'))), { blob_id: null });
-        } finally {
           await admin.sql("UPDATE scopes SET pull_requests = 0 WHERE scope_id = 'e2e'");
+          await body(await store(key, bytes('rejected'), undefined, { status: 403 }));
+        } finally {
+          await admin.sql("UPDATE scopes SET pull_requests = 1 WHERE scope_id = 'e2e'");
         }
-        await body(await store(key, bytes('rejected'), undefined, { status: 403 }));
         // A reader that doesn't name the branch never sees its entry.
         await body(await lookup(key, undefined, 404));
         await body(await lookup(key, ['protected'], 404));
