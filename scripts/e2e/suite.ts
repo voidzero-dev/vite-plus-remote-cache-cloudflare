@@ -25,6 +25,8 @@ export interface Options {
   request: (url: string, init?: RequestInit) => Promise<Response>;
   token: (audience: string) => Promise<string>;
   writes: boolean;
+  // The head branch of the pull request this run verifies, when it is one.
+  pullRequest?: string;
   full: boolean;
   cron: boolean;
   cronTimeoutMs?: number;
@@ -35,7 +37,7 @@ export interface Options {
 function digest(value: Uint8Array): string {
   return createHash('sha256').update(value).digest('hex');
 }
-// An exact fetch lists a key's entries, newest first.
+// A fetch lists a key's entries: partitions in the order it names them, newest first within one.
 function entries(result: Record<string, unknown>): Record<string, unknown>[] {
   assert.equal(result['kind'], 'exact');
   assert.ok(Array.isArray(result['entries']) && result['entries'].length > 0);
@@ -95,6 +97,7 @@ export async function runSuite(options: Options): Promise<Report> {
       'Deployment changed during verification',
     );
     assert.equal(response.headers.get('Cache-Control'), 'no-store');
+    assert.equal(response.headers.get('VP-Remote-Cache-Protocol'), '2');
     assert.ok(response.headers.get('X-Request-Id'));
     if (status === 200 && path.startsWith('blob/'))
       assert.equal(response.headers.get('Content-Type'), 'application/octet-stream');
@@ -127,19 +130,25 @@ export async function runSuite(options: Options): Promise<Report> {
     assert.ok(value && typeof value === 'object' && !Array.isArray(value));
     return value as Record<string, unknown>;
   }
-  async function lookup(key: Uint8Array, secondary: Uint8Array, status = 200, scope = 'e2e') {
+  // Without `accept` the request names no partition, as a version 1 client's.
+  async function lookup(key: Uint8Array, accept?: string[], status = 200, scope = 'e2e') {
     return call(scope, 'fetch', status, {
       method: 'POST',
       headers: { 'Content-Type': 'application/cbor' },
-      body: encode({ key, secondary_key: secondary }),
+      body: encode({ key, ...(accept ? { accept } : {}) }),
     });
   }
   async function store(
     key: Uint8Array,
-    secondary: Uint8Array,
     value: Uint8Array,
     blob?: Uint8Array,
-    options: { blobFirst?: boolean; status?: number; token?: string; stream?: boolean } = {},
+    options: {
+      blobFirst?: boolean;
+      status?: number;
+      token?: string;
+      stream?: boolean;
+      blobId?: string;
+    } = {},
   ) {
     const form = new FormData();
     function addBlob(): void {
@@ -149,7 +158,9 @@ export async function runSuite(options: Options): Promise<Report> {
     if (options.blobFirst) addBlob();
     form.append(
       'metadata',
-      new Blob([encode({ key, secondary_key: secondary, value })], { type: 'application/cbor' }),
+      new Blob([encode({ key, value, ...(options.blobId ? { blob_id: options.blobId } : {}) })], {
+        type: 'application/cbor',
+      }),
     );
     if (!options.blobFirst) addBlob();
     const authorization = `Bearer ${options.token ?? (await storeToken())}`;
@@ -183,7 +194,7 @@ export async function runSuite(options: Options): Promise<Report> {
       const response = await options.request(`${origin}/projects/e2e/fetch`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/cbor' },
-        body: encode({ key: seeded.key, secondary_key: seeded.secondary }),
+        body: encode({ key: seeded.key }),
         redirect: 'error',
         signal: AbortSignal.timeout(15000),
       });
@@ -201,12 +212,7 @@ export async function runSuite(options: Options): Promise<Report> {
   });
   await check('manual verification fixture is available at the advertised endpoint', async () => {
     const manual = await envelope(
-      await lookup(
-        bytes('manual-verification'),
-        bytes('manual-verification-secondary'),
-        200,
-        'manual',
-      ),
+      await lookup(bytes('manual-verification'), undefined, 200, 'manual'),
     );
     assert.deepEqual(newest(manual)['value'], bytes(`deployment:${deployment}`));
     assert.deepEqual(
@@ -214,27 +220,21 @@ export async function runSuite(options: Options): Promise<Report> {
       bytes('Public remote cache verification blob\n'),
     );
   });
-  await check('anonymous exact/fallback reads preserve data and counters', async () => {
+  await check('anonymous reads preserve data and counters', async () => {
     // Real Cron can delete older runs during these reads. Compare invariants and
     // this live fixture, rather than assuming global totals cannot decrease.
     const accounting = `SELECT
       charged_bytes - (SELECT coalesce(sum(charged_bytes), 0) FROM generations) AS bytes_delta,
-      entry_count - (SELECT count(*) FROM (SELECT DISTINCT scope_id, key FROM entries)) AS entries_delta,
-      association_count - (SELECT count(*) FROM associations) AS associations_delta FROM deployment`;
+      entry_count - (SELECT count(*) FROM (SELECT DISTINCT scope_id, key, partition FROM entries)) AS entries_delta
+      FROM deployment`;
     const before = await admin.sql(
       'SELECT charged_bytes, expires_at, state FROM generations WHERE generation_id = ?',
       [fixture.generation],
     );
-    assert.deepEqual(await admin.sql(accounting), [
-      { bytes_delta: 0, entries_delta: 0, associations_delta: 0 },
-    ]);
-    assert.deepEqual(await envelope(await lookup(fixture.key, fixture.secondary)), {
+    assert.deepEqual(await admin.sql(accounting), [{ bytes_delta: 0, entries_delta: 0 }]);
+    assert.deepEqual(await envelope(await lookup(fixture.key)), {
       kind: 'exact',
-      entries: [{ value: fixture.value, blob_id: fixture.blobId }],
-    });
-    assert.deepEqual(await envelope(await lookup(bytes('missing'), fixture.secondary)), {
-      kind: 'fallback',
-      key: fixture.key,
+      entries: [{ value: fixture.value, blob_id: fixture.blobId, class: 'protected' }],
     });
     assert.deepEqual(await body(await call('e2e', `blob/${fixture.blobId}`, 200)), fixture.blob);
     assert.deepEqual(
@@ -244,13 +244,74 @@ export async function runSuite(options: Options): Promise<Report> {
       ),
       before,
     );
-    assert.deepEqual(await admin.sql(accounting), [
-      { bytes_delta: 0, entries_delta: 0, associations_delta: 0 },
+    assert.deepEqual(await admin.sql(accounting), [{ bytes_delta: 0, entries_delta: 0 }]);
+  });
+  await check('a fetch reads the partitions it names, in their order', async () => {
+    const shared = `shared:${prefix}/branch`,
+      queue = `queue:${digest(bytes(prefix)).slice(0, 40)}`;
+    const branch = await seed(
+      admin,
+      'e2e',
+      `${prefix}-fixture`,
+      bytes('branch'),
+      undefined,
+      shared,
+    );
+    const queued = await seed(admin, 'e2e', `${prefix}-fixture`, bytes('queued'), undefined, queue);
+    const read = async (accept?: string[]) =>
+      entries(await envelope(await lookup(fixture.key, accept))).map((entry) => [
+        entry['class'],
+        entry['value'],
+      ]);
+    // More entries than the six R2 reads a Worker starts at a time.
+    const earlier = [];
+    for (let i = 0; i < 7; i++)
+      earlier.push(
+        await seed(
+          admin,
+          'e2e',
+          `${prefix}-fixture`,
+          bytes(`many-${i}`),
+          undefined,
+          `${shared}/many`,
+        ),
+      );
+    assert.deepEqual(await read([`${shared}/many`, 'protected', shared]), [
+      ...earlier.reverse().map((entry) => [`${shared}/many`, entry.value]),
+      ['protected', fixture.value],
+      [shared, branch.value],
     ]);
+    // A request that names no partition reads `protected` alone.
+    assert.deepEqual(await read(), [['protected', fixture.value]]);
+    assert.deepEqual(await read(['protected']), [['protected', fixture.value]]);
+    assert.deepEqual(await read([shared]), [[shared, branch.value]]);
+    // Names of no partition, of an empty one, and repeated names are skipped.
+    assert.deepEqual(
+      await read([queue, 'local', shared, `shared:${prefix}/none`, 'protected', queue]),
+      [
+        [queue, queued.value],
+        [shared, branch.value],
+        ['protected', fixture.value],
+      ],
+    );
+    await body(await lookup(fixture.key, [], 404));
+    await body(await lookup(fixture.key, ['local'], 404));
+    await body(await lookup(fixture.key, [`shared:${prefix}/none`], 404));
+    // A version 1 request carries a secondary key, which finds nothing.
+    const legacy = (key: Uint8Array, status: number) =>
+      call('e2e', 'fetch', status, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/cbor' },
+        body: encode({ key, secondary_key: fixture.key }),
+      });
+    assert.deepEqual(entries(await envelope(await legacy(fixture.key, 200))), [
+      { value: fixture.value, blob_id: fixture.blobId, class: 'protected' },
+    ]);
+    await body(await legacy(bytes(`${prefix}-missing`), 404));
   });
   await check('missing data, namespace isolation, and malformed reads', async () => {
-    await body(await lookup(bytes(`${prefix}-missing`), bytes('missing'), 404));
-    await body(await lookup(fixture.key, fixture.secondary, 404, 'other'));
+    await body(await lookup(bytes(`${prefix}-missing`), undefined, 404));
+    await body(await lookup(fixture.key, undefined, 404, 'other'));
     await body(await call('other', `blob/${fixture.blobId}`, 404));
     await body(await call('unknown', 'fetch', 404, { method: 'POST' }));
     await body(
@@ -260,7 +321,7 @@ export async function runSuite(options: Options): Promise<Report> {
         body: Uint8Array.of(255),
       }),
     );
-    await body(await lookup(new Uint8Array(defaults.key + 1), bytes('S'), 413));
+    await body(await lookup(new Uint8Array(defaults.key + 1), undefined, 413));
   });
   await check('missing, forged, and wrong-audience credentials cannot write', async () => {
     const before = new Set(
@@ -274,15 +335,13 @@ export async function runSuite(options: Options): Promise<Report> {
       }),
     );
     await body(
-      await store(fixture.key, fixture.secondary, bytes('rejected'), undefined, {
+      await store(fixture.key, bytes('rejected'), undefined, {
         token: await options.token(`${origin}/projects/other`),
         status: 403,
       }),
     );
     if (!options.writes)
-      await body(
-        await store(fixture.key, fixture.secondary, bytes('rejected'), undefined, { status: 403 }),
-      );
+      await body(await store(fixture.key, bytes('rejected'), undefined, { status: 403 }));
     assert.ok(
       (await admin.sql('SELECT generation_id FROM generations')).every((row) =>
         before.has(row['generation_id']),
@@ -292,24 +351,18 @@ export async function runSuite(options: Options): Promise<Report> {
   await check('policy withdrawal takes effect without redeployment', async () => {
     try {
       await admin.sql("UPDATE scopes SET enabled = 0 WHERE scope_id = 'e2e'");
-      await body(await lookup(fixture.key, fixture.secondary, 404));
+      await body(await lookup(fixture.key, undefined, 404));
       await body(await call('e2e', `blob/${fixture.blobId}`, 404));
     } finally {
       await admin.sql("UPDATE scopes SET enabled = 1 WHERE scope_id = 'e2e'");
     }
-    assert.deepEqual(
-      newest(await envelope(await lookup(fixture.key, fixture.secondary)))['value'],
-      fixture.value,
-    );
+    assert.deepEqual(newest(await envelope(await lookup(fixture.key)))['value'], fixture.value);
   });
   await check('missing live R2 objects have the correct errors', async () => {
     try {
       await admin.delete(fixture.valueObject);
-      await body(await lookup(fixture.key, fixture.secondary, 503));
-      assert.deepEqual(await envelope(await lookup(bytes('missing'), fixture.secondary)), {
-        kind: 'fallback',
-        key: fixture.key,
-      });
+      await body(await lookup(fixture.key, undefined, 503));
+      await body(await lookup(bytes(`${prefix}-missing`), undefined, 404));
     } finally {
       await admin.put(fixture.valueObject, fixture.value);
     }
@@ -321,54 +374,101 @@ export async function runSuite(options: Options): Promise<Report> {
     }
   });
 
+  if (options.pullRequest !== undefined)
+    await check(
+      'a pull request token stores under its branch once the namespace opts in',
+      async () => {
+        const key = bytes(`${prefix}-pull-request`),
+          partition = `shared:${options.pullRequest}`;
+        try {
+          await admin.sql("UPDATE scopes SET pull_requests = 1 WHERE scope_id = 'e2e'");
+          assert.deepEqual(await envelope(await store(key, bytes('branch'))), { blob_id: null });
+        } finally {
+          await admin.sql("UPDATE scopes SET pull_requests = 0 WHERE scope_id = 'e2e'");
+        }
+        await body(await store(key, bytes('rejected'), undefined, { status: 403 }));
+        // A reader that doesn't name the branch never sees its entry.
+        await body(await lookup(key, undefined, 404));
+        await body(await lookup(key, ['protected'], 404));
+        assert.deepEqual(await envelope(await lookup(key, ['protected', partition])), {
+          kind: 'exact',
+          entries: [{ value: bytes('branch'), blob_id: null, class: partition }],
+        });
+      },
+    );
+
   if (options.writes) {
     await check('real GitHub OIDC permits opaque and empty HTTP stores', async () => {
-      const key = new Uint8Array(),
-        secondary = Uint8Array.of(0, 255);
+      const key = new Uint8Array();
       const value = Uint8Array.of(0, 255, 159, 255);
-      assert.deepEqual(await envelope(await store(key, secondary, value)), { blob_id: null });
+      assert.deepEqual(await envelope(await store(key, value)), { blob_id: null });
       const empty = await envelope(
-        await store(key, secondary, value, new Uint8Array(), { blobFirst: true, stream: true }),
+        await store(key, value, new Uint8Array(), { blobFirst: true, stream: true }),
       );
       assert.equal(typeof empty.blob_id, 'string');
       assert.equal((await body(await call('e2e', `blob/${blobId(empty)}`, 200))).length, 0);
-      assert.deepEqual(newest(await envelope(await lookup(key, secondary)))['value'], value);
+      const stored = newest(await envelope(await lookup(key)));
+      assert.deepEqual(stored['value'], value);
+      // A push to the default branch stores a protected entry.
+      assert.equal(stored['class'], 'protected');
     });
-    await check(
-      'secondary reassignment and added entries keep both mappings coherent',
-      async () => {
-        const a = bytes(`${prefix}-A`),
-          b = bytes(`${prefix}-B`),
-          s = bytes(`${prefix}-S`),
-          t = bytes(`${prefix}-T`);
-        const old = await envelope(await store(a, s, bytes('old'), bytes('old-blob')));
-        await body(await store(b, s, bytes('B')));
-        assert.deepEqual(newest(await envelope(await lookup(a, s)))['value'], bytes('old'));
-        assert.deepEqual(await envelope(await lookup(bytes('missing'), s)), {
-          kind: 'fallback',
-          key: b,
-        });
-        await body(await store(a, t, bytes('added')));
-        assert.deepEqual(await envelope(await lookup(bytes('missing'), t)), {
-          kind: 'fallback',
-          key: a,
-        });
-        assert.deepEqual(
-          entries(await envelope(await lookup(a, t))).map((entry) => entry['value']),
-          [bytes('added'), bytes('old')],
-        );
-        assert.deepEqual(
-          await body(await call('e2e', `blob/${blobId(old)}`, 200)),
-          bytes('old-blob'),
-        );
-      },
-    );
+    await check('added entries keep a key coherent, newest first', async () => {
+      const a = bytes(`${prefix}-A`),
+        b = bytes(`${prefix}-B`);
+      const old = await envelope(await store(a, bytes('old'), bytes('old-blob')));
+      await body(await store(b, bytes('B')));
+      assert.deepEqual(newest(await envelope(await lookup(a)))['value'], bytes('old'));
+      await body(await store(a, bytes('added')));
+      assert.deepEqual(
+        entries(await envelope(await lookup(a))).map((entry) => entry['value']),
+        [bytes('added'), bytes('old')],
+      );
+      assert.deepEqual(
+        entries(await envelope(await lookup(b))).map((entry) => entry['value']),
+        [bytes('B')],
+      );
+      assert.deepEqual(
+        await body(await call('e2e', `blob/${blobId(old)}`, 200)),
+        bytes('old-blob'),
+      );
+    });
+    await check('a store that names a blob shares it instead of uploading', async () => {
+      const source = bytes(`${prefix}-source`),
+        sharer = bytes(`${prefix}-sharer`),
+        blob = bytes(`shared-blob:${prefix}`);
+      const id = blobId(await envelope(await store(source, bytes('source'), blob)));
+      assert.deepEqual(
+        await envelope(await store(sharer, bytes('sharer'), undefined, { blobId: id })),
+        {
+          blob_id: id,
+        },
+      );
+      assert.deepEqual(entries(await envelope(await lookup(sharer))), [
+        { value: bytes('sharer'), blob_id: id, class: 'protected' },
+      ]);
+      assert.deepEqual(await body(await call('e2e', `blob/${id}`, 200)), blob);
+      // Both entries name one object, and one of them pays for it.
+      assert.deepEqual(
+        await admin.sql(
+          `SELECT count(*) AS generations, count(DISTINCT blob_object) AS objects, sum(charged_bytes) AS bytes
+          FROM generations WHERE scope_id = 'e2e' AND blob_id = ?`,
+          [id],
+        ),
+        [{ generations: 2, objects: 1, bytes: 6 + 6 + blob.length }],
+      );
+      // The ID of no blob is a miss, and a blob ID takes the place of a blob part.
+      await body(
+        await store(sharer, bytes('rejected'), undefined, { blobId: randomUUID(), status: 404 }),
+      );
+      await body(await store(sharer, bytes('rejected'), blob, { blobId: id, status: 400 }));
+      assert.equal(entries(await envelope(await lookup(sharer))).length, 1);
+    });
     await check('R2 multipart upload and download preserve bytes', async () => {
       const value = new Uint8Array(250000).fill(149),
         blob = new Uint8Array(5 * MiB + 17).fill(61);
       const key = bytes(`${prefix}-large`);
-      const stored = await envelope(await store(key, key, value, blob, { blobFirst: true }));
-      assert.deepEqual(newest(await envelope(await lookup(key, key)))['value'], value);
+      const stored = await envelope(await store(key, value, blob, { blobFirst: true }));
+      assert.deepEqual(newest(await envelope(await lookup(key)))['value'], value);
       assert.equal(
         digest(await body(await call('e2e', `blob/${blobId(stored)}`, 200))),
         digest(blob),
@@ -377,9 +477,9 @@ export async function runSuite(options: Options): Promise<Report> {
     await check('concurrent HTTP stores keep both complete generations', async () => {
       const key = bytes(`${prefix}-concurrent`);
       await Promise.all(
-        [0, 1].map(async (i) => body(await store(key, key, bytes(String(i)), bytes(String(i))))),
+        [0, 1].map(async (i) => body(await store(key, bytes(String(i)), bytes(String(i))))),
       );
-      const kept = entries(await envelope(await lookup(key, key)));
+      const kept = entries(await envelope(await lookup(key)));
       assert.equal(kept.length, 2);
       for (const entry of kept)
         assert.deepEqual(
@@ -407,18 +507,11 @@ export async function runSuite(options: Options): Promise<Report> {
         await admin.sql(
           "UPDATE scopes SET byte_limit = max(1, charged_bytes) WHERE scope_id = 'e2e'",
         );
-        await body(
-          await store(fixture.key, fixture.secondary, bytes('rejected'), undefined, {
-            status: 503,
-          }),
-        );
+        await body(await store(fixture.key, bytes('rejected'), undefined, { status: 503 }));
       } finally {
         await admin.sql("UPDATE scopes SET byte_limit = ? WHERE scope_id = 'e2e'", [Number(limit)]);
       }
-      assert.deepEqual(
-        newest(await envelope(await lookup(fixture.key, fixture.secondary)))['value'],
-        fixture.value,
-      );
+      assert.deepEqual(newest(await envelope(await lookup(fixture.key)))['value'], fixture.value);
     });
     if (options.full)
       await check('maximum values and concurrent 64 MiB HTTP uploads', async () => {
@@ -427,11 +520,9 @@ export async function runSuite(options: Options): Promise<Report> {
             const key = bytes(`${prefix}-maximum-${i}`),
               value = new Uint8Array(defaults.value).fill(17 + i);
             const blob = new Uint8Array(defaults.blob).fill(29 + i);
-            const stored = await envelope(
-              await store(key, key, value, blob, { blobFirst: i === 0 }),
-            );
+            const stored = await envelope(await store(key, value, blob, { blobFirst: i === 0 }));
             assert.equal(
-              digest(newest(await envelope(await lookup(key, key)))['value'] as Uint8Array),
+              digest(newest(await envelope(await lookup(key)))['value'] as Uint8Array),
               digest(value),
             );
             assert.equal(
@@ -459,8 +550,7 @@ export async function runSuite(options: Options): Promise<Report> {
         'UPDATE generations SET expires_at = 0, gc_after = 0 WHERE generation_id = ?',
         [expired.generation],
       );
-      await body(await lookup(expired.key, expired.secondary, 404));
-      await body(await lookup(bytes('missing'), expired.secondary, 404));
+      await body(await lookup(expired.key, undefined, 404));
       await body(await call('e2e', `blob/${expired.blobId}`, 404));
       if (options.cron) {
         const until = Date.now() + (options.cronTimeoutMs ?? 25 * 60000);

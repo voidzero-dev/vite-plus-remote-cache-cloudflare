@@ -125,6 +125,57 @@ test('operator setup validates before writes and preserves withdrawal on retries
     await runOperator(['policy', '--namespace', 'new', '--entries-per-key', '16'], io);
     const deeper = await h.db.prepare("SELECT * FROM scopes WHERE scope_id = 'new'").first();
     assert.equal(deeper!.entries_per_key, 16);
+    // More protected branches are full refs in the policy, and replacing them is a policy change.
+    assert.equal(deeper!.protected_branches, '[]');
+    for (const value of [
+      'refs/heads/next',
+      'a,,b',
+      'a b',
+      'a..b',
+      'b,-a',
+      'a/',
+      'a.lock',
+      'a~1',
+      '/a',
+    ])
+      await assert.rejects(
+        runOperator(['policy', '--namespace', 'new', '--protected-branches', value], io),
+        /branch names/,
+        value,
+      );
+    await assert.rejects(
+      runOperator(
+        [
+          'policy',
+          '--namespace',
+          'new',
+          '--protected-branches',
+          Array.from({ length: 17 }, (_, i) => `b${i}`).join(','),
+        ],
+        io,
+      ),
+      /at most 16/,
+    );
+    await runOperator(
+      ['policy', '--namespace', 'new', '--protected-branches', 'release/1.x,next,next'],
+      io,
+    );
+    const branches = await h.db.prepare("SELECT * FROM scopes WHERE scope_id = 'new'").first();
+    assert.equal(branches!.protected_branches, '["refs/heads/release/1.x","refs/heads/next"]');
+    assert.equal(branches!.policy_version, Number(deeper!.policy_version) + 1);
+    // A policy change that names no branches keeps them. An empty list clears them.
+    await runOperator(['policy', '--namespace', 'new', '--entries-per-key', '16'], io);
+    assert.equal(
+      (await h.db.prepare("SELECT * FROM scopes WHERE scope_id = 'new'").first())!
+        .protected_branches,
+      branches!.protected_branches,
+    );
+    await runOperator(['policy', '--namespace', 'new', '--protected-branches', ''], io);
+    assert.equal(
+      (await h.db.prepare("SELECT * FROM scopes WHERE scope_id = 'new'").first())!
+        .protected_branches,
+      '[]',
+    );
     assert.equal(config.workers_dev, false);
     assert.equal(config.preview_urls, false);
     assert.deepEqual(config.routes, [{ pattern: 'cache.example.com', custom_domain: true }]);
@@ -257,6 +308,8 @@ test('operator setup creates resources and initializes an empty database', async
         'on',
         '--entries-per-key',
         '4',
+        '--protected-branches',
+        'release/1.x',
       ],
       io,
     );
@@ -265,12 +318,13 @@ test('operator setup creates resources and initializes an empty database', async
     assert.deepEqual(JSON.parse(config.vars['NAMESPACES']!), ['test']);
     const scope = await h.db
       .prepare(
-        "SELECT endpoint, pull_requests, entries_per_key FROM scopes WHERE scope_id = 'test'",
+        "SELECT endpoint, pull_requests, entries_per_key, protected_branches FROM scopes WHERE scope_id = 'test'",
       )
       .first();
     assert.equal(scope!.endpoint, 'https://cache.example.com/projects/test');
     assert.equal(scope!.pull_requests, 1);
     assert.equal(scope!.entries_per_key, 4);
+    assert.equal(scope!.protected_branches, '["refs/heads/release/1.x"]');
   } finally {
     await h.close();
   }

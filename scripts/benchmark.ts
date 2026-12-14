@@ -3,7 +3,7 @@ import { writeFile } from 'node:fs/promises';
 import { URL } from 'node:url';
 import { arch, platform, cpus } from 'node:os';
 import { harness, bytes } from '../test/helpers.ts';
-import { decodeEnvelope, encodeEnvelope } from '../src/cbor.ts';
+import { decodeStore, encodeEnvelope } from '../src/cbor.ts';
 import { defaults, MiB } from '../src/limits.ts';
 
 // Profile only the application isolate, not the Node client or D1/R2 emulators.
@@ -96,9 +96,7 @@ try {
   }
   for (const mode of ['cold-jwks', 'warm-jwks'])
     await measure(mode, async () => {
-      const response = await h.store(bytes(mode), bytes(mode), new Uint8Array(250000), undefined, {
-        token,
-      });
+      const response = await h.store(bytes(mode), new Uint8Array(250000), undefined, { token });
       assert.equal(response.status, 200, await response.clone().text());
       await response.arrayBuffer();
     });
@@ -106,23 +104,20 @@ try {
     // Codec timings exclude JWT, blob size, and transport. Node CPU is labelled
     // separately; it must not be interpreted as Cloudflare's billed Worker CPU.
     const value = new Uint8Array(valueSize);
-    const envelope = encodeEnvelope({ key: bytes('codec'), secondary_key: bytes('codec'), value });
+    const envelope = encodeEnvelope({ key: bytes('codec'), value });
     // Fetch streams values from R2 without encoding them, so only store decoding is measured.
     const start = process.cpuUsage();
-    for (let i = 0; i < 100; i++) decodeEnvelope(envelope, true, defaults);
+    for (let i = 0; i < 100; i++) decodeStore(envelope, defaults);
     const cpu = process.cpuUsage(start);
     measurements.push({
       name: `cbor-decode-${valueSize}`,
       node_cpu_ms_per_operation: (cpu.user + cpu.system) / 100000,
     });
     await measure(`fetch-value-${valueSize}`, async () => {
-      assert.equal(
-        (await h.store(bytes('fetch'), bytes('fetch'), value, undefined, { token })).status,
-        200,
-      );
+      assert.equal((await h.store(bytes('fetch'), value, undefined, { token })).status, 200);
     });
     await measure(`fetch-response-${valueSize}`, async () => {
-      const response = await h.fetch(bytes('fetch'), bytes('fetch'));
+      const response = await h.fetch(bytes('fetch'));
       assert.equal(response.status, 200);
       await response.arrayBuffer();
     });
@@ -133,7 +128,6 @@ try {
         const result = await Promise.all(
           Array.from({ length: concurrency }, (_, i) =>
             h.store(
-              bytes(`size-${blobSize}-${i}`),
               bytes(`size-${blobSize}-${i}`),
               new Uint8Array(defaults.value),
               new Uint8Array(blobSize),

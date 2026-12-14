@@ -160,16 +160,7 @@ async function deploy(settings: Settings): Promise<Deployment> {
       subdomain: settings.subdomain,
       profile: settings.profile,
       bindings: { e2e: settings.repository },
-      setupArgs: [
-        '--retention-days',
-        '1',
-        '--byte-limit',
-        '2000000000',
-        '--entry-limit',
-        '1000',
-        '--association-limit',
-        '2000',
-      ],
+      setupArgs: ['--retention-days', '1', '--byte-limit', '2000000000', '--entry-limit', '1000'],
       async prepare(config, io) {
         checkConfig(config, settings);
         const existing = await query(
@@ -204,8 +195,8 @@ async function deploy(settings: Settings): Promise<Deployment> {
         await query(
           io,
           config,
-          `UPDATE scopes SET enabled = 1, writes_enabled = 1, pull_requests = 0,
-    byte_limit = 2000000000, entry_limit = 1000, association_limit = 2000`,
+          `UPDATE scopes SET enabled = 1, writes_enabled = 1, pull_requests = 0, protected_branches = '[]',
+    byte_limit = 2000000000, entry_limit = 1000`,
         );
       },
     },
@@ -215,7 +206,7 @@ async function deploy(settings: Settings): Promise<Deployment> {
   await mkdir(resultsDir, { recursive: true });
   await writeFile(
     new URL('manual-fetch.cbor', resultsDir),
-    encode({ key: fixture.key, secondary_key: fixture.secondary }),
+    encode({ key: fixture.key, accept: ['protected'] }),
   );
   await writeFile(
     new URL('manual-manifest.json', resultsDir),
@@ -255,6 +246,9 @@ async function verify(settings: Settings): Promise<void> {
       request: fetch,
       token: githubTokens(process.env),
       writes: settings.writes,
+      ...(settings.event === 'pull_request' && process.env['GITHUB_HEAD_REF']
+        ? { pullRequest: process.env['GITHUB_HEAD_REF'] }
+        : {}),
       full: false,
       cron: false,
       async record(value) {

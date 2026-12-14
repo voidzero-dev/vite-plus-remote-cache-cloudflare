@@ -1,6 +1,6 @@
 # Deploy a remote cache for your GitHub repository
 
-This guide deploys the service in your Cloudflare account and gives your repository its own cache endpoint. You can bind any **public repository on GitHub.com**. Setup reads its default branch and permits uploads from GitHub Actions `push` jobs on that branch. You can also [allow pull request uploads](#allow-pull-request-uploads), with the risk described there. All cache reads are public. Private repositories and other Git providers are not supported.
+This guide deploys the service in your Cloudflare account and gives your repository its own cache endpoint. You can bind any **public repository on GitHub.com**. Setup reads its default branch and permits uploads from GitHub Actions `push` jobs on that branch and from its merge queue. You can also [allow pull request uploads](#allow-pull-request-uploads), which the server keeps apart from the default branch's entries. All cache reads are public. Private repositories and other Git providers are not supported.
 
 **Status:** Experimental. This repository provides the Cloudflare remote cache server and operator CLI for Vite+ (`vp run`), which supports remote caching for sharing task outputs across CI runs. See the [Vite+ Remote Caching guide](https://viteplus.dev/guide/remote-caching) for full client setup details.
 
@@ -121,10 +121,10 @@ Use that complete endpoint, without a trailing slash, in your client. It is also
 
 Setup writes `wrangler.operator.json`, an ignored file containing resource IDs and deployment settings. Keep it for later operator commands and back it up. It contains no API token. Repeating setup preserves an existing repository binding and does not re-enable a disabled namespace. Use a separate service checkout and configuration file for each deployment.
 
-Omitting `--profile` selects `free`, with 16 generations per cleanup run. Defaults are seven days of retention, an 8 GB byte budget, 20,000 entries, and 20,000 secondary-key associations. Pending and retired uploads also consume the byte budget. To choose different limits during setup, add options such as:
+Omitting `--profile` selects `free`, with 16 generations per cleanup run. Defaults are seven days of retention, an 8 GB byte budget, and 20,000 entry keys. Pending and retired uploads also consume the byte budget. To choose different limits during setup, add options such as:
 
 ```text
---retention-days 30 --byte-limit 30000000000 --entry-limit 50000 --association-limit 50000
+--retention-days 30 --byte-limit 30000000000 --entry-limit 50000
 ```
 
 ### Select Paid when needed
@@ -167,7 +167,7 @@ An empty cache also returns `404` for a valid lookup until an authorized client 
 
 ## 5. Connect your application build
 
-`vp run` needs the complete namespace endpoint and a remote cache mode (`off`, `read`, or `read-write`). Pull request and other read-only CI jobs can read without credentials. For uploads, the job must run in the bound public repository on a `push` to its registered default branch. Grant that job `id-token: write`; GitHub documents this [OIDC permission and custom audiences](https://docs.github.com/en/actions/reference/security/oidc).
+`vp run` needs the complete namespace endpoint and a remote cache mode (`off`, `read`, or `read-write`). Pull request and other read-only CI jobs can read without credentials. For uploads, the job must run in the bound public repository on a `push` to its registered default branch, or in that branch's merge queue. To take pushes to release branches too, [register them as protected branches](README.md#protected-branches-and-merge-queues). Grant that job `id-token: write`; GitHub documents this [OIDC permission and custom audiences](https://docs.github.com/en/actions/reference/security/oidc).
 
 `vp run` requests a GitHub OIDC token whose audience is the endpoint (without a trailing slash), then sends the token as `Authorization: Bearer <token>` to `/store`. `GITHUB_TOKEN`, personal access tokens, and Cloudflare API tokens are not accepted as cache upload credentials. Tag and `workflow_dispatch` tokens cannot upload. PR tokens cannot upload unless the namespace [allows pull request uploads](#allow-pull-request-uploads). A default branch named `master` works when that is the branch saved by setup.
 
@@ -230,15 +230,15 @@ Making the GitHub repository private does not withdraw previously published cach
 
 ## Allow pull request uploads
 
-By default, only `push` jobs on the default branch can upload. As an interim measure, you can also accept uploads from `pull_request` runs in the bound repository whose PR targets that branch:
+By default, only `push` jobs on a protected branch and runs of its merge queue can upload. You can also accept uploads from `pull_request` runs in the bound repository, whatever branch the PR targets:
 
 ```sh
 pnpm operator policy --namespace web-app --pull-requests on
 ```
 
-For a new namespace, you can instead add `--pull-requests on` to its `setup` command. `--pull-requests off` withdraws the opt-in, and uploads already in progress then fail to publish. Same-repository PR jobs can then use the upload settings above, including `id-token: write`. PRs that target other branches, `pull_request_target`, `workflow_run`, tags, and workflows in fork repositories stay denied. The [authorization reference](README.md#pull-request-uploads) lists the signed claims the server checks.
+For a new namespace, you can instead add `--pull-requests on` to its `setup` command. `--pull-requests off` withdraws the opt-in, and uploads already in progress then fail to publish. Same-repository PR jobs can then use the upload settings above, including `id-token: write`. `pull_request_target`, `workflow_run`, tags, and workflows in fork repositories stay denied. The [authorization reference](README.md#pull-request-uploads) lists the signed claims the server checks.
 
-Understand the risk before enabling it. PR entries share the namespace with default-branch entries. Code from any PR branch in your repository, including Renovate dependency branches, runs before review and can publish an entry that a later default-branch build restores. That is why the opt-in is off by default. The long-term fix, [scoping pull request uploads to the pull request](https://github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/issues/16), is not implemented yet.
+The server files each PR's entries under the PR's head branch (`shared:<branch>`), apart from the `protected` entries that pushes store. A default-branch build reads `protected` entries and what its merge queue built, so it never restores what unreviewed code stored. A PR restores from `protected`, its own branch, and its base branch. PR entries still count against the namespace's byte and entry limits: watch `pnpm operator status`, and raise `--entry-limit` or `--byte-limit` before PR uploads fill the namespace.
 
 Fork PR runs carry your repository's IDs, so the server cannot tell them from same-repository PR runs. It relies on GitHub not granting `id-token: write` to fork PR workflows. GitHub grants fork PR workflows write permissions only when **Send write tokens to workflows from pull requests** is enabled, a setting [it offers for private repositories only](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#enabling-workflows-for-forks-of-private-repositories).
 

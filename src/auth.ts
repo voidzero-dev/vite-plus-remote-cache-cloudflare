@@ -65,12 +65,63 @@ export function githubKeys(): JWTVerifyGetKey {
 export interface WriteIdentity {
   exp: number;
   repository_id: string;
+  // Where the run's entries are kept: `protected`, `shared:<branch>` or `queue:<commit>`.
+  partition: string;
   workflow_ref?: string;
   run_id?: string;
   run_attempt?: string;
   sha?: string;
   event_name?: string;
   head_ref?: string;
+}
+
+// The refs whose pushes store `protected` entries: the default branch, and the other branches the
+// namespace registers.
+export function protectedRefs(scope: Pick<Scope, 'branch' | 'protected_branches'>): string[] {
+  const refs = [scope.branch];
+  const registered: unknown = JSON.parse(scope.protected_branches);
+  if (Array.isArray(registered))
+    for (const ref of registered)
+      if (typeof ref === 'string' && ref.startsWith('refs/heads/') && !refs.includes(ref))
+        refs.push(ref);
+  return refs;
+}
+
+// The partition a run's token earns, or null when the write policy rejects the run.
+// - A `push` to a protected branch stores `protected` entries.
+// - A `merge_group` run stores under `queue:` and the commit it builds. GitHub runs it on a branch
+//   `gh-readonly-queue/<target>/<name>`, and the target must be a protected branch. Its commit isn't
+//   on that branch yet, so its entries reach `protected` when the push to that commit stores them
+//   again.
+// - A `pull_request` run stores under `shared:` and its head branch, whatever its base, in a
+//   namespace that takes pull requests. GitHub signs `ref` `refs/pull/<number>/merge` for it. The
+//   `closed` run of a merged PR has the base branch in `ref` and is denied. Fork PR runs carry the
+//   base repository's IDs too; only GitHub withholding `id-token: write` from them keeps them out.
+// An event such as `pull_request_target` or `workflow_run` runs on a protected ref and can build
+// other code, so the ref alone earns nothing.
+function writerPartition(payload: JWTPayload, scope: Scope): string | null {
+  const { ref, sha, head_ref: head } = payload;
+  if (typeof ref !== 'string') return null;
+  const branches = protectedRefs(scope);
+  if (payload.event_name === 'push') return branches.includes(ref) ? 'protected' : null;
+  if (payload.event_name === 'merge_group') {
+    const queued = branches.some((branch) => {
+      const prefix = `refs/heads/gh-readonly-queue/${branch.slice('refs/heads/'.length)}/`;
+      return ref.startsWith(prefix) && /^[^/]+$/.test(ref.slice(prefix.length));
+    });
+    return queued && typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)
+      ? `queue:${sha}`
+      : null;
+  }
+  if (payload.event_name === 'pull_request')
+    return scope.pull_requests === 1 &&
+      /^refs\/pull\/[1-9][0-9]*\/merge$/.test(ref) &&
+      typeof head === 'string' &&
+      head.length > 0 &&
+      head.length <= 255
+      ? `shared:${head}`
+      : null;
+  return null;
 }
 
 export async function authorize(
@@ -142,21 +193,7 @@ export async function authorize(
   ) {
     throw new HttpError(401, 'invalid_token');
   }
-  // A `push` must update the registered branch. A namespace that opts in also accepts
-  // `pull_request` runs whose PR targets that branch. For those, GitHub signs `ref`
-  // `refs/pull/<number>/merge`, `ref_type` `branch`, and the target branch's short name (`main`)
-  // in `base_ref`. The `closed` run of a merged PR has the base branch in `ref` and is denied.
-  // Fork PR runs carry the base repository's IDs too; only GitHub withholding `id-token: write`
-  // from them keeps them out.
-  const event =
-    payload.event_name === 'push'
-      ? payload.ref === scope.branch
-      : payload.event_name === 'pull_request' &&
-        scope.pull_requests === 1 &&
-        typeof payload.ref === 'string' &&
-        /^refs\/pull\/[1-9][0-9]*\/merge$/.test(payload.ref) &&
-        typeof payload.base_ref === 'string' &&
-        `refs/heads/${payload.base_ref}` === scope.branch;
+  const partition = writerPartition(payload, scope);
   if (
     !scope.writes_enabled ||
     payload.aud !== scope.endpoint ||
@@ -164,11 +201,11 @@ export async function authorize(
     payload.repository_owner_id !== scope.repository_owner_id ||
     payload.repository_visibility !== 'public' ||
     payload.ref_type !== 'branch' ||
-    !event
+    partition === null
   ) {
     throw new HttpError(403, 'write_policy');
   }
-  const identity: WriteIdentity = { exp, repository_id: scope.repository_id };
+  const identity: WriteIdentity = { exp, repository_id: scope.repository_id, partition };
   for (const name of [
     'workflow_ref',
     'run_id',

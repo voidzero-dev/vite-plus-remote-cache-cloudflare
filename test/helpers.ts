@@ -11,6 +11,22 @@ export const bytes = (value: string) => new TextEncoder().encode(value);
 export const decodeResponse = async (response: Pick<Response, 'arrayBuffer'>) =>
   decode(new Uint8Array(await response.arrayBuffer()));
 
+// Claims GitHub signs for a same-repository `pull_request` run of `head` against `base`.
+export const pullRequest = (head: string, base = 'main', number = 27) => ({
+  event_name: 'pull_request',
+  ref: `refs/pull/${number}/merge`,
+  ref_type: 'branch',
+  base_ref: base,
+  head_ref: head,
+});
+// Claims GitHub signs for a merge queue run that builds `sha` for `branch`.
+export const mergeGroup = (sha: string, branch = 'main') => ({
+  event_name: 'merge_group',
+  ref: `refs/heads/gh-readonly-queue/${branch}/pr-27-${'0'.repeat(40)}`,
+  ref_type: 'branch',
+  sha,
+});
+
 export async function harness(
   options: {
     jwksStatus?: number;
@@ -71,14 +87,22 @@ export async function harness(
     // Apply every migration in order, like `wrangler d1 migrations apply`. Preserve complete
     // trigger bodies. Each prepared statement is a real D1 migration statement.
     const migrations = new URL('../migrations/', import.meta.url);
-    const statements: string[] = [];
+    const files: { name: string; statements: string[] }[] = [];
     for (const name of (await readdir(migrations)).filter((file) => file.endsWith('.sql')).sort())
-      statements.push(
-        ...(await readFile(new URL(name, migrations), 'utf8')).match(
+      files.push({
+        name,
+        statements: (await readFile(new URL(name, migrations), 'utf8')).match(
           /CREATE TRIGGER[\s\S]*?\nEND;|(?:CREATE TABLE|CREATE (?:UNIQUE )?INDEX|INSERT INTO|UPDATE|ALTER TABLE|DROP TRIGGER|DROP TABLE)[\s\S]*?;/g,
         )!,
+      });
+    // `only` picks migration files by name, to stop at an earlier schema and upgrade from it.
+    const migrate = (only: (name: string) => boolean = () => true) =>
+      db.batch(
+        files
+          .filter((file) => only(file.name))
+          .flatMap((file) => file.statements)
+          .map((sql) => db.prepare(sql)),
       );
-    const migrate = () => db.batch(statements.map((sql) => db.prepare(sql)));
     if (options.initializeDatabase !== false) {
       await migrate();
       for (const name of ['test', 'other'])
@@ -107,12 +131,19 @@ export async function harness(
         .setProtectedHeader({ alg: 'RS256', kid })
         .sign(pair.privateKey);
     }
+    // A store's metadata is `{ key, value }`, with `blob_id` in place of a blob part to share a blob
+    // the namespace holds. `fields` adds other fields, such as a version 1 client's `secondary_key`.
     async function store(
       key: Uint8Array,
-      secondary: Uint8Array,
       value: Uint8Array,
       blob?: Uint8Array,
-      options: { token?: string; scope?: string; blobFirst?: boolean } = {},
+      options: {
+        token?: string;
+        scope?: string;
+        blobFirst?: boolean;
+        blobId?: string;
+        fields?: Record<string, unknown>;
+      } = {},
     ) {
       const form = new FormData();
       const addBlob = () => {
@@ -120,9 +151,15 @@ export async function harness(
           form.append('blob', new Blob([blob], { type: 'application/octet-stream' }), 'blob');
       };
       if (options.blobFirst) addBlob();
+      const metadata = {
+        key,
+        value,
+        ...(options.blobId === undefined ? {} : { blob_id: options.blobId }),
+        ...options.fields,
+      };
       form.append(
         'metadata',
-        new Blob([encode({ key, secondary_key: secondary, value })], { type: 'application/cbor' }),
+        new Blob([encode(metadata)], { type: 'application/cbor' }),
         'metadata',
       );
       if (!options.blobFirst) addBlob();
@@ -140,11 +177,18 @@ export async function harness(
         body: await request.arrayBuffer(),
       });
     }
-    function fetch(key: Uint8Array, secondary: Uint8Array, scope = 'test') {
+    // A fetch names the partitions it accepts. Without `accept` the request has no such field, as
+    // a version 1 client's.
+    function fetch(
+      key: Uint8Array,
+      accept?: string[],
+      scope = 'test',
+      fields: Record<string, unknown> = {},
+    ) {
       return mf.dispatchFetch(`https://cache.example.com/projects/${scope}/fetch`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/cbor' },
-        body: encode({ key, secondary_key: secondary }),
+        body: encode({ key, ...(accept === undefined ? {} : { accept }), ...fields }),
       });
     }
     return {

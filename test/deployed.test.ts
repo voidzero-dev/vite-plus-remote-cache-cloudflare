@@ -6,9 +6,9 @@ import { retireTestData, seedManual, type Admin } from '../scripts/e2e/fixtures.
 import { githubTokens, settingsFrom } from '../scripts/ci.ts';
 
 const modes = [
-  { mode: 'read-only smoke', writes: false, full: false, checks: 8, runs: 2 },
-  { mode: 'push smoke', writes: true, full: false, checks: 13, runs: 2 },
-  { mode: 'push full', writes: true, full: true, checks: 14, runs: 1 },
+  { mode: 'read-only smoke', writes: false, full: false, checks: 10, runs: 2 },
+  { mode: 'push smoke', writes: true, full: false, checks: 15, runs: 2 },
+  { mode: 'push full', writes: true, full: true, checks: 16, runs: 1 },
 ];
 
 for (const { mode, writes, full, checks, runs } of modes)
@@ -54,6 +54,7 @@ for (const { mode, writes, full, checks, runs } of modes)
           deployment: 'suite-local',
           admin,
           writes,
+          ...(writes ? {} : { pullRequest: 'feature/cache' }),
           full,
           cron: full,
           cronTimeoutMs: 5000,
@@ -61,7 +62,14 @@ for (const { mode, writes, full, checks, runs } of modes)
           token: (aud) =>
             h.token({
               aud,
-              ...(writes ? {} : { event_name: 'pull_request', ref: 'refs/pull/718/merge' }),
+              ...(writes
+                ? {}
+                : {
+                    event_name: 'pull_request',
+                    ref: 'refs/pull/718/merge',
+                    head_ref: 'feature/cache',
+                    base_ref: 'main',
+                  }),
             }),
           async request(url, init) {
             // Serialize Node FormData before crossing Miniflare's fetch implementation.

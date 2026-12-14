@@ -2,6 +2,18 @@ export const MiB = 1024 * 1024;
 export const PART_SIZE = 5 * MiB;
 export const LEASE_SECONDS = 15 * 60;
 export const GRACE_SECONDS = 10 * 60;
+// The version of the HTTP API in docs/README.md, stated in `VP-Remote-Cache-Protocol`.
+export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_HEADER = 'VP-Remote-Cache-Protocol';
+// A fetch answers from at most this many partitions, and returns at most this many entries. Each
+// entry costs an R2 read, and Workers Free allows 50 subrequests per request. The runtime starts
+// six reads at a time and queues the rest until a read's response headers arrive.
+export const ACCEPT_LIMIT = 8;
+export const FETCH_ENTRY_LIMIT = 40;
+// An entry stored with the ID of a blob shares the blob's object while the object is younger than
+// this. The bucket's lifecycle rule deletes an object two days after the longest retention, counted
+// from its upload, so a younger object outlives the new entry. An older one is copied.
+export const SHARE_SECONDS = 24 * 60 * 60;
 
 export const defaults = {
   key: 16 * 1024,

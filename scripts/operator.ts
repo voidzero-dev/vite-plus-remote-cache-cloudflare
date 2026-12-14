@@ -79,6 +79,26 @@ function toggle(value: string | undefined): number | null {
   if (value !== 'on' && value !== 'off') throw new Error('Use on or off');
   return Number(value === 'on');
 }
+// Branches whose pushes and merge queues store protected entries, besides the default branch.
+// The policy holds them as a JSON array of full refs.
+export function protectedRefs(names: string[]): string {
+  if (names.length > 16) throw new Error('A namespace registers at most 16 protected branches');
+  for (const name of names)
+    if (
+      !name ||
+      name.length > 255 ||
+      name.startsWith('refs/') ||
+      // The names `git check-ref-format` refuses, and a comma, which separates names in `--protected-branches`.
+      /[\p{Cc}\s~^:?*[\\,]|\.\.|@\{|\/\/|^[-/.]|\/\.|[/.]$|\.lock(?:\/|$)/u.test(name)
+    )
+      throw new Error('Use branch names, such as release/1.x');
+  return JSON.stringify([...new Set(names)].map((name) => `refs/heads/${name}`));
+}
+// `--protected-branches release/1.x,next`. An empty value registers none.
+function protectedBranches(value: string | undefined): string | null {
+  if (value === undefined) return null;
+  return protectedRefs(value ? value.split(',') : []);
+}
 function identifier(value: string | undefined): string {
   if (!value || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(value))
     throw new Error('Use a lowercase name with letters, digits, and hyphens (1–63 characters)');
@@ -220,8 +240,8 @@ export async function runOperator(
       'retention-days': { type: 'string' },
       'byte-limit': { type: 'string' },
       'entry-limit': { type: 'string' },
-      'association-limit': { type: 'string' },
       'entries-per-key': { type: 'string' },
+      'protected-branches': { type: 'string' },
       enabled: { type: 'string' },
       writes: { type: 'string' },
       'pull-requests': { type: 'string' },
@@ -242,17 +262,13 @@ export async function runOperator(
     )
   )
     throw new Error('Unknown command');
-  for (const name of [
-    'retention-days',
-    'byte-limit',
-    'entry-limit',
-    'association-limit',
-  ] as const) {
+  for (const name of ['retention-days', 'byte-limit', 'entry-limit'] as const) {
     if (values[name] !== undefined) positive(values[name], 1);
   }
   if (values['retention-days'] && positive(values['retention-days'], 7) > 365)
     throw new Error('Retention cannot exceed 365 days');
   entriesPerKey(values['entries-per-key']);
+  protectedBranches(values['protected-branches']);
   toggle(values.enabled);
   toggle(values.writes);
   toggle(values['pull-requests']);
@@ -326,7 +342,7 @@ export async function runOperator(
     await query(
       io,
       config,
-      `INSERT INTO scopes (scope_id, endpoint, repository, repository_id, repository_owner_id, branch, pull_requests, retention_seconds, byte_limit, entry_limit, association_limit, entries_per_key)
+      `INSERT INTO scopes (scope_id, endpoint, repository, repository_id, repository_owner_id, branch, protected_branches, pull_requests, retention_seconds, byte_limit, entry_limit, entries_per_key)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(scope_id) DO NOTHING`,
       [
         namespace,
@@ -335,24 +351,19 @@ export async function runOperator(
         repo.id,
         repo.owner,
         repo.branch,
+        protectedBranches(values['protected-branches']) ?? '[]',
         toggle(values['pull-requests']) ?? 0,
         positive(values['retention-days'], 7) * 86400,
         positive(values['byte-limit'], 8000000000),
         positive(values['entry-limit'], 20000),
-        positive(values['association-limit'], 20000),
         entriesPerKey(values['entries-per-key']) ?? 8,
       ],
     );
     await query(
       io,
       config,
-      `UPDATE deployment SET byte_limit = coalesce(?, byte_limit),
-      entry_limit = coalesce(?, entry_limit), association_limit = coalesce(?, association_limit)`,
-      [
-        optionalPositive(values['byte-limit']),
-        optionalPositive(values['entry-limit']),
-        optionalPositive(values['association-limit']),
-      ],
+      `UPDATE deployment SET byte_limit = coalesce(?, byte_limit), entry_limit = coalesce(?, entry_limit)`,
+      [optionalPositive(values['byte-limit']), optionalPositive(values['entry-limit'])],
     );
     const scopes = await query(io, config, 'SELECT scope_id, endpoint FROM scopes');
     config.vars['NAMESPACES'] = JSON.stringify(scopes.map((row) => text(row['scope_id'])));
@@ -400,13 +411,12 @@ export async function runOperator(
       io,
       config,
       `UPDATE deployment SET enabled = coalesce(?, enabled), writes_enabled = coalesce(?, writes_enabled),
-      byte_limit = coalesce(?, byte_limit), entry_limit = coalesce(?, entry_limit), association_limit = coalesce(?, association_limit)`,
+      byte_limit = coalesce(?, byte_limit), entry_limit = coalesce(?, entry_limit)`,
       [
         toggle(values.enabled),
         toggle(values.writes),
         optionalPositive(values['byte-limit']),
         optionalPositive(values['entry-limit']),
-        optionalPositive(values['association-limit']),
       ],
     );
     return;
@@ -514,17 +524,17 @@ export async function runOperator(
     io,
     config,
     `UPDATE scopes SET enabled = coalesce(?, enabled), writes_enabled = coalesce(?, writes_enabled),
-    pull_requests = coalesce(?, pull_requests), retention_seconds = coalesce(?, retention_seconds), byte_limit = coalesce(?, byte_limit), entry_limit = coalesce(?, entry_limit),
-    association_limit = coalesce(?, association_limit), entries_per_key = coalesce(?, entries_per_key),
-    policy_version = policy_version + 1 WHERE scope_id = ?`,
+    pull_requests = coalesce(?, pull_requests), protected_branches = coalesce(?, protected_branches),
+    retention_seconds = coalesce(?, retention_seconds), byte_limit = coalesce(?, byte_limit), entry_limit = coalesce(?, entry_limit),
+    entries_per_key = coalesce(?, entries_per_key), policy_version = policy_version + 1 WHERE scope_id = ?`,
     [
       toggle(values.enabled),
       toggle(values.writes),
       toggle(values['pull-requests']),
+      protectedBranches(values['protected-branches']),
       values['retention-days'] ? positive(values['retention-days'], 7) * 86400 : null,
       optionalPositive(values['byte-limit']),
       optionalPositive(values['entry-limit']),
-      optionalPositive(values['association-limit']),
       entriesPerKey(values['entries-per-key']),
       namespace,
     ],

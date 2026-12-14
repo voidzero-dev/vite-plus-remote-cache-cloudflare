@@ -1,25 +1,134 @@
 import assert from 'node:assert/strict';
 import { test } from 'vite-plus/test';
 import { decode, encode } from 'cborg';
-import { decodeEnvelope, encodeEnvelope } from '../src/cbor.ts';
-import { pump } from '../src/fetch.ts';
+import { decodeFetch, decodeStore, encodeEnvelope } from '../src/cbor.ts';
+import { acceptedPartitions, pump } from '../src/fetch.ts';
 import { defaults } from '../src/limits.ts';
 import { multipart } from '../src/multipart.ts';
 import { collect, Deadline, Input } from '../src/streams.ts';
 import fixtures from './fixtures/protocol.json';
 
+const bytes = (value: string) => new TextEncoder().encode(value);
+const hex = (value: string) => new Uint8Array(Buffer.from(value, 'hex'));
+
 test('CBOR fixtures preserve opaque, empty, indefinite, and noncanonical bytes', () => {
+  // The fixtures are a version 1 client's requests. Its `secondary_key` is a field this version
+  // doesn't know.
   for (const fixture of fixtures.fetch) {
-    const actual = decodeEnvelope(Buffer.from(fixture.hex, 'hex'), false, defaults);
+    const actual = decodeFetch(Buffer.from(fixture.hex, 'hex'), defaults);
     assert.deepEqual(Array.from(actual.key), fixtures.expectedKey, fixture.name);
-    assert.deepEqual(Array.from(actual.secondary_key), fixtures.expectedSecondaryKey, fixture.name);
+    assert.equal(actual.accept, null, fixture.name);
   }
   const value = Uint8Array.of(0, 255, 159, 255);
-  assert.deepEqual(decode(encodeEnvelope({ kind: 'fallback', key: value, blob_id: null })), {
-    kind: 'fallback',
+  assert.deepEqual(decode(encodeEnvelope({ kind: 'exact', key: value, blob_id: null })), {
+    kind: 'exact',
     key: value,
     blob_id: null,
   });
+});
+
+test('a fetch names partitions, and fields of a later version are skipped', () => {
+  const key = Uint8Array.of(0, 255);
+  assert.deepEqual(decodeFetch(encode({ key }), defaults), { key, accept: null });
+  assert.deepEqual(
+    decodeFetch(encode({ key, accept: ['protected', 'shared:feature', 'queue:c1'] }), defaults),
+    { key, accept: ['protected', 'shared:feature', 'queue:c1'] },
+  );
+  assert.deepEqual(decodeFetch(encode({ accept: [], key }), defaults), { key, accept: [] });
+  // Items that aren't text are skipped, as is a name too long to be a partition's.
+  assert.deepEqual(
+    decodeFetch(
+      encode({ key, accept: [1, 'protected', null, ['shared:nested'], 'x'.repeat(1025), 'b'] }),
+      defaults,
+    ),
+    { key, accept: ['protected', 'b'] },
+  );
+  // An indefinite array, with a chunked name and an integer.
+  const indefinite = hex(
+    'a2636b657940666163636570749f6970726f7465637465647f63736861657265643a78ff01ff',
+  );
+  assert.deepEqual(decodeFetch(indefinite, defaults), {
+    key: new Uint8Array(),
+    accept: ['protected', 'shared:x'],
+  });
+  // Unknown fields of every type, before and after the known ones.
+  const later = {
+    future: { list: [1, -2, 2.5, null, true, undefined, { bytes: new Uint8Array(3) }], text: 'x' },
+    key,
+    big: 2n ** 63n,
+    accept: ['protected'],
+    secondary_key: new Uint8Array(),
+  };
+  assert.deepEqual(decodeFetch(encode(later), defaults), { key, accept: ['protected'] });
+  // A name longer than any this version knows is another unknown field.
+  assert.deepEqual(decodeFetch(encode({ ['n'.repeat(300)]: 1, key }), defaults), {
+    key,
+    accept: null,
+  });
+  // A tagged value, a 64-bit float, a one-byte simple value, and indefinite strings and containers.
+  for (const unknown of [
+    'c11a514b67b0',
+    'fb3ff8000000000000',
+    'f8ff',
+    '5f4100ff',
+    '9fbf6161f4ffff',
+  ])
+    assert.deepEqual(
+      decodeFetch(hex(`a2617a${unknown}636b657940`), defaults),
+      { key: new Uint8Array(), accept: null },
+      unknown,
+    );
+  assert.deepEqual(acceptedPartitions(null), ['protected']);
+  assert.deepEqual(acceptedPartitions([]), []);
+  assert.deepEqual(
+    acceptedPartitions([
+      'shared:a/b',
+      'protected',
+      'shared:',
+      'queue:',
+      'local',
+      'Protected',
+      'shared:a/b',
+      'queue:c1',
+    ]),
+    ['shared:a/b', 'protected', 'queue:c1'],
+  );
+  assert.deepEqual(
+    acceptedPartitions(Array.from({ length: 12 }, (_, i) => `shared:${i}`)),
+    Array.from({ length: 8 }, (_, i) => `shared:${i}`),
+  );
+});
+
+test('store metadata takes a blob ID in place of a blob, and skips other fields', () => {
+  const key = bytes('k'),
+    value = Uint8Array.of(0, 255);
+  assert.deepEqual(decodeStore(encode({ key, value }), defaults), { key, value, blob_id: null });
+  assert.deepEqual(decodeStore(encode({ value, blob_id: 'b1', key }), defaults), {
+    key,
+    value,
+    blob_id: 'b1',
+  });
+  assert.deepEqual(
+    decodeStore(encode({ key, secondary_key: bytes('s'), value, blob_id: null }), defaults),
+    { key, value, blob_id: null },
+  );
+  assert.deepEqual(decodeStore(encode({ key, ['n'.repeat(300)]: [value], value }), defaults), {
+    key,
+    value,
+    blob_id: null,
+  });
+  for (const invalid of [
+    { key },
+    { value },
+    { key, value, blob_id: 1 },
+    { key, value, blob_id: bytes('b1') },
+    { key: 'k', value },
+  ])
+    assert.throws(() => decodeStore(encode(invalid), defaults), { status: 400 });
+  assert.throws(
+    () => decodeStore(encode({ key, value: new Uint8Array(defaults.value + 1) }), defaults),
+    { status: 413 },
+  );
 });
 
 test('multipart accepts bounded preamble, padding, and epilogue and rejects invalid parts', async () => {
@@ -52,24 +161,36 @@ test('multipart accepts bounded preamble, padding, and epilogue and rejects inva
 
 test('CBOR rejects duplicate, missing, wrong-type, nested, oversized, and trailing fields', () => {
   for (const hex of [
+    // `key` twice, no `key`, and a `key` that is text or an array.
     'a2636b657940636b657940',
-    'a1636b657940',
+    'a16d7365636f6e646172795f6b657940',
     'a2636b6579606d7365636f6e646172795f6b657940',
     'a2636b657981406d7365636f6e646172795f6b657940',
-    'a2636b65795bffffffffffffffff',
+    // A trailing byte, a missing field, and a map that never ends.
     'a2636b6579406d7365636f6e646172795f6b65794000',
+    'a2636b657940',
+    'bf636b657940',
+    // `accept` twice, and an `accept` that isn't an array.
+    'a3636b657940666163636570748066616363657074 80'.replace(' ', ''),
+    'a2636b657940666163636570746970726f746563746564',
+    // A name that isn't text, a break outside a container, a reserved value, and a field nested
+    // deeper than a later version's would be.
+    'a2636b65794001f4',
+    'a2636b657940617aff',
+    'a2636b657940617afc',
+    `a2636b657940617a${'81'.repeat(20)}00`,
+    // An unknown field cut short.
+    'a2636b657940617a5803',
   ]) {
-    assert.throws(() => decodeEnvelope(Buffer.from(hex, 'hex'), false, defaults));
+    assert.throws(() => decodeFetch(Buffer.from(hex, 'hex'), defaults), { status: 400 }, hex);
   }
-  assert.throws(
-    () =>
-      decodeEnvelope(
-        encode({ key: new Uint8Array(defaults.key + 1), secondary_key: new Uint8Array() }),
-        false,
-        defaults,
-      ),
-    { status: 413 },
-  );
+  // A key longer than the limit, and a length no key can have.
+  assert.throws(() => decodeFetch(encode({ key: new Uint8Array(defaults.key + 1) }), defaults), {
+    status: 413,
+  });
+  assert.throws(() => decodeFetch(Buffer.from('a2636b65795bffffffffffffffff', 'hex'), defaults), {
+    status: 413,
+  });
 });
 
 test('multipart accepts every split point, either part order, and boundary-like blob bytes', async () => {

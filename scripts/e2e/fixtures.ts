@@ -21,7 +21,7 @@ export interface Fixture {
   scope: string;
   generation: string;
   key: Uint8Array;
-  secondary: Uint8Array;
+  partition: string;
   value: Uint8Array;
   blob: Uint8Array | undefined;
   blobId: string | null;
@@ -35,32 +35,32 @@ export async function seed(
   label: string,
   value: Uint8Array,
   blob?: Uint8Array,
+  partition = 'protected',
 ): Promise<Fixture> {
   const generation = randomUUID();
   const key = bytes(label);
-  const secondary = bytes(`${label}-secondary`);
   const valueObject = `${scope}/${generation}/value`;
   const blobObject = `${scope}/${generation}/blob`;
   const blobId = blob === undefined ? null : randomUUID();
   await admin.sql(
     `INSERT INTO generations
-    (generation_id, scope_id, state, policy_version, token_exp, lease_until, gc_after,
+    (generation_id, scope_id, partition, state, policy_version, token_exp, lease_until, gc_after,
       value_object, blob_object, charged_bytes)
-    SELECT ?, scope_id, 'uploading', policy_version, unixepoch() + 900, unixepoch() + 900,
+    SELECT ?, scope_id, ?, 'uploading', policy_version, unixepoch() + 900, unixepoch() + 900,
       unixepoch() + 1500, ?, ?, ? FROM scopes WHERE scope_id = ?`,
-    [generation, valueObject, blobObject, value.length + (blob?.length ?? 0), scope],
+    [generation, partition, valueObject, blobObject, value.length + (blob?.length ?? 0), scope],
   );
   await admin.put(valueObject, value);
   if (blob !== undefined) await admin.put(blobObject, blob);
   // Use the production publication trigger; no test endpoint or signing-key bypass exists.
   await admin.sql(
-    `UPDATE generations SET state = 'ready', key = ${sqlBytes(key)},
-    secondary_key = ${sqlBytes(secondary)}, blob_id = ?, value_size = ?, blob_size = ?,
+    `UPDATE generations SET state = 'ready', key = ${sqlBytes(key)}, blob_id = ?1,
+    blob_uploaded_at = (CASE WHEN ?1 IS NULL THEN NULL ELSE created_at END), value_size = ?2, blob_size = ?3,
     expires_at = unixepoch() + 86400, gc_after = unixepoch() + 86400
-    WHERE generation_id = ?`,
+    WHERE generation_id = ?4`,
     [blobId, value.length, blob?.length ?? 0, generation],
   );
-  return { scope, generation, key, secondary, value, blob, blobId, valueObject, blobObject };
+  return { scope, generation, key, partition, value, blob, blobId, valueObject, blobObject };
 }
 
 export async function retireTestData(admin: Admin): Promise<void> {

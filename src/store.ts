@@ -1,13 +1,15 @@
-import { cborResponse, decodeEnvelope, type StoreMetadata } from './cbor.ts';
+import { cborResponse, decodeStore, type StoreMetadata } from './cbor.ts';
 import {
   abandon,
+  extend,
   publish,
   recordMultipart,
   reserve,
+  selectSharedBlob,
   type Generation,
   type Scope,
 } from './database.ts';
-import { badRequest, tooLarge, unavailable } from './errors.ts';
+import { badRequest, HttpError, tooLarge, unavailable } from './errors.ts';
 import { PART_SIZE, type Limits } from './limits.ts';
 import { boundaryFrom, multipart } from './multipart.ts';
 import { collect, contentLength, Deadline, Input } from './streams.ts';
@@ -73,6 +75,49 @@ async function uploadBlob(
   generation.blob_id = crypto.randomUUID();
 }
 
+// Give the generation the blob that `blobId` names, which a fetch returned, in place of an upload.
+// The server must keep the blob for as long as the new entry. A young object outlives the entry, so
+// the generation names that object. An older one would reach the bucket's lifecycle rule first, so
+// the generation gets a copy. Either way the entry keeps the blob's ID.
+async function shareBlob(
+  env: Env,
+  generation: Generation,
+  blobId: string,
+  deadline: Deadline,
+  stats: Observations,
+): Promise<void> {
+  if (!/^[0-9a-f-]{36}$/.test(blobId)) throw new HttpError(404, 'blob_missing');
+  const source = await deadline.run(
+    selectSharedBlob(env.INDEX, generation.scope_id, blobId, stats),
+  );
+  if (!source) throw new HttpError(404, 'blob_missing');
+  generation.blob_id = blobId;
+  generation.blob_size = source.blob_size;
+  if (source.shareable) {
+    generation.blob_object = source.blob_object;
+    generation.shared_blob = { uploaded_at: source.blob_uploaded_at };
+    return;
+  }
+  await deadline.run(
+    extend(env.INDEX, generation, generation.value_size + source.blob_size, stats),
+  );
+  stats.r2_operations += 2;
+  const object = await deadline.run(env.ARTIFACTS.get(source.blob_object));
+  if (!object) throw new HttpError(404, 'blob_missing');
+  if (object.size !== source.blob_size) {
+    void object.body.cancel().catch(() => {});
+    unavailable();
+  }
+  // R2 takes a stream of known length.
+  const copy = await deadline.run(
+    env.ARTIFACTS.put(
+      generation.blob_object,
+      object.body.pipeThrough(new FixedLengthStream(object.size)),
+    ),
+  );
+  if (!copy) unavailable();
+}
+
 export async function store(
   request: Request,
   env: Env,
@@ -86,7 +131,7 @@ export async function store(
   const boundary = boundaryFrom(request.headers.get('Content-Type'));
   const length = contentLength(request, limits.store);
   const generation = await deadline.run(
-    reserve(env.INDEX, scope, identity.exp, length ?? limits.store, stats),
+    reserve(env.INDEX, scope, identity, length ?? limits.store, stats),
   );
   let input: Input | undefined;
   try {
@@ -94,7 +139,7 @@ export async function store(
     let metadata: StoreMetadata | undefined;
     for await (const part of multipart(input, boundary, limits.headers)) {
       if (part.name === 'metadata') {
-        metadata = decodeEnvelope(await collect(part.body, limits.metadata), true, limits);
+        metadata = decodeStore(await collect(part.body, limits.metadata), limits);
         generation.value_size = metadata.value.length;
         stats.r2_operations++;
         const result = await deadline.run(
@@ -106,8 +151,13 @@ export async function store(
       }
     }
     if (!metadata || (length !== null && input.bytes !== length)) badRequest();
+    if (metadata.blob_id !== null) {
+      // A store names a blob in place of uploading one.
+      if (generation.blob_id !== null) badRequest();
+      await shareBlob(env, generation, metadata.blob_id, deadline, stats);
+    }
     deadline.check();
-    await deadline.run(publish(env.INDEX, generation, metadata.key, metadata.secondary_key, stats));
+    await deadline.run(publish(env.INDEX, generation, metadata.key, stats));
     return cborResponse({ blob_id: generation.blob_id });
   } catch (error) {
     // Publication is never deferred. Only cleanup can continue after the response.

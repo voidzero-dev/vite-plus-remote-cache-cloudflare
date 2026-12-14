@@ -22,7 +22,7 @@ export async function checkDeployment(
   const checks = [
     { path: 'store', status: enabled ? 401 : 404, body: undefined },
     { path: 'fetch', status: enabled ? 400 : 404, body: new Uint8Array() },
-    { path: 'fetch', status: 404, body: encode({ key, secondary_key: key }) },
+    { path: 'fetch', status: 404, body: encode({ key, accept: ['protected'] }) },
   ];
   for (const check of checks) {
     const response = await request(`${endpoint}/${check.path}`, {

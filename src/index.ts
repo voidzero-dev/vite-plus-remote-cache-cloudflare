@@ -2,7 +2,7 @@ import { authorize, githubKeys, type WriteIdentity } from './auth.ts';
 import { cleanup, getScope, selectBlob } from './database.ts';
 import { errorResponse, HttpError, unavailable } from './errors.ts';
 import { fetchMetadata } from './fetch.ts';
-import { limitsFrom } from './limits.ts';
+import { limitsFrom, PROTOCOL_HEADER, PROTOCOL_VERSION } from './limits.ts';
 import { store } from './store.ts';
 import { Deadline } from './streams.ts';
 import { Admission } from './admission.ts';
@@ -10,6 +10,15 @@ import { Observations } from './observations.ts';
 
 const keys = githubKeys();
 const admission = new Admission();
+
+// The protocol version a client states. A request without the header comes from a version 1
+// client. The client sets the value, so it only feeds the logs: no request is granted or refused by
+// it.
+function clientProtocol(request: Request): number | 'invalid' {
+  const stated = request.headers.get(PROTOCOL_HEADER);
+  if (stated === null) return 1;
+  return /^[1-9][0-9]{0,5}$/.test(stated.trim()) ? Number(stated.trim()) : 'invalid';
+}
 
 export default {
   async fetch(request, env, ctx) {
@@ -55,9 +64,8 @@ export default {
         response = await store(request, env, ctx, scope, identity, limits, deadline, stats);
         outcome = 'stored';
       } else if (operation === 'fetch') {
-        const result = await fetchMetadata(request, env, ctx, scopeId, limits, deadline, stats);
-        response = result.response;
-        outcome = result.kind;
+        response = await fetchMetadata(request, env, ctx, scopeId, limits, deadline, stats);
+        outcome = 'exact';
       } else {
         const selected = await deadline.run(selectBlob(env.INDEX, scopeId, route[3]!, stats));
         if (!selected) throw new HttpError(404, 'blob_missing');
@@ -83,6 +91,9 @@ export default {
       deadline?.dispose();
       release?.();
     }
+    // Every answer states the protocol version, an error included: a client takes an answer
+    // without it as a version 1 server's.
+    response.headers.set(PROTOCOL_HEADER, String(PROTOCOL_VERSION));
     response.headers.set('X-Request-Id', id);
     response.headers.set('X-Remote-Cache-Deployment', env.DEPLOYMENT_ID ?? 'local');
     const sample = Math.min(1, Math.max(0, Number(env.LOG_SAMPLE_RATE) || 0));
@@ -93,6 +104,7 @@ export default {
           request_id: id,
           scope: scopeId,
           operation,
+          client_protocol: clientProtocol(request),
           status: response.status,
           outcome,
           ...(response.status >= 400 ? { error_class: outcome } : {}),
@@ -109,6 +121,7 @@ export default {
                 sha: identity.sha,
                 event_name: identity.event_name,
                 head_ref: identity.head_ref,
+                partition: identity.partition,
               }
             : {}),
         }),
