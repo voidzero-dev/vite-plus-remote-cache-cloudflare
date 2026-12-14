@@ -36,23 +36,35 @@ export function binary(bytes: Uint8Array): ArrayBuffer {
   return bytes.slice().buffer;
 }
 
+const scopeQuery = `SELECT s.*, (s.writes_enabled AND d.writes_enabled) AS writes_enabled
+      FROM scopes s, deployment d WHERE s.scope_id = ? AND s.enabled = 1 AND d.enabled = 1`;
+
 export async function getScope(db: D1Database, id: string, stats?: Observations): Promise<Scope> {
   let scope: Scope | null;
   try {
-    const { results } = await measured(
-      db
-        .prepare(`SELECT s.*, (s.writes_enabled AND d.writes_enabled) AS writes_enabled
-      FROM scopes s, deployment d WHERE s.scope_id = ? AND s.enabled = 1 AND d.enabled = 1`)
-        .bind(id)
-        .all<Scope>(),
-      stats,
-    );
+    const { results } = await measured(db.prepare(scopeQuery).bind(id).all<Scope>(), stats);
     scope = results[0] ?? null;
   } catch {
     unavailable();
   }
   if (!scope) throw new HttpError(404, 'unknown_scope');
   return scope;
+}
+
+async function scopedRead<T>(
+  db: D1Database,
+  scope: string,
+  read: D1PreparedStatement,
+  stats?: Observations,
+): Promise<T[]> {
+  let results: D1Result[];
+  try {
+    results = await measured(db.batch([db.prepare(scopeQuery).bind(scope), read]), stats);
+  } catch {
+    unavailable();
+  }
+  if (!results[0]?.results.length) throw new HttpError(404, 'unknown_scope');
+  return results[1]!.results as T[];
 }
 
 export async function selectEntries(
@@ -64,11 +76,11 @@ export async function selectEntries(
 ): Promise<Entries> {
   // One statement reads the key's newest live entries and the association in one SQLite snapshot.
   // The association is used only when the key has no live entry.
-  let results: Selection[];
-  try {
-    ({ results } = await measured(
-      db
-        .prepare(`
+  const results = await scopedRead<Selection>(
+    db,
+    scope,
+    db
+      .prepare(`
       SELECT * FROM (
         SELECT g.*, e.key, 'exact' AS kind, 0 AS priority, e.seq
         FROM entries e JOIN generations g ON g.generation_id = e.generation_id
@@ -87,13 +99,9 @@ export async function selectEntries(
           AND s.enabled = 1 AND d.enabled = 1
         LIMIT 1)
       ORDER BY priority, seq DESC`)
-        .bind(scope, binary(key), binary(secondary))
-        .all<Selection>(),
-      stats,
-    ));
-  } catch {
-    unavailable();
-  }
+      .bind(scope, binary(key), binary(secondary)),
+    stats,
+  );
   const exact = results.filter((row) => row.kind === 'exact');
   if (exact.length) return { kind: 'exact', entries: exact };
   const fallback = results[0];
@@ -106,20 +114,17 @@ export async function selectBlob(
   blob: string,
   stats?: Observations,
 ): Promise<Generation | null> {
-  try {
-    const { results } = await measured(
-      db
-        .prepare(`SELECT g.* FROM generations g JOIN scopes s ON s.scope_id = g.scope_id CROSS JOIN deployment d
+  const results = await scopedRead<Generation>(
+    db,
+    scope,
+    db
+      .prepare(`SELECT g.* FROM generations g JOIN scopes s ON s.scope_id = g.scope_id CROSS JOIN deployment d
       WHERE g.scope_id = ? AND g.blob_id = ? AND s.enabled = 1 AND d.enabled = 1
         AND ((g.state = 'ready' AND g.expires_at > unixepoch()) OR (g.state = 'retired' AND g.gc_after > unixepoch()))`)
-        .bind(scope, blob)
-        .all<Generation>(),
-      stats,
-    );
-    return results[0] ?? null;
-  } catch {
-    unavailable();
-  }
+      .bind(scope, blob),
+    stats,
+  );
+  return results[0] ?? null;
 }
 
 export async function reserve(

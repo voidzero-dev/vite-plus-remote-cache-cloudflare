@@ -6,6 +6,7 @@ export class Observations {
   d1_queries = 0;
   d1_storage_bytes = 0;
   r2_operations = 0;
+  r2_ms = 0;
 
   toJSON() {
     return {
@@ -16,6 +17,7 @@ export class Observations {
       d1_queries: this.d1_queries,
       d1_storage_bytes: this.d1_storage_bytes,
       r2_operations: this.r2_operations,
+      r2_ms: this.r2_ms,
     };
   }
 }
@@ -37,5 +39,15 @@ export async function measured<T extends D1Result | D1Result[]>(
     return result;
   } finally {
     if (stats) stats.d1_ms += Date.now() - start;
+  }
+}
+
+export async function timedR2<T>(operation: Promise<T>, stats: Observations): Promise<T> {
+  const start = Date.now();
+  stats.r2_operations++;
+  try {
+    return await operation;
+  } finally {
+    stats.r2_ms = Math.max(stats.r2_ms, Date.now() - start);
   }
 }
