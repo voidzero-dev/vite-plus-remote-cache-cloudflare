@@ -336,6 +336,7 @@ export async function runOperator(
     config.workers_dev = origin.hostname.endsWith('.workers.dev');
     if (!config.workers_dev) config.routes = [{ pattern: origin.hostname, custom_domain: true }];
     config.vars['GC_BATCH_SIZE'] = profile === 'free' ? '16' : '256';
+    config.vars['FETCH_ENTRY_LIMIT'] = profile === 'free' ? '40' : '128';
     await io.writeConfig(config);
     await io.wrangler(['d1', 'migrations', 'apply', 'INDEX', '--remote', '--config', configPath]);
     // Repeated setup only creates a missing policy; it never re-enables a withdrawn scope.

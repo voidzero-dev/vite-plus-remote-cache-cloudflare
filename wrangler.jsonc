@@ -26,6 +26,7 @@
     "NAMESPACES": "[]",
     "LIMITS": "{}",
     "GC_BATCH_SIZE": "16",
+    "FETCH_ENTRY_LIMIT": "40",
     "LOG_SAMPLE_RATE": "0.1",
   },
 }

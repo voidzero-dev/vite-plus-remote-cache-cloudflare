@@ -315,6 +315,7 @@ test('operator setup creates resources and initializes an empty database', async
     );
     assert.ok(database && bucket && deployed);
     assert.equal(config.vars['GC_BATCH_SIZE'], '16');
+    assert.equal(config.vars['FETCH_ENTRY_LIMIT'], '40');
     assert.deepEqual(JSON.parse(config.vars['NAMESPACES']!), ['test']);
     const scope = await h.db
       .prepare(

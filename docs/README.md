@@ -38,7 +38,7 @@ Each entry lives in the partition its writer's token earns. The server derives t
 
 `<commit>` is the token's `sha`, the commit the queue builds. `<branch>` is the token's `head_ref`, the pull request's head branch.
 
-A fetch answers from the partitions its `accept` field names: those partitions in the order the request names them, and newest first within one. Each entry states its partition in `class`. A request without `accept`, such as a version 1 client's, reads `protected` alone, so it never restores what a pull request stored. Names that aren't a partition's, such as `local`, are skipped, as are repeated names. A fetch reads at most 8 partitions and returns at most 40 entries.
+A fetch answers from the partitions its `accept` field names: those partitions in the order the request names them, and newest first within one. Each entry states its partition in `class`. A request without `accept`, such as a version 1 client's, reads `protected` alone, so it never restores what a pull request stored. Names that aren't a partition's, such as `local`, are skipped, as are repeated names. A fetch reads at most 8 partitions. It returns at most 40 entries under the `free` profile and 128 under `paid`.
 
 A key keeps several entries in each partition ([RFC 0003](../rfcs/0003-several-entries-per-key.md)). A store adds an entry for its key; concurrent stores to a key are all kept. When a key has more than its namespace's `entries_per_key` (8 by default, at most 16) in one partition, that partition's oldest entries of the key are retired. Stores from one pull request can't push out a protected branch's entries or another pull request's. The client uses the first entry that matches its inputs.
 
@@ -90,11 +90,11 @@ Use the account's actual Workers subdomain. For a custom domain, set `--origin h
 
 Setup discovers resources by name, creates missing resources, applies migrations, resolves public repository and owner IDs through GitHub, records the default branch and exact audience, installs lifecycle/Cron settings, deploys, and prints the endpoint. Repeated setup does not duplicate resources or re-enable a withdrawn namespace. An incompatible origin or repository is rejected before setup changes existing policies, bucket settings, or saved configuration. Configuration is written to the ignored `wrangler.operator.json`; keep a secure backup of this non-secret file.
 
-Start with Workers Free. The operator defaults to the `free` resource profile: an 8 GB budget, 20,000 entry keys, and 16 generations per Cron run. Under protocol version 2 each input state of a task is a key, and so is each index list, so a namespace holds more keys than before: raise `--entry-limit` when stores fail with `503`. A paid subscription is optional. Setup does not purchase or change a Workers subscription, and R2 must be enabled separately.
+Start with Workers Free. The operator defaults to the `free` resource profile: an 8 GB budget, 20,000 entry keys, 16 generations per Cron run, and 40 entries per fetch. Under protocol version 2 each input state of a task is a key, and so is each index list, so a namespace holds more keys than before: raise `--entry-limit` when stores fail with `503`. A paid subscription is optional. Setup does not purchase or change a Workers subscription, and R2 must be enabled separately.
 
 Check deployed CPU and usage for your workload. Workers Free currently allows [10 ms of CPU per invocation](https://developers.cloudflare.com/workers/platform/limits/); maximum payloads are not yet validated against that allowance. Local CPU measurements are diagnostic, not Cloudflare billing measurements. Lower payload limits or select Workers Paid if your workload exceeds Free limits.
 
-For a deployment on Workers Paid, explicitly select `--profile paid` when you need the larger cleanup batch of 256 generations per Cron run. This option does not upgrade the account or increase storage or retention. Select those independently with `--byte-limit` and `--retention-days`. Retention can be 1–365 days. For example:
+For a deployment on Workers Paid, explicitly select `--profile paid` when you need the larger cleanup batch of 256 generations per Cron run or fetches that return up to 128 entries. This option does not upgrade the account or increase storage or retention. Keep `free` on a Workers Free account: a fetch of more than 40 entries passes the 50 subrequests a request gets there. Select those independently with `--byte-limit` and `--retention-days`. Retention can be 1–365 days. For example:
 
 ```sh
 pnpm operator setup --name my-public-cache --namespace docs --repo owner/repository --origin https://cache.example.com --profile paid --retention-days 30 --byte-limit 30000000000
@@ -136,7 +136,7 @@ A `merge_group` run stores under `queue:` and the commit it builds, with no opt-
 | Upload lease                        | 15 minutes         |
 | Entries per key and partition       | 8, at most 16      |
 | Partitions read by a fetch          | 8                  |
-| Entries returned by a fetch         | 40                 |
+| Entries returned by a fetch         | 40 (`paid`: 128)   |
 | Protected branches per namespace    | The default + 16   |
 | Blob shared without a copy          | Up to 24 hours old |
 | Retired-entry/late-upload grace     | 10 minutes         |

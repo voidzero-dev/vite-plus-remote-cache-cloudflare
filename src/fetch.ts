@@ -1,7 +1,7 @@
 import { cborString, decodeFetch, header } from './cbor.ts';
 import { selectEntries } from './database.ts';
 import { badRequest, HttpError, unavailable } from './errors.ts';
-import { ACCEPT_LIMIT, FETCH_ENTRY_LIMIT, type Limits } from './limits.ts';
+import { ACCEPT_LIMIT, fetchEntryLimit, type Limits } from './limits.ts';
 import { parameters } from './multipart.ts';
 import type { Observations } from './observations.ts';
 import { contentLength, Deadline, readBody } from './streams.ts';
@@ -22,13 +22,14 @@ export function acceptedPartitions(accept: string[] | null): string[] {
 
 export async function fetchMetadata(
   request: Request,
-  env: Pick<Env, 'INDEX' | 'ARTIFACTS'>,
+  env: Pick<Env, 'INDEX' | 'ARTIFACTS'> & Partial<Pick<Env, 'FETCH_ENTRY_LIMIT'>>,
   ctx: Pick<ExecutionContext, 'waitUntil'>,
   scope: string,
   limits: Limits,
   deadline: Deadline,
   stats: Observations,
 ): Promise<Response> {
+  const entryLimit = fetchEntryLimit(env.FETCH_ENTRY_LIMIT);
   if (parameters(request.headers.get('Content-Type') ?? '').type !== 'application/cbor')
     badRequest();
   contentLength(request, limits.fetch);
@@ -44,7 +45,7 @@ export async function fetchMetadata(
     .sort(
       (a, b) => partitions.indexOf(a.partition) - partitions.indexOf(b.partition) || b.seq - a.seq,
     )
-    .slice(0, FETCH_ENTRY_LIMIT);
+    .slice(0, entryLimit);
   if (!entries.length) throw new HttpError(404, 'miss');
 
   stats.r2_operations += entries.length;

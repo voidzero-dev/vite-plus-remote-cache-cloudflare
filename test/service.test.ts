@@ -502,48 +502,54 @@ test('a fetch answers from the partitions it names, in their order, and each kee
   }
 });
 
-test('a fetch reads at most 8 partitions and returns at most 40 entries', async () => {
-  const h = await harness();
+test('a fetch reads at most 8 partitions and returns as many entries as its profile allows', async () => {
   const key = bytes('K');
   const branches = Array.from({ length: 9 }, (_, i) => `shared:b${i}`);
-  try {
-    await h.db.prepare("UPDATE scopes SET entries_per_key = 16 WHERE scope_id = 'test'").run();
-    const scope = await getScope(h.db, 'test');
-    const exp = Math.floor(Date.now() / 1000) + 300;
-    // Six entries in each of nine partitions, published as a store publishes them.
-    for (const partition of branches)
-      for (let i = 0; i < 6; i++) {
-        const generation = await reserve(h.db, scope, { exp, partition }, 100);
-        const value = bytes(`${partition}#${i}`);
-        generation.value_size = value.length;
-        await h.bucket.put(generation.value_object, value);
-        await publish(h.db, generation, key);
-      }
-    const values = async (accept: string[]) =>
-      (await decodeResponse(await h.fetch(key, accept))).entries.map(
-        (entry: { value: Uint8Array; class: string }) => {
-          assert.ok(Buffer.from(entry.value).toString().startsWith(`${entry.class}#`));
-          return Buffer.from(entry.value).toString();
-        },
+  const newest = (partition: string) =>
+    Array.from({ length: 6 }, (_, i) => `${partition}#${5 - i}`);
+  // `free` returns 40 entries and `paid` 128.
+  for (const [fetchEntryLimit, returned] of [
+    ['40', 40],
+    ['128', 128],
+  ] as const) {
+    const h = await harness({ fetchEntryLimit });
+    try {
+      await h.db.prepare("UPDATE scopes SET entries_per_key = 16 WHERE scope_id = 'test'").run();
+      const scope = await getScope(h.db, 'test');
+      const exp = Math.floor(Date.now() / 1000) + 300;
+      // Six entries in each of nine partitions, published as a store publishes them.
+      for (const partition of branches)
+        for (let i = 0; i < 6; i++) {
+          const generation = await reserve(h.db, scope, { exp, partition }, 100);
+          const value = bytes(`${partition}#${i}`);
+          generation.value_size = value.length;
+          await h.bucket.put(generation.value_object, value);
+          await publish(h.db, generation, key);
+        }
+      const values = async (accept: string[]) =>
+        (await decodeResponse(await h.fetch(key, accept))).entries.map(
+          (entry: { value: Uint8Array; class: string }) => {
+            assert.ok(Buffer.from(entry.value).toString().startsWith(`${entry.class}#`));
+            return Buffer.from(entry.value).toString();
+          },
+        );
+      // The ninth name is not read. The first eight hold 48 entries.
+      assert.deepEqual(
+        await values(branches),
+        branches.slice(0, 8).flatMap(newest).slice(0, returned),
       );
-    const newest = (partition: string, count = 6) =>
-      Array.from({ length: count }, (_, i) => `${partition}#${5 - i}`);
-    // The ninth name is not read. Of the 48 entries the first eight hold, the first 40 return.
-    assert.deepEqual(await values(branches), [
-      ...branches.slice(0, 6).flatMap((partition) => newest(partition)),
-      ...newest(branches[6]!, 4),
-    ]);
-    // A name of no partition takes none of the eight places.
-    assert.deepEqual(await values(['local', ...branches.slice(2), 'protected']), [
-      ...branches.slice(2, 8).flatMap((partition) => newest(partition)),
-      ...newest(branches[8]!, 4),
-    ]);
-    assert.deepEqual(await values([branches[8]!, branches[7]!]), [
-      ...newest(branches[8]!),
-      ...newest(branches[7]!),
-    ]);
-  } finally {
-    await h.close();
+      // A name of no partition takes none of the eight places. These seven hold 42 entries.
+      assert.deepEqual(
+        await values(['local', ...branches.slice(2), 'protected']),
+        branches.slice(2).flatMap(newest).slice(0, returned),
+      );
+      assert.deepEqual(await values([branches[8]!, branches[7]!]), [
+        ...newest(branches[8]!),
+        ...newest(branches[7]!),
+      ]);
+    } finally {
+      await h.close();
+    }
   }
 });
 

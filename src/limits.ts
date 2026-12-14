@@ -5,11 +5,19 @@ export const GRACE_SECONDS = 10 * 60;
 // The version of the HTTP API in docs/README.md, stated in `VP-Remote-Cache-Protocol`.
 export const PROTOCOL_VERSION = 2;
 export const PROTOCOL_HEADER = 'VP-Remote-Cache-Protocol';
-// A fetch answers from at most this many partitions, and returns at most this many entries. Each
-// entry costs an R2 read, and Workers Free allows 50 subrequests per request. The runtime starts
-// six reads at a time and queues the rest until a read's response headers arrive.
+// A fetch answers from at most this many partitions.
 export const ACCEPT_LIMIT = 8;
-export const FETCH_ENTRY_LIMIT = 40;
+// The entries a fetch returns at most, from the `FETCH_ENTRY_LIMIT` variable. Each entry costs an R2
+// read. The `free` profile sets 40, which fits the 50 subrequests Workers Free allows a request, and
+// a deployment without the variable gets that. The `paid` profile sets 128, every entry of 8
+// partitions at the largest `entries_per_key`. The runtime starts six reads at a time and queues
+// the rest until a read's response headers arrive.
+export function fetchEntryLimit(raw: string | undefined): number {
+  const limit = raw === undefined ? 40 : Number(raw);
+  if (!Number.isInteger(limit) || limit < 1 || limit > 128)
+    throw new Error('Invalid fetch entry limit');
+  return limit;
+}
 // An entry stored with the ID of a blob shares the blob's object while the object is younger than
 // this. The bucket's lifecycle rule deletes an object two days after the longest retention, counted
 // from its upload, so a younger object outlives the new entry. An older one is copied.

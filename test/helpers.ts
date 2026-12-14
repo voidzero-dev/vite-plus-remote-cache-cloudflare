@@ -35,6 +35,7 @@ export async function harness(
     inspector?: boolean;
     deploymentId?: string;
     namespaces?: string[];
+    fetchEntryLimit?: string;
     initializeDatabase?: boolean;
   } = {},
 ) {
@@ -67,6 +68,7 @@ export async function harness(
         NAMESPACES: JSON.stringify(options.namespaces ?? ['test', 'other']),
         LIMITS: JSON.stringify(options.limits ?? {}),
         GC_BATCH_SIZE: '16',
+        FETCH_ENTRY_LIMIT: options.fetchEntryLimit ?? '40',
         LOG_SAMPLE_RATE: '0',
       },
       outboundService: async (request) => {

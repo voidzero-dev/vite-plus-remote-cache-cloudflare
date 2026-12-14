@@ -121,7 +121,7 @@ Use that complete endpoint, without a trailing slash, in your client. It is also
 
 Setup writes `wrangler.operator.json`, an ignored file containing resource IDs and deployment settings. Keep it for later operator commands and back it up. It contains no API token. Repeating setup preserves an existing repository binding and does not re-enable a disabled namespace. Use a separate service checkout and configuration file for each deployment.
 
-Omitting `--profile` selects `free`, with 16 generations per cleanup run. Defaults are seven days of retention, an 8 GB byte budget, and 20,000 entry keys. Pending and retired uploads also consume the byte budget. To choose different limits during setup, add options such as:
+Omitting `--profile` selects `free`, with 16 generations per cleanup run and at most 40 entries per fetch. Defaults are seven days of retention, an 8 GB byte budget, and 20,000 entry keys. Pending and retired uploads also consume the byte budget. To choose different limits during setup, add options such as:
 
 ```text
 --retention-days 30 --byte-limit 30000000000 --entry-limit 50000
@@ -131,7 +131,7 @@ Omitting `--profile` selects `free`, with 16 generations per cleanup run. Defaul
 
 Measure your deployed workload before choosing higher allowances. Workers Free currently allows [10 ms of CPU per invocation](https://developers.cloudflare.com/workers/platform/limits/). The full 4 MiB value and 64 MiB blob limits have not been validated against that CPU allowance. Local benchmark results cannot establish Cloudflare's billed CPU usage. If your workload exceeds Free limits, lower payload limits or choose Workers Paid in Cloudflare.
 
-After choosing Workers Paid, you can rerun your setup command with `--profile paid` to process up to 256 generations per cleanup run. Preserve your deployment, namespace, repository, and origin arguments. The flag changes cleanup batch size only; it does not purchase a subscription or raise storage and retention budgets. You can keep the smaller `free` cleanup profile on a Paid account.
+After choosing Workers Paid, you can rerun your setup command with `--profile paid` to process up to 256 generations per cleanup run and return up to 128 entries per fetch. Preserve your deployment, namespace, repository, and origin arguments. The flag changes the cleanup batch size and the fetch entry limit only; it does not purchase a subscription or raise storage and retention budgets. You can keep the smaller `free` profile on a Paid account. Keep it on a Workers Free account: a fetch of more than 40 entries passes the 50 subrequests a request gets there.
 
 ### Use a custom domain
 

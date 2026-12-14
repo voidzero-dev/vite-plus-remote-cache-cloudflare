@@ -3,7 +3,7 @@ import { test } from 'vite-plus/test';
 import { decode, encode } from 'cborg';
 import { decodeFetch, decodeStore, encodeEnvelope } from '../src/cbor.ts';
 import { acceptedPartitions, pump } from '../src/fetch.ts';
-import { defaults } from '../src/limits.ts';
+import { defaults, fetchEntryLimit } from '../src/limits.ts';
 import { multipart } from '../src/multipart.ts';
 import { collect, Deadline, Input } from '../src/streams.ts';
 import fixtures from './fixtures/protocol.json';
@@ -97,6 +97,14 @@ test('a fetch names partitions, and fields of a later version are skipped', () =
     acceptedPartitions(Array.from({ length: 12 }, (_, i) => `shared:${i}`)),
     Array.from({ length: 8 }, (_, i) => `shared:${i}`),
   );
+});
+
+test('the fetch entry limit comes from the profile, and is the Workers Free value without one', () => {
+  assert.equal(fetchEntryLimit(undefined), 40);
+  assert.equal(fetchEntryLimit('40'), 40);
+  assert.equal(fetchEntryLimit('128'), 128);
+  for (const invalid of ['', '0', '-1', '1.5', '129', 'many'])
+    assert.throws(() => fetchEntryLimit(invalid), /Invalid fetch entry limit/);
 });
 
 test('store metadata takes a blob ID in place of a blob, and skips other fields', () => {
