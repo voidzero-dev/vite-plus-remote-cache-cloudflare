@@ -3,6 +3,7 @@ packages:
 
 minimumReleaseAgeExclude:
   - '@cloudflare/*'
+  - cborg
   - miniflare
   - workerd
   - wrangler
