@@ -98,16 +98,19 @@ export async function deploy(
     !database ||
     !bucket ||
     !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/i.test(database.database_id) ||
-    database.database_id === '00000000-0000-0000-0000-000000000000' ||
+    database.database_id === '00000000-0000-4000-8000-000000000000' ||
     !/^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$/.test(bucket.bucket_name)
   )
     throw new Error(
       'Use the D1 INDEX and R2 ARTIFACTS bindings provisioned by Deploy to Cloudflare',
     );
-  if (env['WRANGLER_CI_OVERRIDE_NAME'] && env['WRANGLER_CI_OVERRIDE_NAME'] !== config.name)
-    throw new Error(
-      'The Worker name in wrangler.jsonc must match the connected Workers Builds project',
-    );
+  // Workers Builds names the connected Worker in the first variable for Wrangler repositories
+  // and in the second for `cf` repositories.
+  for (const name of ['WRANGLER_CI_OVERRIDE_NAME', 'CLOUDFLARE_CI_OVERRIDE_WORKER_NAME'])
+    if (env[name] && env[name] !== config.name)
+      throw new Error(
+        'The Worker name in wrangler.jsonc must match the connected Workers Builds project',
+      );
   const account = (await io.api('/workers/subdomain')) as { subdomain?: unknown };
   if (typeof account.subdomain !== 'string' || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(account.subdomain))
     throw new Error('Create a workers.dev subdomain in your Cloudflare account before deploying');

@@ -63,7 +63,7 @@ test('button deployment uses provisioned bindings and preserves policies on a fr
         default_branch: 'main',
       };
     },
-    async wrangler(args) {
+    async cf(args) {
       assert.ok(!args.includes('create'), 'Provisioned resources must not be recreated');
       commands.push(args);
       if (args[1] === 'migrations' && !migrated) {
@@ -160,7 +160,7 @@ test('button deployment rejects incomplete configuration before contacting Cloud
   const io: OperatorIO = {
     api: unexpected,
     github: unexpected,
-    wrangler: unexpected,
+    cf: unexpected,
     readConfig: unexpected,
     writeConfig: unexpected,
     lifecycle: unexpected,
@@ -172,10 +172,8 @@ test('button deployment rejects incomplete configuration before contacting Cloud
   config.vars['CACHE_REPOSITORY'] = 'owner/repo';
   await assert.rejects(deploy(config, io, {}), /provisioned/);
   config.d1_databases[0]!.database_id = '12345678-1234-1234-1234-123456789abc';
-  await assert.rejects(
-    deploy(config, io, { WRANGLER_CI_OVERRIDE_NAME: 'different-worker' }),
-    /Worker name/,
-  );
+  for (const name of ['WRANGLER_CI_OVERRIDE_NAME', 'CLOUDFLARE_CI_OVERRIDE_WORKER_NAME'])
+    await assert.rejects(deploy(config, io, { [name]: 'different-worker' }), /Worker name/);
 });
 
 test('deployment checks reject a stale revision, unexpected status, or cached response', async () => {

@@ -1,5 +1,6 @@
 {
-  "$schema": "node_modules/wrangler/config-schema.json",
+  // Deployment template. The Deploy to Cloudflare setup page and the operator read this file;
+  // cloudflare.config.ts adapts it for `cf`.
   "name": "vp-remote-cache",
   "main": "src/index.ts",
   "compatibility_date": "2026-09-11",
@@ -12,7 +13,7 @@
     {
       "binding": "INDEX",
       "database_name": "vp-remote-cache",
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "00000000-0000-4000-8000-000000000000",
       "migrations_dir": "migrations",
     },
   ],

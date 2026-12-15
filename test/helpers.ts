@@ -42,7 +42,7 @@ export async function harness(
   let jwksRequests = 0;
   const mf = new Miniflare(
     convertV4MiniflareOptions({
-      // Tests must not discover or restart other local Wrangler/Miniflare sessions.
+      // Tests must not discover or restart other local dev sessions.
       unsafeDevRegistryPath: '',
       unsafeRegisterWorker: false,
       ...(options.inspector ? { inspectorPort: 0 } : {}),
@@ -74,7 +74,7 @@ export async function harness(
   try {
     const db = await mf.getD1Database('INDEX');
     const bucket = await mf.getR2Bucket('ARTIFACTS');
-    // Apply every migration in order, like `wrangler d1 migrations apply`. Preserve complete
+    // Apply every migration in order, like `cf d1 migrations apply`. Preserve complete
     // trigger bodies. Each prepared statement is a real D1 migration statement.
     const migrations = new URL('../migrations/', import.meta.url);
     const statements: string[] = [];

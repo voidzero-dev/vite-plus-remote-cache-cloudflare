@@ -1,4 +1,4 @@
-.wrangler/
+.cloudflare/
 .vitest/
 node_modules/
 dist/

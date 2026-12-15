@@ -46,7 +46,7 @@ test('operator setup validates before writes and preserves withdrawal on retries
         default_branch: 'main',
       };
     },
-    async wrangler(args) {
+    async cf(args) {
       writes.push(args.join(' '));
       commands.push(args);
       if (failDeploy && args[0] === 'deploy') throw new Error('Deployment failed');
@@ -181,8 +181,8 @@ test('operator upgrade applies migrations before deploying', async () => {
     async writeConfig() {
       steps.push('write');
     },
-    async wrangler(args) {
-      steps.push(args.slice(0, 2).join(' '));
+    async cf(args) {
+      steps.push(args.join(' '));
     },
     async lifecycle() {
       steps.push('lifecycle');
@@ -190,7 +190,11 @@ test('operator upgrade applies migrations before deploying', async () => {
     print() {},
   };
   await runOperator(['upgrade'], io);
-  assert.deepEqual(steps, ['d1 migrations', 'lifecycle', 'deploy --config']);
+  assert.deepEqual(steps, [
+    `d1 migrations apply ${config.d1_databases[0]!.database_id} --dir migrations`,
+    'lifecycle',
+    'deploy --mode operator --force',
+  ]);
 });
 
 test('operator setup creates resources and initializes an empty database', async () => {
@@ -232,7 +236,7 @@ test('operator setup creates resources and initializes an empty database', async
     async writeConfig(value) {
       config = structuredClone(value);
     },
-    async wrangler(args) {
+    async cf(args) {
       if (args[0] === 'd1' && args[1] === 'create') database = true;
       if (args[0] === 'r2' && args[2] === 'create') bucket = true;
       if (args[1] === 'migrations') await h.migrate();
@@ -303,7 +307,7 @@ test('teardown resumes after partial resource deletion', async () => {
       throw new Error('Unexpected lifecycle write');
     },
     print() {},
-    async wrangler(args) {
+    async cf(args) {
       if (args[0] === 'r2') {
         bucket = false;
         deleted.push('bucket');
