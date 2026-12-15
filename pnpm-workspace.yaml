@@ -3,12 +3,11 @@ packages:
 
 minimumReleaseAgeExclude:
   - '@cloudflare/*'
+  - cf
   - miniflare
   - workerd
-  - wrangler
 
 allowBuilds:
-  esbuild: true
   workerd: true
 catalog:
   vite: npm:@voidzero-dev/vite-plus-core@8.4.2000

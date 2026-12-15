@@ -1,6 +1,10 @@
+import { cloudflare } from '@cloudflare/vite-plugin';
 import { defineConfig } from 'vite-plus';
 
 export default defineConfig({
+  // `vp dev` and `vp build` run the Worker in workerd. The plugin's module resolution breaks
+  // Miniflare's Node.js imports, so the Node-side test harness runs without it.
+  plugins: process.env['VITEST'] ? [] : [cloudflare()],
   fmt: { singleQuote: true },
   lint: {
     jsPlugins: [{ name: 'vite-plus', specifier: 'vite-plus/oxlint-plugin' }],

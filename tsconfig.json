@@ -16,9 +16,10 @@
   },
   "include": [
     "vite.config.ts",
+    "cloudflare.config.ts",
     "src/**/*.ts",
     "scripts/**/*.ts",
     "test/**/*.ts",
-    ".wrangler/worker-configuration.d.ts"
+    ".cloudflare/types/index.d.ts"
   ]
 }

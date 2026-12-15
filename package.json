@@ -5,10 +5,10 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev --test-scheduled",
-    "build": "wrangler deploy --dry-run --outdir dist",
+    "dev": "cf dev",
+    "build": "cf build",
     "deploy": "vpx scripts/deploy.ts",
-    "types": "node -e \"require('node:fs').mkdirSync('.wrangler', { recursive: true })\" && wrangler types .wrangler/worker-configuration.d.ts --env-interface Env --strict-vars false",
+    "types": "cf workers types",
     "check": "vp run types && vp check && tsc --noEmit",
     "test": "vp test run",
     "smoke": "vp run test && vp run build",
@@ -21,14 +21,15 @@
     "jose": "6.3.1"
   },
   "devDependencies": {
+    "@cloudflare/vite-plugin": "2.0.3",
     "@cloudflare/workers-types": "5.20261211.1",
     "@types/node": "26.6.12",
     "cborg": "7.0.0",
+    "cf": "1.1.0",
     "jsonc-parser": "3.3.1",
     "miniflare": "5.20261208.1",
     "typescript": "7.0.2",
-    "vite-plus": "catalog:",
-    "wrangler": "4.173.1"
+    "vite-plus": "catalog:"
   },
   "engines": {
     "node": "^22.18.0 || ^24.11.0 || >=26.0.0"
