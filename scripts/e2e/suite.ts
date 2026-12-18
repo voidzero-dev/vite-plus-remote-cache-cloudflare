@@ -99,7 +99,8 @@ export async function runSuite(options: Options): Promise<Report> {
   async function call(
     scope: string,
     path: string,
-    status: number,
+    // One status, or the statuses a check accepts.
+    expected: number | number[],
     init: Init = {},
     version: string | null = '2',
   ) {
@@ -112,7 +113,11 @@ export async function runSuite(options: Options): Promise<Report> {
       redirect: 'error',
       signal: AbortSignal.timeout(path === 'store' ? 130000 : 30000),
     });
-    assert.equal(response.status, status, `${scope}/${path}: unexpected HTTP status`);
+    const status = response.status;
+    assert.ok(
+      [expected].flat().includes(status),
+      `${scope}/${path}: unexpected HTTP status ${status}, expected ${String(expected)}`,
+    );
     assert.equal(
       response.headers.get('X-Remote-Cache-Deployment'),
       deployment,
@@ -173,7 +178,7 @@ export async function runSuite(options: Options): Promise<Report> {
     blob?: Uint8Array,
     options: {
       blobFirst?: boolean;
-      status?: number;
+      status?: number | number[];
       token?: string;
       stream?: boolean;
       blobName?: string | null;
@@ -469,15 +474,28 @@ export async function runSuite(options: Options): Promise<Report> {
   // The server asks for the length after it authorized the token, so this check needs a token
   // that may store: a push's, or a pull request's while the namespace takes those.
   if (options.writes || options.pullRequest !== undefined)
-    await check('a store without Content-Length gets 411 and reserves nothing', async () => {
-      const key = bytes(`${prefix}-no-length`);
-      const before = new Set(await uploads());
-      // A streamed body states no length.
-      const refused = await store(key, bytes('rejected'), undefined, { stream: true, status: 411 });
-      assert.equal(Buffer.from(await body(refused)).toString(), 'Length required');
-      assert.ok((await uploads()).every((id) => before.has(id)));
-      await body(await lookup([key], 404));
-    });
+    await check(
+      'a store without Content-Length gets 411, unless the edge states its length',
+      async () => {
+        const key = bytes(`${prefix}-no-length`);
+        const value = bytes('unsized');
+        const before = new Set(await uploads());
+        // A streamed body states no length, and workerd passes the request on as it is. Cloudflare's
+        // edge is reported to buffer such a body and to add the header before the Worker runs, which
+        // its documentation doesn't say. There the Worker sees a store that states its length and
+        // takes it.
+        const response = await store(key, value, undefined, { stream: true, status: [411, 200] });
+        if (response.status === 411) {
+          assert.equal(Buffer.from(await body(response)).toString(), 'Length required');
+          await body(await lookup([key], 404));
+        } else {
+          assert.deepEqual(await envelope(response), {});
+          assert.deepEqual(entries(await envelope(await lookup([key]))), [{ value, blob: null }]);
+        }
+        // Refused or stored, no upload is left.
+        assert.ok((await uploads()).every((id) => before.has(id)));
+      },
+    );
 
   if (options.writes) {
     await check('real GitHub OIDC permits opaque and empty HTTP stores', async () => {

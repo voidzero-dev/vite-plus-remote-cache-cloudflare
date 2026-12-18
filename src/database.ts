@@ -194,12 +194,15 @@ const HELD = `EXISTS (SELECT 1 FROM blobs b
 const USAGE = `SELECT s.policy_version,
     (s.enabled AND s.writes_enabled AND d.enabled AND d.writes_enabled) AS writes,
     s.entry_count, s.entry_limit, s.charged_bytes, s.byte_limit,
-    (SELECT sum(entry_count) FROM scopes) AS deployment_entries, d.entry_limit AS deployment_entry_limit,
-    (SELECT sum(charged_bytes) FROM scopes) AS deployment_bytes, d.byte_limit AS deployment_byte_limit,
-    (SELECT coalesce(sum(charged_bytes), 0) FROM uploads WHERE scope_id = s.scope_id) AS upload_bytes,
-    (SELECT coalesce(sum(charged_bytes), 0) FROM uploads) AS deployment_upload_bytes,
+    t.entries AS deployment_entries, d.entry_limit AS deployment_entry_limit,
+    t.bytes AS deployment_bytes, d.byte_limit AS deployment_byte_limit,
+    u.own AS upload_bytes, u.every AS deployment_upload_bytes,
     ${HELD} AS blob_held
-  FROM scopes s, deployment d WHERE s.scope_id = ?1`;
+  FROM scopes s, deployment d,
+    (SELECT sum(entry_count) AS entries, sum(charged_bytes) AS bytes FROM scopes) t,
+    (SELECT coalesce(sum(CASE WHEN scope_id = ?1 THEN charged_bytes END), 0) AS own,
+      coalesce(sum(charged_bytes), 0) AS every FROM uploads) u
+  WHERE s.scope_id = ?1`;
 
 // What must leave for `scope` to hold `bytes` more: how many bytes, how many entries, and whose.
 // Null when everything fits. A namespace past its own limits drops its own entries. When the
@@ -411,7 +414,9 @@ export async function recordMultipart(
 //   `replace_blob` trigger queues the object the name held before.
 // - Without bytes, the entry names a blob the namespace holds. The check and the entry share the
 //   transaction, so a blob that is leaving gains no entry.
-// - The key keeps its `entries_per_key` most recently used entries. The new one is among them.
+// - The key keeps the new entry, which holds its highest `seq`, and the most recently used of its
+//   others, `entries_per_key` in all. The new entry stays whatever the others' recorded times are:
+//   a clock that stepped back would otherwise rank it last.
 //   `+used_at` makes SQLite find the key's rows by the primary key: ordered by the bare column, it
 //   walks the namespace's whole index by use to find one key.
 // Afterwards the namespace's least recently used entries go until it fits its limits again.
@@ -458,8 +463,10 @@ export async function publish(
       .bind(upload.upload_id, key, entry.valueSize, entry.blob),
     db
       .prepare(`DELETE FROM entries WHERE scope_id = ?2 AND key = ?3 AND ${published} AND seq IN (
-        SELECT seq FROM entries WHERE scope_id = ?2 AND key = ?3 ORDER BY +used_at DESC, seq DESC
-        LIMIT -1 OFFSET (SELECT entries_per_key FROM scopes WHERE scope_id = ?2))`)
+        SELECT seq FROM entries WHERE scope_id = ?2 AND key = ?3
+          AND seq < (SELECT max(seq) FROM entries WHERE scope_id = ?2 AND key = ?3)
+        ORDER BY +used_at DESC, seq DESC
+        LIMIT -1 OFFSET (SELECT entries_per_key - 1 FROM scopes WHERE scope_id = ?2))`)
       .bind(upload.upload_id, upload.scope_id, key),
     db
       .prepare(`DELETE FROM uploads WHERE upload_id = ?1 AND state = 'published'`)

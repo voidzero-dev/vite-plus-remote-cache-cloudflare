@@ -65,9 +65,9 @@ test('a store reads and writes a fixed number of rows in a namespace of thousand
   const h = await harness();
   try {
     await fill(h);
-    within(await store(h, 'new'), 60, 10, 'a store with room');
+    within(await store(h, 'new'), 60, 8, 'a store with room');
     // A second entry for a key, which the per-key limit looks at.
-    within(await store(h, 'new'), 60, 10, 'a store for a key that holds an entry');
+    within(await store(h, 'new'), 60, 8, 'a store for a key that holds an entry');
     assert.equal(await count(h, 'entries'), ENTRIES + 2);
   } finally {
     await h.close();
@@ -81,7 +81,7 @@ test('a store in a full namespace drops what it must for a fixed number of rows'
     // At the entry limit: the store adds an entry, and the least recently used one leaves with its
     // blob.
     await h.db.prepare(`UPDATE scopes SET entry_limit = entry_count WHERE scope_id = 'test'`).run();
-    within(await store(h, 'at-entry-limit'), 150, 20, 'a store at the entry limit');
+    within(await store(h, 'at-entry-limit'), 150, 14, 'a store at the entry limit');
     assert.equal(await count(h, 'entries'), ENTRIES);
     assert.equal(await count(h, 'blobs'), ENTRIES - 1);
     // At the byte limit: the reservation needs 50 bytes more than the namespace has left.
@@ -90,7 +90,7 @@ test('a store in a full namespace drops what it must for a fixed number of rows'
         `UPDATE scopes SET entry_limit = 1000000, byte_limit = charged_bytes + 50 WHERE scope_id = 'test'`,
       )
       .run();
-    within(await store(h, 'at-byte-limit'), 400, 20, 'a store at the byte limit');
+    within(await store(h, 'at-byte-limit'), 400, 14, 'a store at the byte limit');
     assert.equal(await count(h, 'entries'), ENTRIES);
   } finally {
     await h.close();

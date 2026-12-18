@@ -536,14 +536,18 @@ test('R2 PUT, multipart creation, part, completion, and multipart-ID recording f
         ended: 1,
         multipart: Number(failure === 'part' || failure === 'complete'),
       });
+      // The table keeps no order of insertion, so the rows are compared as a set.
+      const rows = (list: unknown[]) => list.map((row) => JSON.stringify(row)).sort();
       assert.deepEqual(
-        (
-          await h.db
-            .prepare(`SELECT state, charged_bytes, lease_until <= unixepoch() AS ended,
-              multipart_id IS NOT NULL AS multipart FROM uploads ORDER BY rowid`)
-            .all()
-        ).results,
-        uploads,
+        rows(
+          (
+            await h.db
+              .prepare(`SELECT state, charged_bytes, lease_until <= unixepoch() AS ended,
+              multipart_id IS NOT NULL AS multipart FROM uploads`)
+              .all()
+          ).results,
+        ),
+        rows(uploads),
         failure,
       );
       assert.equal(

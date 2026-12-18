@@ -7,17 +7,19 @@ import { collect, contentLength, Deadline, Input } from './streams.ts';
 import type { WriteIdentity } from './auth.ts';
 import type { Observations } from './observations.ts';
 
-// Write the blob part to the upload's object, and return its size.
+// Write the blob part to the upload's object, and return its size. `most` is the request's length,
+// which the part can't pass: a blob smaller than one part gets a buffer of that size.
 async function uploadBlob(
   env: Env,
   target: Upload,
   source: AsyncIterable<Uint8Array>,
   limit: number,
+  most: number,
   deadline: Deadline,
   stats: Observations,
 ): Promise<number> {
   let size = 0;
-  let buffer = new Uint8Array(PART_SIZE);
+  let buffer = new Uint8Array(Math.min(PART_SIZE, most));
   let used = 0;
   let upload: R2MultipartUpload | undefined;
   const parts: R2UploadedPart[] = [];
@@ -26,7 +28,8 @@ async function uploadBlob(
     if (size > limit) tooLarge();
     let offset = 0;
     while (offset < chunk.length) {
-      if (used === PART_SIZE) {
+      if (used === buffer.length) {
+        if (buffer.length < PART_SIZE) badRequest();
         if (!upload) {
           stats.r2_operations++;
           upload = await deadline.run(env.ARTIFACTS.createMultipartUpload(target.blob_object));
@@ -47,7 +50,7 @@ async function uploadBlob(
         buffer = new Uint8Array(PART_SIZE);
         used = 0;
       }
-      const taken = Math.min(PART_SIZE - used, chunk.length - offset);
+      const taken = Math.min(buffer.length - used, chunk.length - offset);
       buffer.set(chunk.subarray(offset, offset + taken), used);
       used += taken;
       offset += taken;
@@ -108,13 +111,13 @@ export async function store(
     };
     for await (const part of multipart(input, boundary, limits.headers)) {
       if (part.name === 'metadata') {
-        metadata = decodeStore(await collect(part.body, limits.metadata), limits);
+        metadata = decodeStore(await collect(part.body, limits.metadata, length), limits);
         if (upload) await writeValue(upload, metadata.value);
       } else {
         if (metadata && metadata.blob === null) badRequest();
         const target = await reserved(null);
         if (metadata && !valueWritten) await writeValue(target, metadata.value);
-        blobSize = await uploadBlob(env, target, part.body, limits.blob, deadline, stats);
+        blobSize = await uploadBlob(env, target, part.body, limits.blob, length, deadline, stats);
       }
     }
     if (!metadata || input.bytes !== length) badRequest();

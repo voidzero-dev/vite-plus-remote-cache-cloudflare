@@ -853,6 +853,27 @@ test("a store past entries_per_key drops the key's least recently used entry", a
   }
 });
 
+test('a store keeps the entry it adds when an older entry of its key carries a later time', async () => {
+  const h = await harness();
+  try {
+    await h.db.prepare("UPDATE scopes SET entries_per_key = 1 WHERE scope_id = 'test'").run();
+    await ok(h.store(bytes('A'), bytes('old')));
+    // The clock stepped back after the first store recorded its time.
+    await h.db.prepare('UPDATE entries SET used_at = unixepoch() + 3600').run();
+    await ok(h.store(bytes('A'), bytes('new')));
+    assert.deepEqual(await read(h, 'A'), ['A=new']);
+    // With room for two, the new entry and the most recently used of the others stay.
+    await h.db.prepare("UPDATE scopes SET entries_per_key = 2 WHERE scope_id = 'test'").run();
+    await ok(h.store(bytes('A'), bytes('newer')));
+    await h.db.prepare('UPDATE entries SET used_at = unixepoch() + 3600').run();
+    await ok(h.store(bytes('A'), bytes('newest')));
+    assert.deepEqual(await read(h, 'A'), ['A=newest,newer']);
+    assert.deepEqual(await counters(h), { charged_bytes: 6 + 5, entry_count: 2 });
+  } finally {
+    await h.close();
+  }
+});
+
 test('a lowered entries_per_key caps what a fetch returns', async () => {
   const h = await harness();
   try {
