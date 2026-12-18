@@ -144,11 +144,10 @@ Migration `0004_protocol_version_2` drops `generations`, `entries`, `association
 
 ### Tables
 
-The diagram shows the tables, their keys and the columns that tie them together. `PK` marks primary-key columns, and several marked columns form one composite key. A solid line is a declared foreign key. A dashed line is a reference by value that the store and the triggers keep.
+The diagram shows the tables, their keys and the columns that tie them together. `PK` marks primary-key columns, and several marked columns form one composite key. A solid line is a declared foreign key. A dashed line is a reference by value that the store and the triggers keep. The four columns marked "R2 object" hold object names: the next diagram follows them into the bucket.
 
 ```mermaid
 erDiagram
-    direction LR
     deployment ||..o{ scopes : "bounds the sum of"
     scopes ||--o{ uploads : "reserves room for"
     scopes ||--o{ entries : "holds"
@@ -156,44 +155,40 @@ erDiagram
     blobs |o..|{ entries : "is named by"
 
     deployment {
-        INTEGER id PK "one row"
+        INTEGER id PK
         INTEGER byte_limit
         INTEGER entry_limit
     }
     scopes {
-        TEXT scope_id PK "the namespace"
-        INTEGER policy_version
+        TEXT scope_id PK
         INTEGER retention_seconds
         INTEGER entries_per_key
         INTEGER byte_limit
         INTEGER entry_limit
-        INTEGER charged_bytes "uploads, values and blobs"
-        INTEGER entry_count "rows of entries"
+        INTEGER charged_bytes
+        INTEGER entry_count
         INTEGER purged_at
     }
     uploads {
-        TEXT upload_id PK "one store in flight"
+        TEXT upload_id PK
         TEXT scope_id FK
         INTEGER lease_until
-        INTEGER charged_bytes "the request's length"
+        INTEGER charged_bytes
         TEXT value_object "R2 object"
         TEXT blob_object "R2 object"
-        TEXT multipart_id
     }
     entries {
         TEXT scope_id PK, FK
         BLOB key PK
-        INTEGER seq PK "numbers the key's stores"
+        INTEGER seq PK
         TEXT value_object "R2 object"
-        INTEGER value_size
-        TEXT blob "a blob's name, or null"
+        TEXT blob "blob name"
         INTEGER used_at
     }
     blobs {
         TEXT scope_id PK, FK
-        TEXT name PK "given by the store"
+        TEXT name PK
         TEXT object "R2 object"
-        INTEGER size
         INTEGER stored_at
     }
     garbage {
@@ -201,44 +196,64 @@ erDiagram
         TEXT object PK "R2 object"
     }
     cleanup {
-        INTEGER id PK "one row"
-        INTEGER objects_deleted "Cron's switch"
+        INTEGER id PK
+        INTEGER objects_deleted
     }
 ```
 
-- **Everything belongs to one namespace.** A row of `uploads`, `entries` or `blobs` carries its `scope_id`, and no row refers across namespaces.
-- **An entry names its blob by `(scope_id, blob)`.** A blob has one entry or more, and leaves with the last one. An entry has one blob or none.
-- **`garbage` and `cleanup` refer to no table.** `garbage` holds the names of R2 objects that no other row names any more.
-- **Triggers keep `scopes.charged_bytes` and `scopes.entry_count`** equal to what the namespace's rows hold. The deployment's usage is the sum over `scopes`.
+- **`scopes` is a namespace,** and everything belongs to one. A row of `uploads`, `entries` or `blobs` carries its `scope_id`, and no row refers across namespaces.
+- **`uploads` is a store in flight,** one row per request, deleted at publication.
+- **`entries` holds a key's entries,** numbered by `seq`. An entry names its blob by `(scope_id, blob)`, or has none.
+- **`blobs` maps a name to an object.** A blob has one entry or more, and leaves with the last one.
+- **`garbage` and `cleanup` refer to no table.** `garbage` holds the names of R2 objects that no other row names any more. `cleanup` is one row, a switch for Cron.
+- **Triggers keep `scopes.charged_bytes` and `scopes.entry_count`** equal to what the namespace's rows hold. `deployment` is one row, and its limits bound the sum over `scopes`.
 
 ### R2 objects
 
-Every R2 object is written by one store, under that store's upload ID, and is never rewritten. The diagram shows which row names an object at each stage of its life. At any time one row names it, so cleanup finds every object from D1 alone.
+A store writes a value object and, when it sends blob bytes, a blob object, both under its own upload ID. No object is ever rewritten. The diagram shows two entries after two stores. The first store sent a blob. The second named the same blob without bytes, so it wrote a value object only.
 
 ```mermaid
 flowchart LR
-    subgraph D1["D1 · rows that name objects"]
-        U["uploads<br/>a store in flight"]
-        E["entries<br/>(scope_id, key, seq)"]
-        B["blobs<br/>(scope_id, name)"]
-        G["garbage<br/>objects to delete"]
-        E -.->|"blob: a name"| B
+    subgraph D1["D1 · rows"]
+        E1["entries<br/>key A, seq 1"]
+        E2["entries<br/>key B, seq 1"]
+        B["blobs<br/>name sha256-9f2c…"]
+        E1 -.->|blob| B
+        E2 -.->|blob| B
     end
     subgraph R2["Private R2 · immutable objects"]
-        V["Value object<br/>v2_/namespace/upload-id/value"]
-        O["Blob object · optional<br/>v2_/namespace/upload-id/blob"]
+        V1["v2_/namespace/upload-1/value"]
+        O["v2_/namespace/upload-1/blob"]
+        V2["v2_/namespace/upload-2/value"]
     end
-    U -->|"1 · value_object, until publication"| V
-    U -.->|"1 · blob_object, until publication"| O
-    E -->|"2 · value_object, while the entry exists"| V
-    B -->|"2 · object, while an entry names the blob"| O
-    G -.->|"3 · for ten minutes after its row left"| V
-    G -.->|"3 · for ten minutes after its row left"| O
+    E1 -->|value_object| V1
+    B -->|object| O
+    E2 -->|value_object| V2
 ```
 
-1. **A store in flight.** The `uploads` row is written before either object, with both names. A store that fails leaves the row, and Cron deletes the objects it names.
-2. **Published.** The entry takes over the value object, and the `blobs` row takes over the blob object. Several entries share one blob by its name, so a blob's bytes are stored once per namespace. A store that names a blob without bytes writes a value object only.
-3. **Dropped.** When a row that named an object is deleted, or a blob's name moves to new bytes, a trigger puts the object's name in `garbage`. Cron deletes the object ten minutes later. Cron's expiry skips this stage for value objects: it deletes them itself, then the rows (section 7).
+- **An entry owns its value object.** One row, one object.
+- **Entries share a blob by its name.** The `blobs` row names the object, so a blob's bytes are stored once per namespace however many entries name it.
+- **New bytes for a name go to a new object.** The `blobs` row then moves to it, and the old object is deleted later.
+
+At every moment one row names an object, so cleanup finds every object from D1 alone:
+
+```mermaid
+flowchart LR
+    W["Written<br/>named by an uploads row"]
+    L["Live<br/>named by an entries or blobs row"]
+    Q["Waiting<br/>named by a garbage row"]
+    X(["Deleted from R2"])
+    W -->|"publication"| L
+    L -->|"its row is dropped"| Q
+    Q -->|"Cron, ten minutes later"| X
+    W -.->|"the store failed"| X
+    L -.->|"Cron's expiry"| X
+```
+
+- **Written.** The `uploads` row exists before either object, with both names. When the store fails, Cron deletes the objects ten minutes after the lease ended.
+- **Live.** Publication hands the value object to the entry and the blob object to the `blobs` row, in the transaction that deletes the `uploads` row.
+- **Waiting.** When a store drops an entry, a blob leaves with its last entry, or a blob's name moves to new bytes, a trigger puts the object's name in `garbage`. A fetch or a download that selected the object a moment earlier can still finish.
+- **Cron's expiry skips the wait for value objects.** Entries that have been gone for ten minutes have no reader left, so Cron deletes their value objects itself, then the rows (section 7).
 
 ### Schema
 
