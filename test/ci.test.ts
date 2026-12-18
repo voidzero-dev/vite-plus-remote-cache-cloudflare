@@ -82,7 +82,6 @@ test('CI deployments set up every namespace before one Worker deployment and pre
         owner: { id: 456 },
         private: false,
         visibility: 'public',
-        default_branch: 'main',
       };
     },
     async wrangler(args) {
@@ -237,20 +236,14 @@ test('production repository lists map namespaces to public owner/repo names', ()
     parseRepositories(
       '// comment\n{ "one": "acme/one", "two-x": "Acme/two.js", ' +
         '"three": { "repository": "acme/three", "pullRequests": true }, ' +
-        '"four": { "repository": "acme/four", "pullRequests": false }, "five": { "repository": "acme/five" }, ' +
-        '"six": { "repository": "acme/six", "protectedBranches": ["release/1.x", "next", "next"] }, }',
+        '"four": { "repository": "acme/four", "pullRequests": false }, "five": { "repository": "acme/five" }, }',
     ),
     {
-      one: { repository: 'acme/one', pullRequests: true, protectedBranches: '[]' },
-      'two-x': { repository: 'Acme/two.js', pullRequests: true, protectedBranches: '[]' },
-      three: { repository: 'acme/three', pullRequests: true, protectedBranches: '[]' },
-      four: { repository: 'acme/four', pullRequests: false, protectedBranches: '[]' },
-      five: { repository: 'acme/five', pullRequests: true, protectedBranches: '[]' },
-      six: {
-        repository: 'acme/six',
-        pullRequests: true,
-        protectedBranches: '["refs/heads/release/1.x","refs/heads/next"]',
-      },
+      one: { repository: 'acme/one', pullRequests: false },
+      'two-x': { repository: 'Acme/two.js', pullRequests: false },
+      three: { repository: 'acme/three', pullRequests: true },
+      four: { repository: 'acme/four', pullRequests: false },
+      five: { repository: 'acme/five', pullRequests: false },
     },
   );
   for (const text of [
@@ -267,11 +260,6 @@ test('production repository lists map namespaces to public owner/repo names', ()
     '{ "one": { "repository": "https://github.com/acme/one" } }',
     '{ "one": { "repository": "acme/one", "pullRequests": "true" } }',
     '{ "one": { "repository": "acme/one", "pullRequest": true } }',
-    '{ "one": { "repository": "acme/one", "protectedBranches": "next" } }',
-    '{ "one": { "repository": "acme/one", "protectedBranches": [1] } }',
-    '{ "one": { "repository": "acme/one", "protectedBranches": ["refs/heads/next"] } }',
-    '{ "one": { "repository": "acme/one", "protectedBranches": ["a b"] } }',
-    '{ "one": { "repository": "acme/one", "protectedBranches": ["a,b"] } }',
     '{ "one": "acme/one" ',
   ])
     assert.throws(() => parseRepositories(text), /production repositor/i);
@@ -341,7 +329,7 @@ test('production deployments enable listed namespaces and disable all others', a
   }
 });
 
-test('production deployments turn pull request uploads off only for the namespaces the list says', async () => {
+test('production deployments accept pull request uploads only for opted-in namespaces', async () => {
   const { h, printed, prepare } = await productionDatabase();
   const policies = async () =>
     (
@@ -350,20 +338,20 @@ test('production deployments turn pull request uploads off only for the namespac
         .all()
     ).results;
   const list =
-    '{ "test": { "repository": "owner/repo", "pullRequests": false }, "other": "owner/repo" }';
+    '{ "test": { "repository": "owner/repo", "pullRequests": true }, "other": "owner/repo" }';
   const expected = [
-    { scope_id: 'other', pull_requests: 1, policy_version: 3 },
-    { scope_id: 'test', pull_requests: 0, policy_version: 2 },
+    { scope_id: 'other', pull_requests: 0, policy_version: 3 },
+    { scope_id: 'test', pull_requests: 1, policy_version: 2 },
   ];
   try {
-    // A manual switch that the list doesn't make lasts only until the next deployment.
+    // A manual opt-in that the list doesn't make lasts only until the next deployment.
     // Each switch bumps policy_version, which stops uploads admitted under the old policy.
-    await h.db.prepare("UPDATE scopes SET pull_requests = 0 WHERE scope_id = 'other'").run();
+    await h.db.prepare("UPDATE scopes SET pull_requests = 1 WHERE scope_id = 'other'").run();
     await prepare(list);
     assert.deepEqual(await policies(), expected);
     assert.deepEqual(printed.sort(), [
-      'Disabled pull request uploads for namespace test',
-      'Enabled pull request uploads for namespace other',
+      'Disabled pull request uploads for namespace other',
+      'Enabled pull request uploads for namespace test',
     ]);
 
     printed.length = 0;
@@ -371,64 +359,14 @@ test('production deployments turn pull request uploads off only for the namespac
     assert.deepEqual(await policies(), expected);
     assert.deepEqual(printed, []);
 
-    // Switching back to the string form turns the uploads on again.
+    // Switching back to the string form withdraws the opt-in.
     printed.length = 0;
     await prepare('{ "test": "owner/repo", "other": "owner/repo" }');
     assert.deepEqual(await policies(), [
-      { scope_id: 'other', pull_requests: 1, policy_version: 3 },
-      { scope_id: 'test', pull_requests: 1, policy_version: 3 },
+      { scope_id: 'other', pull_requests: 0, policy_version: 3 },
+      { scope_id: 'test', pull_requests: 0, policy_version: 3 },
     ]);
-    assert.deepEqual(printed, ['Enabled pull request uploads for namespace test']);
-
-    // A namespace the list drops is disabled, and its switch is left as it is.
-    printed.length = 0;
-    await h.db.prepare("UPDATE scopes SET pull_requests = 0 WHERE scope_id = 'other'").run();
-    await prepare('{ "test": "owner/repo" }');
-    assert.deepEqual(await policies(), [
-      { scope_id: 'other', pull_requests: 0, policy_version: 5 },
-      { scope_id: 'test', pull_requests: 1, policy_version: 3 },
-    ]);
-    assert.deepEqual(printed, ['Disabled namespace other: it is not in the repository list']);
-  } finally {
-    await h.close();
-  }
-});
-
-test('production deployments register the protected branches the list names', async () => {
-  const { h, printed, prepare } = await productionDatabase();
-  const policies = async () =>
-    (
-      await h.db
-        .prepare(
-          'SELECT scope_id, protected_branches, policy_version FROM scopes ORDER BY scope_id',
-        )
-        .all()
-    ).results;
-  const list =
-    '{ "test": { "repository": "owner/repo", "protectedBranches": ["release/1.x"] }, "other": "owner/repo" }';
-  const expected = [
-    { scope_id: 'other', protected_branches: '[]', policy_version: 3 },
-    { scope_id: 'test', protected_branches: '["refs/heads/release/1.x"]', policy_version: 2 },
-  ];
-  try {
-    // A branch registered by hand lasts only until the next deployment.
-    await h.db
-      .prepare(
-        `UPDATE scopes SET protected_branches = '["refs/heads/next"]' WHERE scope_id = 'other'`,
-      )
-      .run();
-    await prepare(list);
-    assert.deepEqual(await policies(), expected);
-    assert.deepEqual(printed.sort(), [
-      'Set the protected branches of namespace other to []',
-      'Set the protected branches of namespace test to ["refs/heads/release/1.x"]',
-    ]);
-
-    // A deployment that changes no branch leaves in-flight uploads alone.
-    printed.length = 0;
-    await prepare(list);
-    assert.deepEqual(await policies(), expected);
-    assert.deepEqual(printed, []);
+    assert.deepEqual(printed, ['Disabled pull request uploads for namespace test']);
   } finally {
     await h.close();
   }

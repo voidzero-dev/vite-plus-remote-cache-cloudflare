@@ -85,7 +85,7 @@ export function cloudflareAdmin(config: Config): Admin {
   // This is the authenticated object API used by the pinned Wrangler CLI.
   // Binary responses cannot pass through the operator's JSON API adapter.
   async function object(key: string, method: string, value?: Uint8Array) {
-    if (!/^(e2e|other|manual)\/[a-f0-9-]{36}\/(value|blob)$/.test(key))
+    if (!/^v2_\/(e2e|other|manual)\/[a-f0-9-]{36}\/(value|blob)$/.test(key))
       throw new Error('Invalid fixture object key');
     const response = await fetch(
       `https://api.cloudflare.com/client/v4/accounts/${account}/r2/buckets/${bucket}/objects/${key}`,
@@ -184,17 +184,19 @@ async function deploy(settings: Settings): Promise<Deployment> {
             io,
             config,
             `INSERT INTO scopes
-    (scope_id, endpoint, repository, repository_id, repository_owner_id, branch, retention_seconds)
-    SELECT ?, ?, repository, repository_id, repository_owner_id, branch, 86400 FROM scopes WHERE scope_id = 'e2e'
+    (scope_id, endpoint, repository, repository_id, repository_owner_id, retention_seconds)
+    SELECT ?, ?, repository, repository_id, repository_owner_id, 86400 FROM scopes WHERE scope_id = 'e2e'
     ON CONFLICT(scope_id) DO NOTHING`,
             [scope, `${settings.origin}/projects/${scope}`],
           );
         // Recover policy changes left by an interrupted e2e run. These resources belong to CI only.
         await query(io, config, 'UPDATE deployment SET enabled = 1, writes_enabled = 1');
+        // A namespace takes no pull request uploads by default. PR runs check that a pull request
+        // token stores, and that it can't once the namespace turns them off, so turn them on.
         await query(
           io,
           config,
-          `UPDATE scopes SET enabled = 1, writes_enabled = 1, pull_requests = 1, protected_branches = '[]',
+          `UPDATE scopes SET enabled = 1, writes_enabled = 1, pull_requests = 1,
     byte_limit = 2000000000, entry_limit = 1000`,
         );
       },
@@ -203,10 +205,7 @@ async function deploy(settings: Settings): Promise<Deployment> {
   );
   const fixture = await seedManual(cloudflareAdmin(result.config), settings.deployment);
   await mkdir(resultsDir, { recursive: true });
-  await writeFile(
-    new URL('manual-fetch.cbor', resultsDir),
-    encode({ key: fixture.key, accept: ['protected'] }),
-  );
+  await writeFile(new URL('manual-fetch.cbor', resultsDir), encode({ keys: [fixture.key] }));
   await writeFile(
     new URL('manual-manifest.json', resultsDir),
     JSON.stringify(
@@ -214,7 +213,7 @@ async function deploy(settings: Settings): Promise<Deployment> {
         deployment: settings.deployment,
         source_sha: settings.sha,
         endpoint: `${settings.origin}/projects/manual`,
-        blob_url: `${settings.origin}/projects/manual/blob/${fixture.blobId}`,
+        blob_url: `${settings.origin}/projects/manual/blob/${fixture.blobName}`,
         value_utf8: Buffer.from(fixture.value).toString(),
         blob_utf8: Buffer.from(fixture.blob!).toString(),
       },

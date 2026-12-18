@@ -4,6 +4,8 @@ Status: Draft design.
 
 Updated: 2026-09-10. Repository baseline: `9a1d32cf`. API baseline: [PR #713](https://github.com/voidzero-dev/vite-task/pull/713), commit [`362f5bd9`](https://github.com/voidzero-dev/vite-task/blob/362f5bd91bb32806b512d3d9a5339ff435bf5f0a/docs/remote-cache-server-api.md). The API proposal remains a draft; check its final contract before implementation.
 
+[RFC 0004](0004-protocol-version-2.md) replaces this RFC's HTTP API, write policy, retention and cleanup with protocol version 2. Token verification, public reads and the operator model below still apply.
+
 ## 1. Motivation
 
 Open-source maintainers should publish successful task results from the main branch through GitHub Actions. They should use a service in their own Cloudflare account. Developers and fork contributors should reuse these public results without login. The service needs no Vite+ hosted account or license service.

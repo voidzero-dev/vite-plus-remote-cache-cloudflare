@@ -11,6 +11,14 @@ export const bytes = (value: string) => new TextEncoder().encode(value);
 export const decodeResponse = async (response: Pick<Response, 'arrayBuffer'>) =>
   decode(new Uint8Array(await response.arrayBuffer()));
 
+// The header every request of a version 2 client carries.
+export const protocol = { 'VP-Remote-Cache-Protocol': '2' };
+// The name the client gives an archive: `sha256-` and the hex SHA-256 of its bytes.
+export async function blobName(data: Uint8Array): Promise<string> {
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data.slice()));
+  return `sha256-${[...digest].map((byte) => byte.toString(16).padStart(2, '0')).join('')}`;
+}
+
 // Claims GitHub signs for a same-repository `pull_request` run of `head` against `base`.
 export const pullRequest = (head: string, base = 'main', number = 27) => ({
   event_name: 'pull_request',
@@ -35,7 +43,6 @@ export async function harness(
     inspector?: boolean;
     deploymentId?: string;
     namespaces?: string[];
-    fetchEntryLimit?: string;
     initializeDatabase?: boolean;
   } = {},
 ) {
@@ -68,7 +75,6 @@ export async function harness(
         NAMESPACES: JSON.stringify(options.namespaces ?? ['test', 'other']),
         LIMITS: JSON.stringify(options.limits ?? {}),
         GC_BATCH_SIZE: '16',
-        FETCH_ENTRY_LIMIT: options.fetchEntryLimit ?? '40',
         LOG_SAMPLE_RATE: '0',
       },
       outboundService: async (request) => {
@@ -109,8 +115,8 @@ export async function harness(
       await migrate();
       for (const name of ['test', 'other'])
         await db
-          .prepare(`INSERT INTO scopes (scope_id, endpoint, repository, repository_id, repository_owner_id, branch)
-    VALUES (?, ?, 'owner/repo', '123', '456', 'refs/heads/main')`)
+          .prepare(`INSERT INTO scopes (scope_id, endpoint, repository, repository_id, repository_owner_id)
+    VALUES (?, ?, 'owner/repo', '123', '456')`)
           .bind(name, `https://cache.example.com/projects/${name}`)
           .run();
     }
@@ -133,8 +139,10 @@ export async function harness(
         .setProtectedHeader({ alg: 'RS256', kid })
         .sign(pair.privateKey);
     }
-    // A store's metadata is `{ key, value }`, with `blob_id` in place of a blob part to share a blob
-    // the namespace holds. `fields` adds other fields, such as a version 1 client's `secondary_key`.
+    // A store's metadata is `{ key, value, blob? }`. A blob part gets the name the client would give
+    // its bytes, unless `blobName` says otherwise: a name of its own, or null for none. `blobName`
+    // without a blob part names a blob the namespace holds. `fields` adds other fields, and
+    // `headers` replaces the protocol header.
     async function store(
       key: Uint8Array,
       value: Uint8Array,
@@ -143,8 +151,9 @@ export async function harness(
         token?: string;
         scope?: string;
         blobFirst?: boolean;
-        blobId?: string;
+        blobName?: string | null;
         fields?: Record<string, unknown>;
+        headers?: Record<string, string>;
       } = {},
     ) {
       const form = new FormData();
@@ -153,12 +162,13 @@ export async function harness(
           form.append('blob', new Blob([blob], { type: 'application/octet-stream' }), 'blob');
       };
       if (options.blobFirst) addBlob();
-      const metadata = {
-        key,
-        value,
-        ...(options.blobId === undefined ? {} : { blob_id: options.blobId }),
-        ...options.fields,
-      };
+      const name =
+        options.blobName !== undefined
+          ? options.blobName
+          : blob === undefined
+            ? null
+            : await blobName(blob);
+      const metadata = { key, value, ...(name === null ? {} : { blob: name }), ...options.fields };
       form.append(
         'metadata',
         new Blob([encode(metadata)], { type: 'application/cbor' }),
@@ -169,7 +179,10 @@ export async function harness(
         `https://cache.example.com/projects/${options.scope ?? 'test'}/store`,
         {
           method: 'POST',
-          headers: { Authorization: `Bearer ${options.token ?? (await token())}` },
+          headers: {
+            Authorization: `Bearer ${options.token ?? (await token())}`,
+            ...(options.headers ?? protocol),
+          },
           body: form,
         },
       );
@@ -179,20 +192,28 @@ export async function harness(
         body: await request.arrayBuffer(),
       });
     }
-    // A fetch names the partitions it accepts. Without `accept` the request has no such field, as
-    // a version 1 client's.
+    // A fetch names one key or several, the ones it wants most first.
     function fetch(
-      key: Uint8Array,
-      accept?: string[],
+      keys: Uint8Array | Uint8Array[],
       scope = 'test',
-      fields: Record<string, unknown> = {},
+      options: { fields?: Record<string, unknown>; headers?: Record<string, string> } = {},
     ) {
       return mf.dispatchFetch(`https://cache.example.com/projects/${scope}/fetch`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/cbor' },
-        body: encode({ key, ...(accept === undefined ? {} : { accept }), ...fields }),
+        headers: { 'Content-Type': 'application/cbor', ...(options.headers ?? protocol) },
+        body: encode({ keys: Array.isArray(keys) ? keys : [keys], ...options.fields }),
       });
     }
+    // Download the blob that `name` names.
+    function blob(name: string, scope = 'test', headers: Record<string, string> = protocol) {
+      return mf.dispatchFetch(`https://cache.example.com/projects/${scope}/blob/${name}`, {
+        headers,
+      });
+    }
+    // Run the Cron handler once.
+    const cron = async () => {
+      await (await mf.getWorker()).scheduled();
+    };
     return {
       mf,
       db,
@@ -201,6 +222,8 @@ export async function harness(
       token,
       store,
       fetch,
+      blob,
+      cron,
       jwksRequests: () => jwksRequests,
       close: () => mf.dispose(),
     };

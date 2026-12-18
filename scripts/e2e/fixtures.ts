@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 
 export type Row = Record<string, unknown>;
 export interface Admin {
@@ -16,57 +16,63 @@ export function bytes(value: string): Uint8Array {
 export function sqlBytes(value: Uint8Array): string {
   return `X'${Buffer.from(value).toString('hex')}'`;
 }
+// The name the client gives an archive: `sha256-` and the hex SHA-256 of its bytes.
+export function blobName(value: Uint8Array): string {
+  return `sha256-${createHash('sha256').update(value).digest('hex')}`;
+}
 
 export interface Fixture {
   scope: string;
-  generation: string;
   key: Uint8Array;
-  partition: string;
   value: Uint8Array;
   blob: Uint8Array | undefined;
-  blobId: string | null;
+  blobName: string | null;
   valueObject: string;
   blobObject: string;
 }
 
+// Add an entry to the key `label`, as a store does: no test endpoint or signing-key bypass exists.
+// The objects are written before the rows that name them, so a fetch never finds an entry whose
+// value is missing. The schema's triggers charge the namespace.
 export async function seed(
   admin: Admin,
   scope: string,
   label: string,
   value: Uint8Array,
   blob?: Uint8Array,
-  partition = 'protected',
 ): Promise<Fixture> {
-  const generation = randomUUID();
+  const id = randomUUID();
   const key = bytes(label);
-  const valueObject = `${scope}/${generation}/value`;
-  const blobObject = `${scope}/${generation}/blob`;
-  const blobId = blob === undefined ? null : randomUUID();
-  await admin.sql(
-    `INSERT INTO generations
-    (generation_id, scope_id, partition, state, policy_version, token_exp, lease_until, gc_after,
-      value_object, blob_object, charged_bytes)
-    SELECT ?, scope_id, ?, 'uploading', policy_version, unixepoch() + 900, unixepoch() + 900,
-      unixepoch() + 1500, ?, ?, ? FROM scopes WHERE scope_id = ?`,
-    [generation, partition, valueObject, blobObject, value.length + (blob?.length ?? 0), scope],
-  );
+  const valueObject = `v2_/${scope}/${id}/value`;
+  const blobObject = `v2_/${scope}/${id}/blob`;
+  const name = blob === undefined ? null : blobName(blob);
   await admin.put(valueObject, value);
-  if (blob !== undefined) await admin.put(blobObject, blob);
-  // Use the production publication trigger; no test endpoint or signing-key bypass exists.
+  if (blob !== undefined) {
+    await admin.put(blobObject, blob);
+    // New bytes for a name the namespace holds move the name to the new object.
+    await admin.sql(
+      `INSERT INTO blobs (scope_id, name, object, size) VALUES (?, ?, ?, ?)
+    ON CONFLICT (scope_id, name) DO UPDATE SET object = excluded.object, size = excluded.size`,
+      [scope, name, blobObject, blob.length],
+    );
+  }
   await admin.sql(
-    `UPDATE generations SET state = 'ready', key = ${sqlBytes(key)}, blob_id = ?1,
-    blob_uploaded_at = (CASE WHEN ?1 IS NULL THEN NULL ELSE created_at END), value_size = ?2, blob_size = ?3,
-    expires_at = unixepoch() + 86400, gc_after = unixepoch() + 86400
-    WHERE generation_id = ?4`,
-    [blobId, value.length, blob?.length ?? 0, generation],
+    `INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
+    SELECT ?1, ${sqlBytes(key)},
+      (SELECT coalesce(max(seq), 0) + 1 FROM entries WHERE scope_id = ?1 AND key = ${sqlBytes(key)}),
+      ?2, ?3, ?4, unixepoch()`,
+    [scope, valueObject, value.length, name],
   );
-  return { scope, generation, key, partition, value, blob, blobId, valueObject, blobObject };
+  return { scope, key, value, blob, blobName: name, valueObject, blobObject };
 }
 
+// An entry whose last use is older than its namespace's retention is gone for a fetch, and Cron
+// deletes it, its blob with the last entry that names it. A store in flight loses its lease, and
+// Cron removes it after the grace period.
 export async function retireTestData(admin: Admin): Promise<void> {
-  await admin.sql(`UPDATE generations SET expires_at = 0,
-    lease_until = min(lease_until, unixepoch()), gc_after = min(gc_after, unixepoch() + 600)
-    WHERE scope_id IN ('e2e', 'other')`);
+  await admin.sql(`UPDATE entries SET used_at = 0 WHERE scope_id IN ('e2e', 'other')`);
+  await admin.sql(`UPDATE uploads SET lease_until = min(lease_until, unixepoch())
+    WHERE scope_id IN ('e2e', 'other') AND state = 'uploading'`);
 }
 
 export function seedManual(admin: Admin, deployment: string): Promise<Fixture> {

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { URL } from 'node:url';
 import { arch, platform, cpus } from 'node:os';
-import { harness, bytes } from '../test/helpers.ts';
+import { harness, blobName, bytes } from '../test/helpers.ts';
 import { decodeStore, encodeEnvelope } from '../src/cbor.ts';
 import { defaults, MiB } from '../src/limits.ts';
 
@@ -104,7 +104,8 @@ try {
     // Codec timings exclude JWT, blob size, and transport. Node CPU is labelled
     // separately; it must not be interpreted as Cloudflare's billed Worker CPU.
     const value = new Uint8Array(valueSize);
-    const envelope = encodeEnvelope({ key: bytes('codec'), value });
+    // A store's metadata names its blob.
+    const envelope = encodeEnvelope({ key: bytes('codec'), value, blob: await blobName(value) });
     // Fetch streams values from R2 without encoding them, so only store decoding is measured.
     const start = process.cpuUsage();
     for (let i = 0; i < 100; i++) decodeStore(envelope, defaults);
@@ -123,16 +124,18 @@ try {
     });
   }
   for (const blobSize of [5_000_000, 20_000_000, 50_000_000, 64 * MiB]) {
+    // The client names a blob by its hash. Hash it here, outside the measured store.
+    const blob = new Uint8Array(blobSize);
+    const name = await blobName(blob);
     for (const concurrency of [1, 2])
       await measure(`store-${blobSize}-concurrency-${concurrency}`, async () => {
         const result = await Promise.all(
           Array.from({ length: concurrency }, (_, i) =>
-            h.store(
-              bytes(`size-${blobSize}-${i}`),
-              new Uint8Array(defaults.value),
-              new Uint8Array(blobSize),
-              { token, blobFirst: i % 2 === 0 },
-            ),
+            h.store(bytes(`size-${blobSize}-${i}`), new Uint8Array(defaults.value), blob, {
+              token,
+              blobFirst: i % 2 === 0,
+              blobName: name,
+            }),
           ),
         );
         for (const response of result) {

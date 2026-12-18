@@ -60,7 +60,6 @@ test('button deployment uses provisioned bindings and preserves policies on a fr
         owner: { id: 456 },
         private: false,
         visibility: 'public',
-        default_branch: 'main',
       };
     },
     async wrangler(args) {
@@ -120,14 +119,14 @@ test('button deployment uses provisioned bindings and preserves policies on a fr
     assert.equal(config.d1_databases[0]!.database_name, 'custom-index');
     assert.equal(config.r2_buckets[0]!.bucket_name, 'custom-artifacts');
     assert.equal(config.vars['GC_BATCH_SIZE'], '16');
-    assert.equal(config.vars['FETCH_ENTRY_LIMIT'], '40');
+    // The profile sets the cleanup batch alone.
+    assert.ok(!('FETCH_ENTRY_LIMIT' in config.vars));
     assert.equal(config.vars['DEPLOYMENT_ID'], 'button-test');
     assert.deepEqual(JSON.parse(config.vars['NAMESPACES']!), ['cache']);
     assert.equal(commands.at(-1)![0], 'deploy');
     const scope = await h.db.prepare('SELECT * FROM scopes').first();
     assert.equal(scope!.endpoint, 'https://custom-worker.team.workers.dev/projects/cache');
     assert.equal(scope!.repository_id, '123');
-    assert.equal(scope!.branch, 'refs/heads/main');
 
     await h.db
       .prepare(
@@ -138,7 +137,7 @@ test('button deployment uses provisioned bindings and preserves policies on a fr
     config = structuredClone(template); // A new Workers Build has no wrangler.operator.json.
     await run('paid');
     assert.equal(config.vars['GC_BATCH_SIZE'], '256');
-    assert.equal(config.vars['FETCH_ENTRY_LIMIT'], '128');
+    assert.ok(!('FETCH_ENTRY_LIMIT' in config.vars));
     assert.deepEqual(await h.db.prepare('SELECT * FROM scopes').first(), withdrawn);
 
     mutations.length = 0;

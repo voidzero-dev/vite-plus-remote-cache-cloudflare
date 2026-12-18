@@ -147,7 +147,7 @@ jobs:
                 `Endpoint: ${endpoint}\n\n` +
                 `Download the **remote-cache-e2e-${context.runId}-${process.env.GITHUB_RUN_ATTEMPT}** artifact from the [workflow run](${run}). ` +
                 `It contains \`manual-fetch.cbor\`, \`manual-manifest.json\`, and \`report.json\`.\n\n` +
-                `PR checks cover public reads and rejected writes. Main-branch push checks also cover authorized HTTP stores. ` +
+                `PR checks cover public reads, rejected writes, and one store with the pull request's own token. Main-branch push checks also cover authorized HTTP stores. ` +
                 `This staging endpoint is shared by all PRs and main. A later deployment replaces its code and manual fixture. ` +
                 `Compare the deployment ID in the response with the artifact before manual verification. Closing this PR does not remove staging.`;
             } else if (process.env.CHECK_RESULT !== 'success') {

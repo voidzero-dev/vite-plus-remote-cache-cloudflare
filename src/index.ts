@@ -1,7 +1,7 @@
 import { authorize, githubKeys, type WriteIdentity } from './auth.ts';
 import { cleanup, getScope, selectBlob } from './database.ts';
 import { errorResponse, HttpError, unavailable } from './errors.ts';
-import { fetchMetadata } from './fetch.ts';
+import { fetchEntries } from './fetch.ts';
 import { limitsFrom, PROTOCOL_HEADER, PROTOCOL_VERSION } from './limits.ts';
 import { store } from './store.ts';
 import { Deadline } from './streams.ts';
@@ -12,8 +12,8 @@ const keys = githubKeys();
 const admission = new Admission();
 
 // The protocol version a client states. A request without the header comes from a version 1
-// client. The client sets the value, so it only feeds the logs: no request is granted or refused by
-// it.
+// client, which this server no longer serves: it answers such a request with a message to upgrade.
+// The client sets the value, so it decides the shape of the answer and never who may read or store.
 function clientProtocol(request: Request): number | 'invalid' {
   const stated = request.headers.get(PROTOCOL_HEADER);
   if (stated === null) return 1;
@@ -40,7 +40,7 @@ export default {
         request.signal,
       );
       const route =
-        /^\/projects\/([a-z0-9][a-z0-9-]{0,62})\/(fetch|store|blob\/([0-9a-f-]{36}))$/.exec(
+        /^\/projects\/([a-z0-9][a-z0-9-]{0,62})\/(fetch|store|blob\/([A-Za-z0-9][A-Za-z0-9._-]{0,127}))$/.exec(
           url.pathname,
         );
       const namespaces: unknown = JSON.parse(env.NAMESPACES);
@@ -57,24 +57,28 @@ export default {
       }
       if (!known || url.search || request.method !== (operation === 'blob' ? 'GET' : 'POST'))
         throw new HttpError(404, 'unknown_route');
+      const client = clientProtocol(request);
+      if (client === 'invalid' || client < PROTOCOL_VERSION)
+        throw new HttpError(400, 'client_version');
       release = await admission.acquire(operation === 'store', deadline.abortSignal);
-      const scope = await deadline.run(getScope(env.INDEX, scopeId, stats));
       if (operation === 'store') {
+        // Only a store needs the namespace's policy. A read checks the switches in its own query.
+        const scope = await deadline.run(getScope(env.INDEX, scopeId, stats));
         identity = await deadline.run(authorize(request, scope, keys));
         response = await store(request, env, ctx, scope, identity, limits, deadline, stats);
         outcome = 'stored';
       } else if (operation === 'fetch') {
-        response = await fetchMetadata(request, env, ctx, scopeId, limits, deadline, stats);
-        outcome = 'exact';
+        response = await fetchEntries(request, env, ctx, scopeId, limits, deadline, stats);
+        outcome = 'hit';
       } else {
         const selected = await deadline.run(selectBlob(env.INDEX, scopeId, route[3]!, stats));
         if (!selected) throw new HttpError(404, 'blob_missing');
         stats.r2_operations++;
         const object = await deadline
-          .run(env.ARTIFACTS.get(selected.blob_object))
+          .run(env.ARTIFACTS.get(selected.object))
           .catch(() => unavailable());
         if (!object) throw new HttpError(404, 'blob_missing');
-        if (object.size !== selected.blob_size) unavailable();
+        if (object.size !== selected.size) unavailable();
         response = new Response(object.body, {
           headers: {
             'Content-Type': 'application/octet-stream',
@@ -120,8 +124,8 @@ export default {
                 run_attempt: identity.run_attempt,
                 sha: identity.sha,
                 event_name: identity.event_name,
+                ref: identity.ref,
                 head_ref: identity.head_ref,
-                partition: identity.partition,
               }
             : {}),
         }),

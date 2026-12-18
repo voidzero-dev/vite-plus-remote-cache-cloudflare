@@ -1,51 +1,60 @@
-import { cborString, decodeFetch, header } from './cbor.ts';
-import { selectEntries } from './database.ts';
+import { cborString, decodeFetch, header, hex } from './cbor.ts';
+import { recordUse, selectEntries, type Entry } from './database.ts';
 import { badRequest, HttpError, unavailable } from './errors.ts';
-import { ACCEPT_LIMIT, fetchEntryLimit, type Limits } from './limits.ts';
+import { FETCH_ENTRIES, type Limits } from './limits.ts';
 import { parameters } from './multipart.ts';
 import type { Observations } from './observations.ts';
 import { contentLength, Deadline, readBody } from './streams.ts';
 
-// The partitions a fetch answers from: the ones `accept` names, each once, in its order. A request
-// without the field reads `protected` alone, so a client that names no partition never reads a pull
-// request's entry. A name that isn't a partition's is skipped, as are the names past the limit.
-export function acceptedPartitions(accept: string[] | null): string[] {
-  if (accept === null) return ['protected'];
-  const partitions: string[] = [];
-  for (const name of accept) {
-    if (partitions.length === ACCEPT_LIMIT) break;
-    if (/^(?:protected|(?:shared|queue):.+)$/s.test(name) && !partitions.includes(name))
-      partitions.push(name);
+// The keys a fetch answers, with their entries. The server reads the keys in the request's order
+// and stops before a key whose entries would take the answer past its budget, in bytes of values
+// or in entries. A key it leaves out gets no item, like a key that holds no entry. The first key
+// with entries is always answered, so a fetch whose keys hold entries never comes back empty.
+export function answered(
+  keys: Uint8Array[],
+  rows: Entry[],
+  byteBudget: number,
+): { key: Uint8Array; entries: Entry[] }[] {
+  const byKey = new Map<string, Entry[]>();
+  for (const row of rows) {
+    const entries = byKey.get(row.key) ?? [];
+    // A namespace that lowered `entries_per_key` can still hold more of a key.
+    if (entries.length < row.entries_per_key) entries.push(row);
+    byKey.set(row.key, entries);
   }
-  return partitions;
+  const results: { key: Uint8Array; entries: Entry[] }[] = [];
+  let bytes = 0;
+  let count = 0;
+  for (const key of keys) {
+    const entries = byKey.get(hex(key));
+    if (!entries) continue;
+    const size = entries.reduce((sum, entry) => sum + entry.value_size, 0);
+    if (count && (bytes + size > byteBudget || count + entries.length > FETCH_ENTRIES)) break;
+    results.push({ key, entries });
+    bytes += size;
+    count += entries.length;
+  }
+  return results;
 }
 
-export async function fetchMetadata(
+export async function fetchEntries(
   request: Request,
-  env: Pick<Env, 'INDEX' | 'ARTIFACTS'> & Partial<Pick<Env, 'FETCH_ENTRY_LIMIT'>>,
+  env: Pick<Env, 'INDEX' | 'ARTIFACTS'>,
   ctx: Pick<ExecutionContext, 'waitUntil'>,
   scope: string,
   limits: Limits,
   deadline: Deadline,
   stats: Observations,
 ): Promise<Response> {
-  const entryLimit = fetchEntryLimit(env.FETCH_ENTRY_LIMIT);
   if (parameters(request.headers.get('Content-Type') ?? '').type !== 'application/cbor')
     badRequest();
   contentLength(request, limits.fetch);
   const body = await readBody(request.body, limits.fetch, deadline);
   stats.request_bytes = body.length;
-  const data = decodeFetch(body, limits);
-  const partitions = acceptedPartitions(data.accept);
-  const selected = partitions.length
-    ? await deadline.run(selectEntries(env.INDEX, scope, data.key, partitions, stats))
-    : [];
-  // Partitions in the order the request names them, newest first within one.
-  const entries = selected
-    .sort(
-      (a, b) => partitions.indexOf(a.partition) - partitions.indexOf(b.partition) || b.seq - a.seq,
-    )
-    .slice(0, entryLimit);
+  const { keys } = decodeFetch(body, limits);
+  const rows = await deadline.run(selectEntries(env.INDEX, scope, keys, stats));
+  const results = answered(keys, rows, limits.answer);
+  const entries = results.flatMap((result) => result.entries);
   if (!entries.length) throw new HttpError(404, 'miss');
 
   stats.r2_operations += entries.length;
@@ -53,7 +62,8 @@ export async function fetchMetadata(
     .run(Promise.allSettled(entries.map((entry) => env.ARTIFACTS.get(entry.value_object))))
     .catch(() => unavailable());
   const objects = settled.map((result) => (result.status === 'fulfilled' ? result.value : null));
-  // Check every value before responding, so a missing, failed, or resized object is still a 503.
+  // Check every value before responding, so a missing, failed, or resized object is still a 503:
+  // a fetch answers for every key it reads or fails as a whole.
   if (
     objects.some(
       (object, i) =>
@@ -64,23 +74,39 @@ export async function fetchMetadata(
     unavailable();
   }
 
-  // { kind: "exact", entries: [{ value, blob_id, class }] }. A version 1 client requires `kind` and
-  // ignores `class`. Values stream from R2, so a response with many large values isn't held in
-  // memory.
+  // A fetch that returns an entry is a use of it. The write comes after the response, and only for
+  // the entries whose recorded use is a day old.
+  const stale = results.filter((result) => result.entries.some((entry) => entry.stale));
+  if (stale.length)
+    ctx.waitUntil(
+      recordUse(
+        env.INDEX,
+        scope,
+        stale.map((result) => result.key),
+        entries.filter((entry) => entry.stale).map((entry) => `${entry.key}:${entry.seq}`),
+      ).catch(() => {
+        console.warn(JSON.stringify({ operation: 'fetch', error: 'record_use_failed' }));
+      }),
+    );
+
+  // { results: [{ key, entries: [{ value, blob }] }] }. Values stream from R2, so a response with
+  // many large values isn't held in memory.
   const parts: (Uint8Array | ReadableStream<Uint8Array>)[] = [
-    header(5, 2),
-    ...cborString('kind'),
-    ...cborString('exact'),
-    ...cborString('entries'),
-    header(4, entries.length),
+    header(5, 1),
+    ...cborString('results'),
+    header(4, results.length),
   ];
-  for (const [i, entry] of entries.entries()) {
-    parts.push(header(5, 3), ...cborString('value'), header(2, entry.value_size));
-    parts.push(objects[i]!.body);
-    parts.push(...cborString('blob_id'));
-    if (entry.blob_id === null) parts.push(Uint8Array.of(246));
-    else parts.push(...cborString(entry.blob_id));
-    parts.push(...cborString('class'), ...cborString(entry.partition));
+  let next = 0;
+  for (const result of results) {
+    parts.push(header(5, 2), ...cborString('key'), ...cborString(result.key));
+    parts.push(...cborString('entries'), header(4, result.entries.length));
+    for (const entry of result.entries) {
+      parts.push(header(5, 2), ...cborString('value'), header(2, entry.value_size));
+      parts.push(objects[next++]!.body);
+      parts.push(...cborString('blob'));
+      if (entry.blob === null) parts.push(Uint8Array.of(246));
+      else parts.push(...cborString(entry.blob));
+    }
   }
   const length =
     parts.reduce((sum, part) => sum + (part instanceof Uint8Array ? part.length : 0), 0) +

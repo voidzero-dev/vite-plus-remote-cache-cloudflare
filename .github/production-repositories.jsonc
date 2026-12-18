@@ -1,15 +1,13 @@
 // Public GitHub repositories served by the production remote cache.
 // Each key is a cache namespace. Its endpoint is
 // https://voidzero-remote-cache.<subdomain>.workers.dev/projects/<namespace>
-// A value is "owner/repo", or an object with "repository" and options. A namespace accepts uploads
-// from same-repository pull_request runs, whatever their base branch: the server files those
-// entries under the pull request's branch, apart from the entries that default-branch builds read.
-// { "repository": "owner/repo", "pullRequests": false } turns that off.
-// "protectedBranches": ["release/1.x"] registers branches besides the default one whose pushes and
-// merge queues store protected entries.
+// A value is "owner/repo", or { "repository": "owner/repo", "pullRequests": true } to also accept
+// uploads from same-repository pull_request runs, whatever their base branch. This interim
+// opt-in lets unreviewed PR code, including Renovate branches, publish entries under any key, the
+// keys that default-branch builds restore included. Read docs/e2e-plan.md#production-deployment
+// before enabling it.
 // Each production deployment enables every listed namespace, disables every other namespace, and
-// sets each namespace's pull request uploads and protected branches from this list, overriding
-// `pnpm operator policy`.
+// sets each namespace's pull request opt-in from this list, overriding `pnpm operator policy`.
 // Data in a removed namespace expires with its retention.
 {
   "oxc-angular-compiler": "voidzero-dev/oxc-angular-compiler",

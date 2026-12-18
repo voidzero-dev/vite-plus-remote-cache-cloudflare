@@ -1,68 +1,260 @@
 import assert from 'node:assert/strict';
 import { test } from 'vite-plus/test';
 import { encode } from 'cborg';
-import { harness, bytes, decodeResponse, endpoint, mergeGroup } from './helpers.ts';
-import { cleanup, getScope, reserve, publish } from '../src/database.ts';
+import { harness, bytes, blobName, decodeResponse } from './helpers.ts';
+import { binary, cleanup, getScope, publish, reserve } from '../src/database.ts';
 import { store } from '../src/store.ts';
-import { fetchMetadata } from '../src/fetch.ts';
+import { fetchEntries } from '../src/fetch.ts';
 import { defaults } from '../src/limits.ts';
 import { Deadline } from '../src/streams.ts';
 import { Observations } from '../src/observations.ts';
 import { Admission } from '../src/admission.ts';
 import { errorResponse, HttpError } from '../src/errors.ts';
 
-test('a miss reads no object, in any partition, while a failed value read is a 503', async () => {
+type Harness = Awaited<ReturnType<typeof harness>>;
+
+// An R2 binding with some of its methods replaced, to fail an operation or to act just before it.
+function replaced(bucket: R2Bucket, methods: Partial<Record<keyof R2Bucket, unknown>>): R2Bucket {
+  return new Proxy(bucket, {
+    get(target, prop) {
+      if (prop in methods) return methods[prop as keyof R2Bucket];
+      const value = Reflect.get(target, prop);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+// An R2 binding whose multipart aborts reject with the given binding error message.
+function failingAbort(bucket: R2Bucket, message: string): R2Bucket {
+  return replaced(bucket, {
+    resumeMultipartUpload: () => ({
+      abort: async () => {
+        throw new Error(message);
+      },
+    }),
+  });
+}
+
+// A D1 binding that fails the statements `fails` picks, by their SQL and by whether they run in a
+// batch. A statement fails when it runs, as a D1 error does, and a batch fails as a whole.
+function failingStatements(
+  db: D1Database,
+  fails: (sql: string, batched: boolean) => boolean,
+): D1Database {
+  const failure = () => Promise.reject(new Error('Injected D1 failure'));
+  const prepared = new Map<unknown, { sql: string; statement: D1PreparedStatement }>();
+  const wrap = (sql: string, statement: D1PreparedStatement): D1PreparedStatement => {
+    const alone = () => fails(sql, false);
+    const wrapped = {
+      bind: (...values: unknown[]) => wrap(sql, statement.bind(...values)),
+      all: () => (alone() ? failure() : statement.all()),
+      run: () => (alone() ? failure() : statement.run()),
+      first: (column?: string) =>
+        alone() ? failure() : column === undefined ? statement.first() : statement.first(column),
+    };
+    prepared.set(wrapped, { sql, statement });
+    return wrapped as unknown as D1PreparedStatement;
+  };
+  return new Proxy(db, {
+    get(target, prop) {
+      if (prop === 'prepare') return (sql: string) => wrap(sql, target.prepare(sql));
+      if (prop === 'batch')
+        return (statements: D1PreparedStatement[]) => {
+          const batch = statements.map((statement) => prepared.get(statement)!);
+          return batch.some(({ sql }) => fails(sql, true))
+            ? failure()
+            : target.batch(batch.map(({ statement }) => statement));
+        };
+      const value = Reflect.get(target, prop);
+      return typeof value === 'function' ? value.bind(target) : value;
+    },
+  });
+}
+
+// What a verified token gives a store: its expiry and its repository.
+const writer = () => ({ exp: Math.floor(Date.now() / 1000) + 300, repository_id: '123' });
+
+// A store request as the Worker receives it, with its length stated.
+async function storeRequest(
+  metadata: Record<string, unknown>,
+  blob?: Uint8Array,
+): Promise<Request> {
+  const form = new FormData();
+  form.append('metadata', new Blob([encode(metadata)], { type: 'application/cbor' }));
+  if (blob) form.append('blob', new Blob([blob], { type: 'application/octet-stream' }));
+  const url = 'https://cache.example.com/projects/test/store';
+  const framed = new Request(url, { method: 'POST', body: form });
+  const body = await framed.arrayBuffer();
+  return new Request(url, {
+    method: 'POST',
+    headers: {
+      'Content-Type': framed.headers.get('Content-Type')!,
+      'Content-Length': String(body.byteLength),
+    },
+    body,
+  });
+}
+
+// A fetch request for `keys` as the Worker receives it.
+const fetchRequest = (...keys: Uint8Array[]) =>
+  new Request('https://cache.example.com/projects/test/fetch', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/cbor' },
+    body: encode({ keys }),
+  });
+
+// Run a store against `env` as the Worker does once it verified the token, and wait for the work
+// it left for after the response.
+async function runStore(h: Harness, env: Env, request: Request): Promise<Response> {
+  const pending: Promise<unknown>[] = [];
+  const deadline = new Deadline(30000);
+  try {
+    return await store(
+      request,
+      env,
+      { waitUntil: (promise) => pending.push(promise) },
+      await getScope(h.db, 'test'),
+      writer(),
+      defaults,
+      deadline,
+      new Observations(),
+    );
+  } finally {
+    await Promise.all(pending);
+    deadline.dispose();
+  }
+}
+
+// Add an entry without objects, last used `age` seconds ago.
+async function addEntry(h: Harness, scope: string, key: string, size: number, age = 0) {
+  const upload = await reserve(h.db, await getScope(h.db, scope), writer(), size);
+  await publish(h.db, upload, { key: bytes(key), valueSize: size, blob: null, blobSize: null });
+  await h.db
+    .prepare('UPDATE entries SET used_at = unixepoch() - ? WHERE scope_id = ? AND key = ?')
+    .bind(age, scope, binary(bytes(key)))
+    .run();
+}
+
+// The keys a namespace holds entries of, as text.
+async function keysOf(h: Harness, scope = 'test'): Promise<string[]> {
+  const { results } = await h.db
+    .prepare(
+      'SELECT DISTINCT CAST(key AS TEXT) AS key FROM entries WHERE scope_id = ? ORDER BY key',
+    )
+    .bind(scope)
+    .all<{ key: string }>();
+  return results.map((row) => row.key);
+}
+
+// The rows of each table, and the bytes charged to all namespaces.
+interface Counts {
+  entries: number;
+  blobs: number;
+  uploads: number;
+  garbage: number;
+  charged: number;
+}
+async function counts(h: Harness): Promise<Counts> {
+  const row = await h.db
+    .prepare(`SELECT (SELECT count(*) FROM entries) AS entries, (SELECT count(*) FROM blobs) AS blobs,
+      (SELECT count(*) FROM uploads) AS uploads, (SELECT count(*) FROM garbage) AS garbage,
+      (SELECT sum(charged_bytes) FROM scopes) AS charged`)
+    .first<Counts>();
+  return row!;
+}
+// The same on one line, to compare.
+async function state(h: Harness): Promise<string> {
+  const { entries, blobs, uploads, garbage, charged } = await counts(h);
+  return `entries=${entries} blobs=${blobs} uploads=${uploads} garbage=${garbage} charged=${charged}`;
+}
+
+// The keys of the objects the bucket holds.
+async function objects(h: Harness): Promise<string[]> {
+  return (await h.bucket.list()).objects.map((object) => object.key).sort();
+}
+
+// The bytes a download of the blob `name` returns.
+async function download(h: Harness, name: string): Promise<Uint8Array> {
+  const response = await h.blob(name);
+  assert.equal(response.status, 200);
+  return new Uint8Array(await response.arrayBuffer());
+}
+
+// The entries a fetch of `key` returns, or null for a miss.
+async function entriesOf(h: Harness, key: Uint8Array) {
+  const response = await h.fetch(key);
+  if (response.status === 404) return null;
+  assert.equal(response.status, 200);
+  return (await decodeResponse(response)).results[0].entries;
+}
+
+test('a miss reads no object, and a value that is missing, resized or unreadable fails the whole fetch', async () => {
   const h = await harness();
   try {
     const original = await h.mf.getBindings<Env>();
-    let reads = 0;
-    const bucket = new Proxy(original.ARTIFACTS, {
-      get(target, prop) {
-        if (prop === 'get')
-          return async () => {
-            reads++;
-            throw new Error('Injected R2 read failure');
-          };
-        const value = Reflect.get(target, prop);
-        return typeof value === 'function' ? value.bind(target) : value;
-      },
-    });
-    const request = (key: Uint8Array, accept?: string[]) =>
-      new Request('https://cache.example.com/projects/test/fetch', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/cbor' },
-        body: encode({ key, ...(accept ? { accept } : {}) }),
-      });
+    const first = Uint8Array.of(0, 255),
+      second = new Uint8Array();
+    assert.equal((await h.store(first, bytes('one'), bytes('blob'))).status, 200);
+    assert.equal((await h.store(second, bytes('two'))).status, 200);
+    const stored = await h.db
+      .prepare('SELECT value_object FROM entries')
+      .all<{ value_object: string }>();
+    const values = stored.results.map((row) => row.value_object).sort();
+    assert.equal(values.length, 2);
+
+    const reads: string[] = [];
+    let failure: { object: string; mode: string } | undefined;
+    const env = {
+      ...original,
+      ARTIFACTS: replaced(original.ARTIFACTS, {
+        get: async (key: string) => {
+          reads.push(key);
+          if (key !== failure?.object) return original.ARTIFACTS.get(key);
+          if (failure.mode === 'unreadable') throw new Error('Injected R2 read failure');
+          if (failure.mode === 'missing') return null;
+          const object = (await original.ARTIFACTS.get(key))!;
+          return { size: object.size + 1, body: object.body };
+        },
+      }),
+    };
     const deadline = new Deadline(10000);
     const stats = new Observations();
-    const env = { ...original, ARTIFACTS: bucket };
-    const ctx = { waitUntil: () => {} };
-    const fetched = (key: Uint8Array, accept?: string[]) =>
-      fetchMetadata(request(key, accept), env, ctx, 'test', defaults, deadline, stats);
+    const fetched = (...keys: Uint8Array[]) =>
+      fetchEntries(
+        fetchRequest(...keys),
+        env,
+        { waitUntil: () => {} },
+        'test',
+        defaults,
+        deadline,
+        stats,
+      );
     try {
-      for (const key of [
-        Uint8Array.of(0, 255),
-        new Uint8Array(),
-        new Uint8Array(defaults.key).fill(165),
-      ]) {
-        const stored = await h.store(key, bytes('value'), bytes('blob'));
-        assert.equal(stored.status, 200);
-        await stored.arrayBuffer();
-      }
-      await assert.rejects(fetched(bytes('missing')), { status: 404 });
-      // The key has an entry, in a partition the request doesn't accept.
-      await assert.rejects(fetched(Uint8Array.of(0, 255), ['shared:feature', 'local']), {
-        status: 404,
-      });
-      await assert.rejects(fetched(Uint8Array.of(0, 255), []), { status: 404 });
-      assert.equal(reads, 0);
+      await assert.rejects(fetched(bytes('missing')), { status: 404, code: 'miss' });
+      await assert.rejects(fetched(bytes('missing'), bytes('absent')), { status: 404 });
+      assert.deepEqual(reads, []);
       assert.equal(stats.r2_operations, 0);
-      await assert.rejects(fetched(Uint8Array.of(0, 255)), { status: 503 });
-      assert.equal(reads, 1);
-      assert.equal(stats.r2_operations, 1);
-      await h.db.prepare("UPDATE generations SET expires_at = 0 WHERE state = 'ready'").run();
-      await assert.rejects(fetched(Uint8Array.of(0, 255)), { status: 404 });
-      assert.equal(reads, 1);
+      // The value of either key fails the fetch of both.
+      for (const mode of ['unreadable', 'missing', 'resized'])
+        for (const object of values) {
+          failure = { object, mode };
+          reads.length = 0;
+          await assert.rejects(
+            fetched(first, second),
+            { status: 503, code: 'unavailable' },
+            `${mode} ${object}`,
+          );
+          // The fetch reads every value before it answers.
+          assert.deepEqual(new Set(reads), new Set(values));
+          assert.equal(reads.length, 2);
+        }
+      assert.equal(stats.r2_operations, 12);
+      // An expired entry is a miss, and reads no object either.
+      failure = undefined;
+      reads.length = 0;
+      await h.db.prepare('UPDATE entries SET used_at = unixepoch() - 8 * 86400').run();
+      await assert.rejects(fetched(first, second), { status: 404, code: 'miss' });
+      assert.deepEqual(reads, []);
     } finally {
       deadline.dispose();
     }
@@ -71,156 +263,346 @@ test('a miss reads no object, in any partition, while a failed value read is a 5
   }
 });
 
-// The writer a reservation records: a token's expiry and the partition it earned.
-const writer = () => ({ exp: Math.floor(Date.now() / 1000) + 300, partition: 'protected' });
-
-function multipartRequest(blob?: Uint8Array, fields: Record<string, unknown> = {}): Request {
-  const form = new FormData();
-  form.append(
-    'metadata',
-    new Blob([encode({ key: bytes('A'), value: bytes('new'), ...fields })], {
-      type: 'application/cbor',
-    }),
-  );
-  if (blob) form.append('blob', new Blob([blob], { type: 'application/octet-stream' }));
-  return new Request('https://cache.example.com/projects/test/store', {
-    method: 'POST',
-    body: form,
-  });
-}
-
-test('R2 PUT, multipart creation, part, completion, and upload-ID recording failures leave entries unchanged', async () => {
-  const h = await harness();
+test('a fetch fails when a value it answers with is gone, and reads no value of a key its budget leaves out', async () => {
+  // The answer holds the values of the first two keys, 5 and 6 bytes.
+  const h = await harness({ limits: { answer: 11 } });
   try {
-    await h.store(bytes('A'), bytes('old'));
-    const original = await h.mf.getBindings<Env>();
-    for (const failure of ['value', 'blob', 'create', 'part', 'complete', 'record']) {
-      const pending: Promise<unknown>[] = [];
-      const deadline = new Deadline(5000);
-      const bucket = new Proxy(original.ARTIFACTS, {
-        get(target, prop) {
-          if (prop === 'put')
-            return async (key: string, value: ArrayBuffer | ArrayBufferView) => {
-              if (key.endsWith(`/${failure}`)) throw new Error('Injected PUT failure');
-              return target.put(key, value);
-            };
-          if (prop === 'createMultipartUpload')
-            return async (key: string) => {
-              if (failure === 'create') throw new Error('Injected multipart creation failure');
-              const upload = await target.createMultipartUpload(key);
-              if (failure === 'record')
-                await h.db
-                  .prepare("UPDATE generations SET lease_until = 0 WHERE state = 'uploading'")
-                  .run();
-              return {
-                key: upload.key,
-                uploadId: upload.uploadId,
-                abort: () => upload.abort(),
-                uploadPart: async (number: number, value: ArrayBufferView) => {
-                  if (failure === 'part') throw new Error('Injected part failure');
-                  return upload.uploadPart(number, value);
-                },
-                complete: async (parts: R2UploadedPart[]) => {
-                  if (failure === 'complete') throw new Error('Injected completion failure');
-                  return upload.complete(parts);
-                },
-              };
-            };
-          const value = Reflect.get(target, prop);
-          return typeof value === 'function' ? value.bind(target) : value;
-        },
-      });
-      try {
-        const blob = new Uint8Array(['value', 'blob'].includes(failure) ? 4 : 5 * 1024 * 1024 + 1);
-        await assert.rejects(
-          store(
-            multipartRequest(blob),
-            { ...original, ARTIFACTS: bucket },
-            { waitUntil: (promise) => pending.push(promise) },
-            await getScope(h.db, 'test'),
-            {
-              exp: Math.floor(Date.now() / 1000) + 300,
-              repository_id: '123',
-              partition: 'protected',
-            },
-            defaults,
-            deadline,
-            new Observations(),
-          ),
-        );
-        await Promise.all(pending);
-        assert.deepEqual((await decodeResponse(await h.fetch(bytes('A')))).entries, [
-          { value: bytes('old'), blob_id: null, class: 'protected' },
-        ]);
-      } finally {
-        deadline.dispose();
-      }
-    }
-    await h.db.prepare("UPDATE generations SET gc_after = 0 WHERE state = 'uploading'").run();
-    await cleanup(original);
-    assert.equal((await h.db.prepare('SELECT count(*) AS n FROM generations').first())!.n, 1);
-    assert.equal((await h.bucket.list()).objects.length, 1);
+    const [a, b, c] = [bytes('A'), bytes('B'), bytes('C')];
+    for (const [key, value] of [
+      [a, 'first'],
+      [b, 'second'],
+      [c, 'third'],
+    ] as const)
+      assert.equal((await h.store(key, bytes(value))).status, 200);
+    const objectOf = async (key: Uint8Array) =>
+      (await h.db
+        .prepare('SELECT value_object FROM entries WHERE key = ?')
+        .bind(binary(key))
+        .first<{ value_object: string }>())!.value_object;
+    // The keys a fetch answers, or the status of its failure.
+    const answer = async (...keys: Uint8Array[]): Promise<string[] | number> => {
+      const response = await h.fetch(keys);
+      if (response.status !== 200) return response.status;
+      const { results } = await decodeResponse(response);
+      return results.map((result: { key: Uint8Array }) => Buffer.from(result.key).toString());
+    };
+    assert.deepEqual(await answer(a, b, c), ['A', 'B']);
+
+    // The budget leaves `C` out, so its missing value fails nothing.
+    await h.bucket.delete(await objectOf(c));
+    assert.deepEqual(await answer(a, b, c), ['A', 'B']);
+    // The first key is always answered, and a fetch that answers `C` fails as a whole.
+    const failed = await h.fetch([c, a]);
+    assert.equal(failed.status, 503);
+    assert.equal(failed.headers.get('Retry-After'), '60');
+    assert.equal(await failed.text(), 'Service unavailable (unavailable)');
+    assert.equal(await answer(c), 503);
+
+    // A resized value of the second key fails the fetch of both, in either order.
+    await h.bucket.put(await objectOf(b), 'resized');
+    assert.equal(await answer(a, b), 503);
+    assert.equal(await answer(b, a), 503);
+    assert.deepEqual(await answer(a), ['A']);
+    await h.bucket.delete(await objectOf(b));
+    assert.equal(await answer(a, b), 503);
+    assert.equal(await answer(b, a), 503);
+    assert.deepEqual(await answer(a), ['A']);
+    assert.deepEqual(await answer(bytes('missing'), a), ['A']);
   } finally {
     await h.close();
   }
 });
 
-test('failed deletion remains charged and a retry removes only the claimed generation', async () => {
+test('a blob whose object changed size is a 503, and one whose object is gone is a 404', async () => {
+  const h = await harness();
+  try {
+    const archive = bytes('archive');
+    const name = await blobName(archive);
+    assert.equal((await h.store(bytes('A'), bytes('value'), archive)).status, 200);
+    const { object } = (await h.db
+      .prepare('SELECT object FROM blobs')
+      .first<{ object: string }>())!;
+    assert.deepEqual(await download(h, name), archive);
+
+    await h.bucket.put(object, 'another archive');
+    const resized = await h.blob(name);
+    assert.equal(resized.status, 503);
+    assert.equal(await resized.text(), 'Service unavailable (unavailable)');
+
+    await h.bucket.delete(object);
+    assert.equal((await h.blob(name)).status, 404);
+    // The entry still names the blob. The client takes the 404 as a miss.
+    assert.deepEqual(await entriesOf(h, bytes('A')), [{ value: bytes('value'), blob: name }]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('R2 PUT, multipart creation, part, completion, and multipart-ID recording failures leave no entry and no blob, and Cron removes what they wrote', async () => {
+  const h = await harness();
+  try {
+    const archive = bytes('old archive');
+    assert.equal(
+      (await h.store(bytes('A'), bytes('old'), archive, { blobName: 'archive' })).status,
+      200,
+    );
+    const blobs = async () =>
+      (await h.db.prepare('SELECT name, object, size FROM blobs').all()).results;
+    const held = await blobs();
+    const original = await h.mf.getBindings<Env>();
+    const multipartUploads: { key: string; uploadId: string }[] = [];
+    const uploads: Record<string, unknown>[] = [];
+    let charged = 3 + archive.length;
+    // A store with one PUT for its blob sends new bytes for the name the namespace holds, and a
+    // store with a multipart upload sends a blob under a new name. `refused` is a PUT that R2
+    // answers with null.
+    for (const [failure, error] of [
+      ['value', { message: 'Injected PUT failure' }],
+      ['blob', { message: 'Injected PUT failure' }],
+      ['refused', { status: 503, code: 'unavailable' }],
+      ['create', { message: 'Injected multipart creation failure' }],
+      ['part', { message: 'Injected part failure' }],
+      ['complete', { message: 'Injected completion failure' }],
+      ['record', { status: 503, code: 'unavailable' }],
+    ] as const) {
+      const bucket = replaced(original.ARTIFACTS, {
+        put: async (key: string, value: ArrayBufferView) => {
+          if (key.endsWith(`/${failure}`)) throw new Error('Injected PUT failure');
+          if (failure === 'refused' && key.endsWith('/blob')) return null;
+          return original.ARTIFACTS.put(key, value);
+        },
+        createMultipartUpload: async (key: string) => {
+          if (failure === 'create') throw new Error('Injected multipart creation failure');
+          const upload = await original.ARTIFACTS.createMultipartUpload(key);
+          multipartUploads.push({ key, uploadId: upload.uploadId });
+          // The store's lease ends before it records the multipart upload's ID.
+          if (failure === 'record')
+            await h.db
+              .prepare(
+                'UPDATE uploads SET lease_until = unixepoch() WHERE lease_until > unixepoch()',
+              )
+              .run();
+          return {
+            key: upload.key,
+            uploadId: upload.uploadId,
+            abort: () => upload.abort(),
+            uploadPart: async (number: number, value: ArrayBufferView) => {
+              if (failure === 'part') throw new Error('Injected part failure');
+              return upload.uploadPart(number, value);
+            },
+            complete: async (parts: R2UploadedPart[]) => {
+              if (failure === 'complete') throw new Error('Injected completion failure');
+              return upload.complete(parts);
+            },
+          };
+        },
+      });
+      // A blob of more than one part takes a multipart upload.
+      const multipart = ['create', 'part', 'complete', 'record'].includes(failure);
+      const request = await storeRequest(
+        { key: bytes('A'), value: bytes('new'), blob: multipart ? 'large' : 'archive' },
+        new Uint8Array(multipart ? 5 * 1024 * 1024 + 1 : 4).fill(1),
+      );
+      const length = Number(request.headers.get('Content-Length'));
+      await assert.rejects(
+        runStore(h, { ...original, ARTIFACTS: bucket }, request),
+        error,
+        failure,
+      );
+
+      // The key keeps its one entry, the held name its old bytes, and no name is added.
+      assert.deepEqual(
+        await entriesOf(h, bytes('A')),
+        [{ value: bytes('old'), blob: 'archive' }],
+        failure,
+      );
+      assert.deepEqual(await blobs(), held);
+      assert.deepEqual(await download(h, 'archive'), archive);
+      assert.equal((await h.blob('large')).status, 404);
+      // The upload stays charged with the request's length until Cron removes it. Its lease has
+      // ended, and it keeps the ID of a multipart upload that it recorded.
+      charged += length;
+      uploads.push({
+        state: 'uploading',
+        charged_bytes: length,
+        ended: 1,
+        multipart: Number(failure === 'part' || failure === 'complete'),
+      });
+      assert.deepEqual(
+        (
+          await h.db
+            .prepare(`SELECT state, charged_bytes, lease_until <= unixepoch() AS ended,
+              multipart_id IS NOT NULL AS multipart FROM uploads ORDER BY rowid`)
+            .all()
+        ).results,
+        uploads,
+        failure,
+      );
+      assert.equal(
+        await state(h),
+        `entries=1 blobs=1 uploads=${uploads.length} garbage=0 charged=${charged}`,
+      );
+    }
+    // The old value and blob, and the value of every store but the one whose value PUT failed.
+    assert.equal((await objects(h)).length, 2 + 6);
+    assert.equal(multipartUploads.length, 3);
+
+    // Inside the grace period Cron leaves the uploads. After it, Cron removes them with their
+    // objects, and aborts the multipart uploads.
+    await h.cron();
+    assert.equal((await counts(h)).uploads, 7);
+    await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
+    await h.cron();
+    assert.equal(
+      await state(h),
+      `entries=1 blobs=1 uploads=0 garbage=0 charged=${3 + archive.length}`,
+    );
+    assert.equal((await objects(h)).length, 2);
+    for (const { key, uploadId } of multipartUploads)
+      await assert.rejects(
+        original.ARTIFACTS.resumeMultipartUpload(key, uploadId).uploadPart(2, new Uint8Array(1)),
+        /\(10024\)$/,
+      );
+    assert.deepEqual(await entriesOf(h, bytes('A')), [{ value: bytes('old'), blob: 'archive' }]);
+    assert.deepEqual(await download(h, 'archive'), archive);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a failed R2 delete keeps the garbage rows, and the next run deletes their objects', async () => {
   const h = await harness();
   try {
     await h.db.prepare("UPDATE scopes SET entries_per_key = 1 WHERE scope_id = 'test'").run();
-    await h.store(bytes('A'), bytes('old'), bytes('blob'));
-    await h.store(bytes('A'), bytes('new'));
-    await h.db.prepare("UPDATE generations SET gc_after = 0 WHERE state = 'retired'").run();
+    assert.equal((await h.store(bytes('A'), bytes('old'), bytes('blob'))).status, 200);
+    assert.equal((await h.store(bytes('A'), bytes('new'))).status, 200);
+    // The old entry left with its blob. Their two objects wait in `garbage`, no longer charged.
+    const dropped = 'entries=1 blobs=0 uploads=0 garbage=2 charged=3';
+    assert.equal(await state(h), dropped);
+    assert.equal((await objects(h)).length, 3);
+    await h.db.prepare('UPDATE garbage SET delete_after = 0').run();
+
     const original = await h.mf.getBindings<Env>();
-    const bucket = new Proxy(original.ARTIFACTS, {
-      get(target, prop) {
-        if (prop === 'delete')
-          return async () => {
-            throw new Error('Injected deletion failure');
-          };
-        const value = Reflect.get(target, prop);
-        return typeof value === 'function' ? value.bind(target) : value;
-      },
+    await cleanup({
+      ...original,
+      ARTIFACTS: replaced(original.ARTIFACTS, {
+        delete: async () => {
+          throw new Error('Injected deletion failure');
+        },
+      }),
     });
-    await cleanup({ ...original, ARTIFACTS: bucket });
-    assert.equal(
-      (await h.db.prepare('SELECT charged_bytes FROM deployment').first())!.charged_bytes,
-      10,
-    );
-    await h.db.prepare("UPDATE generations SET gc_after = 0 WHERE state = 'deleting'").run();
+    assert.equal(await state(h), dropped);
+    assert.equal((await objects(h)).length, 3);
+
     await cleanup(original);
-    assert.equal(
-      (await h.db.prepare('SELECT charged_bytes FROM deployment').first())!.charged_bytes,
-      3,
-    );
-    assert.deepEqual((await decodeResponse(await h.fetch(bytes('A')))).entries, [
-      { value: bytes('new'), blob_id: null, class: 'protected' },
-    ]);
+    assert.equal(await state(h), 'entries=1 blobs=0 uploads=0 garbage=0 charged=3');
+    const [value] = await objects(h);
+    assert.deepEqual(await h.db.prepare('SELECT value_object FROM entries').first(), {
+      value_object: value,
+    });
+    assert.deepEqual(await entriesOf(h, bytes('A')), [{ value: bytes('new'), blob: null }]);
   } finally {
     await h.close();
   }
 });
 
-test('cleanup deletes a generation whose recorded multipart upload R2 can no longer abort', async () => {
+test('cleanup leaves objects inside their grace period, and an upload until 600 seconds after its lease', async () => {
   const h = await harness();
   try {
-    // Publication clears the ID of the upload it completed.
+    await h.db.prepare("UPDATE scopes SET entries_per_key = 1 WHERE scope_id = 'test'").run();
+    assert.equal((await h.store(bytes('A'), bytes('old'), bytes('blob'))).status, 200);
+    const old = await objects(h);
+    assert.equal((await h.store(bytes('A'), bytes('new'))).status, 200);
+    // A fetch or a download that selected the old objects just before the store can still read
+    // them for 600 seconds.
+    const grace = await h.db
+      .prepare('SELECT min(delete_after) - unixepoch() AS least, count(*) AS n FROM garbage')
+      .first<{ least: number; n: number }>();
+    assert.equal(grace!.n, 2);
+    assert.ok(grace!.least > 590 && grace!.least <= 600, `grace of ${grace!.least} seconds`);
+    await h.cron();
+    assert.equal((await counts(h)).garbage, 2);
+    for (const object of old) assert.ok(await h.bucket.head(object), object);
+    await h.db.prepare('UPDATE garbage SET delete_after = unixepoch() + 30').run();
+    await h.cron();
+    assert.equal((await counts(h)).garbage, 2);
+    await h.db.prepare('UPDATE garbage SET delete_after = unixepoch()').run();
+    await h.cron();
+    assert.equal((await counts(h)).garbage, 0);
+    for (const object of old) assert.equal(await h.bucket.head(object), null, object);
+
+    // An upload in flight stays, and so does one whose lease ended less than 600 seconds ago.
+    const upload = await reserve(h.db, await getScope(h.db, 'test'), writer(), 100);
+    await h.bucket.put(upload.value_object, 'value');
+    for (const lease of ['unixepoch() + 60', 'unixepoch()', 'unixepoch() - 570']) {
+      await h.db.prepare(`UPDATE uploads SET lease_until = ${lease}`).run();
+      await h.cron();
+      assert.equal(await state(h), 'entries=1 blobs=0 uploads=1 garbage=0 charged=103');
+      assert.ok(await h.bucket.head(upload.value_object), lease);
+    }
+    await h.db.prepare('UPDATE uploads SET lease_until = unixepoch() - 600').run();
+    await h.cron();
+    assert.equal(await state(h), 'entries=1 blobs=0 uploads=0 garbage=0 charged=3');
+    assert.equal(await h.bucket.head(upload.value_object), null);
+
+    // An entry stays until its last use is a retention old.
+    await h.db.prepare('UPDATE entries SET used_at = unixepoch() - 7 * 86400 + 30').run();
+    await h.cron();
+    assert.equal((await counts(h)).entries, 1);
+    await h.db.prepare('UPDATE entries SET used_at = unixepoch() - 7 * 86400').run();
+    await h.cron();
+    assert.equal(await state(h), 'entries=0 blobs=0 uploads=0 garbage=1 charged=0');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a store that arrives while cleanup deletes the old objects of its key keeps its entry and its blob', async () => {
+  const h = await harness();
+  try {
+    const archive = bytes('archive');
+    const name = await blobName(archive);
+    assert.equal((await h.store(bytes('A'), bytes('old'), archive)).status, 200);
+    const old = await objects(h);
+    // The entry expires, and its objects pass their grace period.
+    await h.db.prepare('UPDATE entries SET used_at = 0').run();
+    await h.cron();
+    await h.db.prepare('UPDATE garbage SET delete_after = 0').run();
+    const original = await h.mf.getBindings<Env>();
+    await cleanup({
+      ...original,
+      ARTIFACTS: replaced(original.ARTIFACTS, {
+        delete: async (keys: string[]) => {
+          // The same key gets a new entry, and the same name new bytes, under objects of their own.
+          assert.equal((await h.store(bytes('A'), bytes('new'), archive)).status, 200);
+          await original.ARTIFACTS.delete(keys);
+        },
+      }),
+    });
+    assert.deepEqual(await entriesOf(h, bytes('A')), [{ value: bytes('new'), blob: name }]);
+    assert.deepEqual(await download(h, name), archive);
+    const kept = await objects(h);
+    assert.equal(kept.length, 2);
+    for (const object of old) assert.ok(!kept.includes(object), object);
     assert.equal(
-      (await h.store(bytes('A'), bytes('v'), new Uint8Array(5 * 1024 * 1024 + 1))).status,
-      200,
+      await state(h),
+      `entries=1 blobs=1 uploads=0 garbage=0 charged=${3 + archive.length}`,
     );
-    assert.equal(
-      (await h.db
-        .prepare('SELECT count(*) AS n FROM generations WHERE upload_id IS NOT NULL')
-        .first())!.n,
-      0,
-    );
-    // Generations published before that change still carry the ID. R2 reports that the upload no
-    // longer exists.
-    await h.db
-      .prepare("UPDATE generations SET upload_id = 'completed', expires_at = 0, gc_after = 0")
-      .run();
+  } finally {
+    await h.close();
+  }
+});
+
+test('cleanup removes an upload whose recorded multipart upload R2 can no longer abort', async () => {
+  const h = await harness();
+  try {
+    // The store completed its multipart upload and then stopped before publication. R2 reports
+    // that the upload no longer exists.
+    const upload = await reserve(h.db, await getScope(h.db, 'test'), writer(), 100);
+    await h.bucket.put(upload.value_object, 'value');
+    await h.bucket.put(upload.blob_object, 'blob');
+    await h.db.prepare("UPDATE uploads SET multipart_id = 'completed', lease_until = 0").run();
+    assert.equal(await state(h), 'entries=0 blobs=0 uploads=1 garbage=0 charged=100');
     const original = await h.mf.getBindings<Env>();
     await cleanup({
       ...original,
@@ -229,36 +611,34 @@ test('cleanup deletes a generation whose recorded multipart upload R2 can no lon
         'abortMultipartUpload: The specified multipart upload does not exist. (10024)',
       ),
     });
-    assert.equal((await h.db.prepare('SELECT count(*) AS n FROM generations').first())!.n, 0);
-    assert.equal(
-      (await h.db.prepare('SELECT charged_bytes FROM deployment').first())!.charged_bytes,
-      0,
-    );
-    assert.equal((await h.bucket.list()).objects.length, 0);
+    assert.equal(await state(h), 'entries=0 blobs=0 uploads=0 garbage=0 charged=0');
+    assert.deepEqual(await objects(h), []);
   } finally {
     await h.close();
   }
 });
 
-test('cleanup keeps an unfinished upload and its charge when the abort fails transiently', async () => {
+test('cleanup keeps an upload, its charge and its multipart ID when the abort fails transiently', async () => {
   const h = await harness();
   try {
     const original = await h.mf.getBindings<Env>();
     const part = 5 * 1024 * 1024;
     const scope = await getScope(h.db, 'test');
-    const generation = await reserve(h.db, scope, writer(), part);
-    const upload = await original.ARTIFACTS.createMultipartUpload(generation.blob_object);
-    const uploaded = await upload.uploadPart(1, new Uint8Array(part));
+    const upload = await reserve(h.db, scope, writer(), part);
+    const multipartUpload = await original.ARTIFACTS.createMultipartUpload(upload.blob_object);
+    const uploaded = await multipartUpload.uploadPart(1, new Uint8Array(part));
     await h.db
-      .prepare('UPDATE generations SET upload_id = ?, gc_after = 0 WHERE generation_id = ?')
-      .bind(upload.uploadId, generation.generation_id)
+      .prepare('UPDATE uploads SET multipart_id = ? WHERE upload_id = ?')
+      .bind(multipartUpload.uploadId, upload.upload_id)
       .run();
+    // Another abandoned upload, without a multipart upload.
+    const other = await reserve(h.db, scope, writer(), 100);
+    await h.bucket.put(other.value_object, 'value');
+    await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
     const remaining = async () =>
-      h.db
-        .prepare(
-          'SELECT (SELECT count(*) FROM generations WHERE upload_id IS NOT NULL) AS n, charged_bytes FROM deployment',
-        )
-        .first();
+      (await h.db.prepare('SELECT upload_id, multipart_id, charged_bytes FROM uploads').all())
+        .results;
+
     await cleanup({
       ...original,
       ARTIFACTS: failingAbort(
@@ -266,38 +646,163 @@ test('cleanup keeps an unfinished upload and its charge when the abort fails tra
         'abortMultipartUpload: We encountered an internal error. Please try again. (10001)',
       ),
     });
-    assert.deepEqual(await remaining(), { n: 1, charged_bytes: part });
-    // The upload still exists, so a retry can abort it, delete the generation, and release the charge.
-    await h.db.prepare('UPDATE generations SET gc_after = 0').run();
+    assert.deepEqual(await remaining(), [
+      { upload_id: upload.upload_id, multipart_id: multipartUpload.uploadId, charged_bytes: part },
+    ]);
+    // The failed abort of one upload doesn't keep the other.
+    assert.equal(await h.bucket.head(other.value_object), null);
+    assert.equal((await counts(h)).charged, part);
+
+    // The multipart upload still exists, so a retry aborts it, removes the upload, and releases
+    // the charge.
     await cleanup(original);
-    assert.deepEqual(await remaining(), { n: 0, charged_bytes: 0 });
+    assert.deepEqual(await remaining(), []);
+    assert.equal((await counts(h)).charged, 0);
     await assert.rejects(
-      original.ARTIFACTS.resumeMultipartUpload(generation.blob_object, upload.uploadId).complete([
-        uploaded,
-      ]),
+      original.ARTIFACTS.resumeMultipartUpload(
+        upload.blob_object,
+        multipartUpload.uploadId,
+      ).complete([uploaded]),
     );
   } finally {
     await h.close();
   }
 });
 
-// An R2 binding whose multipart aborts reject with the given binding error message.
-function failingAbort(bucket: R2Bucket, message: string): R2Bucket {
-  return new Proxy(bucket, {
-    get(target, prop) {
-      if (prop === 'resumeMultipartUpload')
-        return () => ({
-          abort: async () => {
-            throw new Error(message);
-          },
-        });
-      const value = Reflect.get(target, prop);
-      return typeof value === 'function' ? value.bind(target) : value;
-    },
-  });
-}
+test('a failure in one cleanup step does not stop the other two', async () => {
+  const h = await harness();
+  try {
+    const original = await h.mf.getBindings<Env>();
+    const due = 'v2_/test/due/value';
+    const failingDelete = (fails: (keys: string[]) => boolean) =>
+      replaced(original.ARTIFACTS, {
+        delete: async (keys: string[]) => {
+          if (fails(keys)) throw new Error('Injected deletion failure');
+          await original.ARTIFACTS.delete(keys);
+        },
+      });
+    // The rows each step works on: expired entries, abandoned uploads, and objects past their
+    // grace period.
+    const remaining = () =>
+      h.db
+        .prepare(`SELECT (SELECT count(*) FROM entries) AS entries, (SELECT count(*) FROM uploads) AS uploads,
+          (SELECT count(*) FROM garbage WHERE delete_after = 0) AS due`)
+        .first();
+    // Each step fails in D1 or in R2, and leaves its own rows for the next run.
+    for (const [step, failing, left] of [
+      [
+        'expiry',
+        {
+          INDEX: failingStatements(original.INDEX, (sql) => sql.startsWith('DELETE FROM entries')),
+        },
+        { entries: 1, uploads: 0, due: 0 },
+      ],
+      [
+        'uploads, in D1',
+        { INDEX: failingStatements(original.INDEX, (sql) => /^SELECT .* FROM uploads/s.test(sql)) },
+        { entries: 0, uploads: 1, due: 0 },
+      ],
+      [
+        'uploads, in R2',
+        { ARTIFACTS: failingDelete((keys) => !keys.includes(due)) },
+        { entries: 0, uploads: 1, due: 0 },
+      ],
+      [
+        'objects, in D1',
+        { INDEX: failingStatements(original.INDEX, (sql) => /^SELECT .* FROM garbage/s.test(sql)) },
+        { entries: 0, uploads: 0, due: 1 },
+      ],
+      [
+        'objects, in R2',
+        { ARTIFACTS: failingDelete((keys) => keys.includes(due)) },
+        { entries: 0, uploads: 0, due: 1 },
+      ],
+    ] as const) {
+      // An expired entry, an abandoned upload, and an object past its grace period.
+      await addEntry(h, 'test', 'expired', 1, 8 * 86400);
+      const upload = await reserve(h.db, await getScope(h.db, 'test'), writer(), 100);
+      await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
+      await h.db
+        .prepare('INSERT INTO garbage (delete_after, object) VALUES (0, ?)')
+        .bind(due)
+        .run();
+      await h.bucket.put(upload.value_object, 'value');
+      await h.bucket.put(due, 'value');
 
-test('unknown-length requests reserve the full limit and cancellation prevents publication', async () => {
+      await cleanup({ ...original, ...failing });
+      assert.deepEqual(await remaining(), left, step);
+      // The next run does what the failed step left.
+      await cleanup(original);
+      assert.deepEqual(await remaining(), { entries: 0, uploads: 0, due: 0 }, step);
+      // The expired entry's value has a grace period of its own.
+      await h.db.prepare('UPDATE garbage SET delete_after = 0').run();
+      await cleanup(original);
+      assert.equal(await state(h), 'entries=0 blobs=0 uploads=0 garbage=0 charged=0', step);
+      assert.deepEqual(await objects(h), [], step);
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('a cleanup run expires and removes at most GC_BATCH_SIZE rows, and deletes at most 1000 objects', async () => {
+  const h = await harness();
+  try {
+    const original = await h.mf.getBindings<Env>();
+    const scope = await getScope(h.db, 'test');
+    // 5 expired entries and 5 abandoned uploads, and an entry in use that stays.
+    for (let i = 0; i < 5; i++) await addEntry(h, 'test', `expired-${i}`, 1, 8 * 86400);
+    await addEntry(h, 'test', 'used', 1);
+    for (let i = 0; i < 5; i++) await reserve(h.db, scope, writer(), 100);
+    await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
+    const left = async () => {
+      const { entries, uploads } = await counts(h);
+      return [entries, uploads];
+    };
+    const small = { ...original, GC_BATCH_SIZE: '2' };
+    await cleanup(small);
+    assert.deepEqual(await left(), [4, 3]);
+    await cleanup(small);
+    assert.deepEqual(await left(), [2, 1]);
+    await cleanup(small);
+    assert.deepEqual(await left(), [1, 0]);
+    assert.deepEqual(await keysOf(h), ['used']);
+
+    // The deployed size, 16 in this harness.
+    for (let i = 0; i < 18; i++) await reserve(h.db, scope, writer(), 100);
+    await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
+    await h.cron();
+    assert.deepEqual(await left(), [1, 2]);
+    assert.equal((await counts(h)).charged, 201);
+    await h.cron();
+    assert.deepEqual(await left(), [1, 0]);
+    assert.equal((await counts(h)).charged, 1);
+
+    // 1001 objects past their grace period: a run deletes the 1000 that waited longest.
+    await h.db.prepare('DELETE FROM garbage').run();
+    await h.db
+      .prepare(`WITH RECURSIVE numbers(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM numbers WHERE i < 1001)
+        INSERT INTO garbage (delete_after, object) SELECT i, 'v2_/test/' || i || '/value' FROM numbers`)
+      .run();
+    await h.cron();
+    assert.deepEqual((await h.db.prepare('SELECT delete_after FROM garbage').all()).results, [
+      { delete_after: 1001 },
+    ]);
+    await h.cron();
+    assert.equal((await counts(h)).garbage, 0);
+
+    for (const size of ['0', '257', '1.5', '', 'many'])
+      await assert.rejects(
+        cleanup({ ...original, GC_BATCH_SIZE: size }),
+        /Invalid GC batch size/,
+        size,
+      );
+  } finally {
+    await h.close();
+  }
+});
+
+test('an unknown-length request reserves the full store limit, and a cancelled request publishes nothing', async () => {
   const h = await harness();
   try {
     const env = await h.mf.getBindings<Env>();
@@ -330,23 +835,30 @@ test('unknown-length requests reserve the full limit and cancellation prevents p
           env,
           { waitUntil: (promise) => pending.push(promise) },
           await getScope(h.db, 'test'),
-          {
-            exp: Math.floor(Date.now() / 1000) + 300,
-            repository_id: '123',
-            partition: 'protected',
-          },
+          writer(),
           defaults,
           deadline,
           new Observations(),
         ),
-        { status: 503 },
+        { status: 503, code: 'deadline' },
       );
       await Promise.all(pending);
       assert.equal(controller.signal.aborted, true);
       assert.equal(cancelled, true);
-      const row = await h.db.prepare('SELECT charged_bytes, state FROM generations').first();
-      assert.equal(row!.charged_bytes, defaults.store);
-      assert.equal(row!.state, 'uploading');
+      // The upload keeps its charge, and its lease ended when the store stopped.
+      assert.deepEqual(
+        await h.db
+          .prepare(
+            'SELECT charged_bytes, state, lease_until <= unixepoch() AS ended, multipart_id FROM uploads',
+          )
+          .first(),
+        { charged_bytes: defaults.store, state: 'uploading', ended: 1, multipart_id: null },
+      );
+      assert.equal(
+        await state(h),
+        `entries=0 blobs=0 uploads=1 garbage=0 charged=${defaults.store}`,
+      );
+      assert.deepEqual(await objects(h), []);
       assert.equal((await h.fetch(bytes('A'))).status, 404);
     } finally {
       deadline.dispose();
@@ -356,219 +868,474 @@ test('unknown-length requests reserve the full limit and cancellation prevents p
   }
 });
 
-test('scope/deployment disable and capacity changes revoke pending publications', async () => {
+test('a disabled namespace or deployment, a policy change, or an expired token or lease stops a pending publication', async () => {
   const h = await harness();
   try {
-    for (const sql of [
-      'UPDATE scopes SET enabled = 0',
-      'UPDATE scopes SET writes_enabled = 0',
-      'UPDATE scopes SET retention_seconds = retention_seconds + 1',
+    const entry = { key: bytes('A'), valueSize: 3, blob: null, blobSize: null };
+    const changes = [
+      "UPDATE scopes SET enabled = 0 WHERE scope_id = 'test'",
+      "UPDATE scopes SET writes_enabled = 0 WHERE scope_id = 'test'",
       'UPDATE deployment SET enabled = 0',
       'UPDATE deployment SET writes_enabled = 0',
-      'UPDATE deployment SET byte_limit = 1',
-    ]) {
-      const g = await reserve(h.db, await getScope(h.db, 'test'), writer(), 100);
+      // Each of these changes the namespace's policy version.
+      "UPDATE scopes SET pull_requests = 1 WHERE scope_id = 'test'",
+      "UPDATE scopes SET retention_seconds = retention_seconds + 1 WHERE scope_id = 'test'",
+      "UPDATE scopes SET byte_limit = byte_limit - 1 WHERE scope_id = 'test'",
+      "UPDATE scopes SET entry_limit = entry_limit - 1 WHERE scope_id = 'test'",
+      "UPDATE scopes SET policy_version = policy_version + 1 WHERE scope_id = 'test'",
+      // The token expires, or the lease ends, while the store uploads.
+      'UPDATE uploads SET token_exp = unixepoch()',
+      'UPDATE uploads SET lease_until = unixepoch()',
+    ];
+    for (const sql of changes) {
+      const upload = await reserve(h.db, await getScope(h.db, 'test'), writer(), 100);
       await h.db.prepare(sql).run();
-      await assert.rejects(publish(h.db, g, bytes('A')), { status: 503 });
+      await assert.rejects(
+        publish(h.db, upload, entry),
+        { status: 503, code: 'publication_guard' },
+        sql,
+      );
       await h.db.prepare('UPDATE scopes SET enabled = 1, writes_enabled = 1').run();
-      await h.db
-        .prepare('UPDATE deployment SET enabled = 1, writes_enabled = 1, byte_limit = 8000000000')
-        .run();
+      await h.db.prepare('UPDATE deployment SET enabled = 1, writes_enabled = 1').run();
     }
-    assert.equal((await h.db.prepare('SELECT count(*) AS n FROM entries').first())!.n, 0);
-  } finally {
-    await h.close();
-  }
-});
-
-test('scope and deployment entry limits refuse a new key, while more entries for a key use no new slot', async () => {
-  const h = await harness();
-  try {
-    assert.equal((await h.store(bytes('A'), bytes('old'))).status, 200);
-    for (const table of ['scopes', 'deployment']) {
-      await h.db.prepare(`UPDATE ${table} SET entry_limit = 1`).run();
-      assert.equal((await h.store(bytes('B'), bytes('rejected'))).status, 503);
-      assert.equal((await h.fetch(bytes('B'))).status, 404);
-      assert.equal((await h.store(bytes('A'), bytes(`replacement-${table}`))).status, 200);
-      assert.deepEqual(
-        (await decodeResponse(await h.fetch(bytes('A')))).entries[0].value,
-        bytes(`replacement-${table}`),
-      );
-      // The same key in another partition is another slot.
-      assert.equal(
-        (
-          await h.store(bytes('A'), bytes('queued'), undefined, {
-            token: await h.token(mergeGroup('a'.repeat(40))),
-          })
-        ).status,
-        503,
-      );
-      await h.db.prepare(`UPDATE ${table} SET entry_limit = 20000`).run();
-    }
-    assert.deepEqual(await h.db.prepare('SELECT entry_count FROM deployment').first(), {
-      entry_count: 1,
-    });
-  } finally {
-    await h.close();
-  }
-});
-
-test('a blob copy that fails publishes nothing and leaves the source', async () => {
-  const h = await harness();
-  try {
-    const blob = new Uint8Array(1024).fill(9);
-    const blobId: string = (await decodeResponse(await h.store(bytes('A'), bytes('old'), blob)))
-      .blob_id;
-    await h.db.prepare('UPDATE generations SET blob_uploaded_at = unixepoch() - 2 * 86400').run();
-    const original = await h.mf.getBindings<Env>();
-    for (const failure of ['get', 'missing', 'resized', 'put', 'rejected']) {
-      const pending: Promise<unknown>[] = [];
-      const deadline = new Deadline(5000);
-      const bucket = new Proxy(original.ARTIFACTS, {
-        get(target, prop) {
-          if (prop === 'get')
-            return async (key: string) => {
-              if (failure === 'get') throw new Error('Injected GET failure');
-              if (failure === 'missing') return null;
-              const object = await target.get(key);
-              if (failure !== 'resized' || !object) return object;
-              return { size: object.size + 1, body: object.body };
-            };
-          if (prop === 'put')
-            return async (key: string, value: ReadableStream | ArrayBufferView) => {
-              if (key.endsWith('/blob')) {
-                if (failure === 'put') throw new Error('Injected PUT failure');
-                if (failure === 'rejected') return null;
-              }
-              return target.put(key, value);
-            };
-          const value = Reflect.get(target, prop);
-          return typeof value === 'function' ? value.bind(target) : value;
-        },
-      });
-      try {
-        await assert.rejects(
-          store(
-            multipartRequest(undefined, { blob_id: blobId }),
-            { ...original, ARTIFACTS: bucket },
-            { waitUntil: (promise) => pending.push(promise) },
-            await getScope(h.db, 'test'),
-            {
-              exp: Math.floor(Date.now() / 1000) + 300,
-              repository_id: '123',
-              partition: 'protected',
-            },
-            defaults,
-            deadline,
-            new Observations(),
-          ),
-          failure,
-        );
-        await Promise.all(pending);
-        assert.deepEqual((await decodeResponse(await h.fetch(bytes('A')))).entries, [
-          { value: bytes('old'), blob_id: blobId, class: 'protected' },
-        ]);
-      } finally {
-        deadline.dispose();
-      }
-    }
-    await h.db.prepare("UPDATE generations SET gc_after = 0 WHERE state = 'uploading'").run();
-    await cleanup(original);
-    assert.equal((await h.db.prepare('SELECT count(*) AS n FROM generations').first())!.n, 1);
-    assert.equal((await h.bucket.list()).objects.length, 2);
-    assert.deepEqual(await h.db.prepare('SELECT charged_bytes FROM deployment').first(), {
-      charged_bytes: 3 + 1024,
-    });
+    // A refused publication changes nothing: every upload stays as it was, still charged.
     assert.deepEqual(
-      new Uint8Array(await (await h.mf.dispatchFetch(`${endpoint}/blob/${blobId}`)).arrayBuffer()),
-      blob,
+      (await h.db.prepare('SELECT state, count(*) AS n FROM uploads GROUP BY state').all()).results,
+      [{ state: 'uploading', n: changes.length }],
     );
+    assert.equal(
+      await state(h),
+      `entries=0 blobs=0 uploads=${changes.length} garbage=0 charged=${100 * changes.length}`,
+    );
+
+    // A change to another namespace stops nothing.
+    const upload = await reserve(h.db, await getScope(h.db, 'test'), writer(), 100);
+    await h.db.prepare("UPDATE scopes SET writes_enabled = 0 WHERE scope_id = 'other'").run();
+    await publish(h.db, upload, entry);
+    assert.deepEqual(await keysOf(h), ['A']);
+    assert.equal((await counts(h)).charged, 100 * changes.length + 3);
   } finally {
     await h.close();
   }
 });
 
-test('a store that shares a blob fails when its source is claimed before publication', async () => {
+test('a reservation is refused when the policy changed after the request read it, or its token expired', async () => {
   const h = await harness();
   try {
-    const blobId: string = (
-      await decodeResponse(await h.store(bytes('A'), bytes('old'), bytes('blob')))
-    ).blob_id;
-    const source = await h.db
-      .prepare('SELECT blob_object, blob_uploaded_at FROM generations')
-      .first<{ blob_object: string; blob_uploaded_at: number }>();
-    const share = async () => {
-      const g = await reserve(h.db, await getScope(h.db, 'test'), writer(), 100);
-      g.value_size = 3;
-      g.blob_id = blobId;
-      g.blob_size = 4;
-      g.blob_object = source!.blob_object;
-      g.shared_blob = { uploaded_at: source!.blob_uploaded_at };
-      return g;
-    };
-    // The source expires, or cleanup claims it, after the store selected it. Cleanup then finds no
-    // other entry that names the object and deletes it, so the store must not publish.
-    for (const sql of [
-      'UPDATE generations SET expires_at = 0 WHERE blob_id IS NOT NULL',
-      "UPDATE generations SET expires_at = unixepoch() + 600, state = 'retired' WHERE blob_id IS NOT NULL",
-      "UPDATE generations SET state = 'deleting' WHERE blob_id IS NOT NULL",
-    ]) {
-      const g = await share();
-      await h.db.prepare(sql).run();
-      await assert.rejects(publish(h.db, g, bytes('B')), { status: 503 });
-    }
-    await h.db.prepare("UPDATE generations SET state = 'ready' WHERE blob_id IS NOT NULL").run();
-    const g = await share();
-    await h.bucket.put(g.value_object, 'new');
-    await publish(h.db, g, bytes('B'));
-    assert.deepEqual((await decodeResponse(await h.fetch(bytes('B')))).entries, [
-      { value: bytes('new'), blob_id: blobId, class: 'protected' },
-    ]);
+    const refused = { status: 503, code: 'unavailable' };
+    // The request read the namespace's policy, which then changed.
+    const stale = await getScope(h.db, 'test');
+    await h.db.prepare("UPDATE scopes SET pull_requests = 1 WHERE scope_id = 'test'").run();
+    await assert.rejects(reserve(h.db, stale, writer(), 100), refused);
+    const scope = await getScope(h.db, 'test');
+    await assert.rejects(
+      reserve(h.db, scope, { exp: Math.floor(Date.now() / 1000) - 1 }, 100),
+      refused,
+    );
+    // The deployment stops writes, which changes no namespace's policy version.
+    await h.db.prepare('UPDATE deployment SET writes_enabled = 0').run();
+    await assert.rejects(reserve(h.db, scope, writer(), 100), refused);
+    await h.db.prepare('UPDATE deployment SET writes_enabled = 1, enabled = 0').run();
+    await assert.rejects(reserve(h.db, scope, writer(), 100), refused);
+    assert.equal(await state(h), 'entries=0 blobs=0 uploads=0 garbage=0 charged=0');
+
+    await h.db.prepare('UPDATE deployment SET enabled = 1').run();
+    await reserve(h.db, scope, writer(), 100);
+    assert.equal(await state(h), 'entries=0 blobs=0 uploads=1 garbage=0 charged=100');
   } finally {
     await h.close();
   }
 });
 
-test('cleanup preserves a recreated target and claims at most 16 generations', async () => {
+test('a store whose namespace stops writes while it uploads publishes nothing, and Cron removes what it wrote', async () => {
   const h = await harness();
   try {
-    await h.store(bytes('A'), bytes('old'), bytes('old'));
-    await h.db.prepare('UPDATE generations SET expires_at = 0, gc_after = 0').run();
     const original = await h.mf.getBindings<Env>();
-    const bucket = new Proxy(original.ARTIFACTS, {
-      get(target, prop) {
-        if (prop === 'delete')
-          return async (keys: string[]) => {
-            assert.equal((await h.store(bytes('A'), bytes('new'))).status, 200);
-            const claimed = await h.db
-              .prepare("SELECT count(*) AS n FROM generations WHERE state = 'deleting'")
-              .first();
-            assert.equal(claimed!.n, 1);
-            await target.delete(keys);
-          };
-        const value = Reflect.get(target, prop);
-        return typeof value === 'function' ? value.bind(target) : value;
+    const bucket = replaced(original.ARTIFACTS, {
+      put: async (key: string, value: ArrayBufferView) => {
+        await h.db.prepare("UPDATE scopes SET writes_enabled = 0 WHERE scope_id = 'test'").run();
+        return original.ARTIFACTS.put(key, value);
       },
     });
-    await cleanup({ ...original, ARTIFACTS: bucket });
-    assert.deepEqual((await decodeResponse(await h.fetch(bytes('A')))).entries, [
-      { value: bytes('new'), blob_id: null, class: 'protected' },
-    ]);
+    // The blob takes a multipart upload, which completes before publication is refused.
+    const request = await storeRequest(
+      { key: bytes('A'), value: bytes('new'), blob: 'archive' },
+      new Uint8Array(5 * 1024 * 1024 + 1).fill(1),
+    );
+    const length = Number(request.headers.get('Content-Length'));
+    await assert.rejects(runStore(h, { ...original, ARTIFACTS: bucket }, request), {
+      status: 503,
+      code: 'publication_guard',
+    });
+
+    assert.equal(await state(h), `entries=0 blobs=0 uploads=1 garbage=0 charged=${length}`);
+    assert.equal((await h.fetch(bytes('A'))).status, 404);
+    assert.equal((await h.blob('archive')).status, 404);
+    const upload = await h.db
+      .prepare('SELECT value_object, blob_object, multipart_id FROM uploads')
+      .first<{ value_object: string; blob_object: string; multipart_id: string | null }>();
+    assert.ok(upload!.multipart_id);
+    assert.deepEqual(await objects(h), [upload!.blob_object, upload!.value_object].sort());
+
+    await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
+    await h.cron();
+    assert.equal(await state(h), 'entries=0 blobs=0 uploads=0 garbage=0 charged=0');
+    assert.deepEqual(await objects(h), []);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a reservation drops the least recently used entries to fit, and fails only when nothing can go', async () => {
+  const h = await harness();
+  try {
+    const reserved = async (bytes: number) =>
+      reserve(h.db, await getScope(h.db, 'test'), writer(), bytes);
+    await h.db.prepare("UPDATE scopes SET byte_limit = 10 WHERE scope_id = 'test'").run();
+    await addEntry(h, 'test', 'oldest', 4, 300);
+    await addEntry(h, 'test', 'older', 4, 200);
+    await addEntry(h, 'test', 'newest', 2, 100);
+    const charged = async () => (await counts(h)).charged;
+    assert.equal(await charged(), 10);
+
+    // 3 more bytes take the entry that was used the longest ago, and no other.
+    await reserved(3);
+    assert.deepEqual(await keysOf(h), ['newest', 'older']);
+    assert.equal(await charged(), 9);
+    // The dropped entry's value waits in `garbage`.
+    assert.equal((await counts(h)).garbage, 1);
+    // 5 more take the next one, and what fits takes none.
+    await reserved(5);
+    assert.deepEqual(await keysOf(h), ['newest']);
+    assert.equal(await charged(), 10);
+    await h.db.prepare('DELETE FROM uploads WHERE charged_bytes = 3').run();
+    await reserved(3);
+    assert.deepEqual(await keysOf(h), ['newest']);
+    await reserved(1);
+    assert.deepEqual(await keysOf(h), []);
+    assert.equal(await charged(), 9);
+
+    // Uploads in flight hold 9 of the 10 bytes, and no entry is left to drop.
+    await assert.rejects(reserved(2), { status: 503, code: 'capacity' });
+    assert.equal(await state(h), 'entries=0 blobs=0 uploads=3 garbage=3 charged=9');
+    await reserved(1);
+    // A request larger than the namespace's limit can never fit.
+    await assert.rejects(reserved(11), { status: 413, code: 'size_limit' });
+    assert.equal(await state(h), 'entries=0 blobs=0 uploads=4 garbage=3 charged=10');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a full deployment takes the least recently used entries of the namespace that holds the most', async () => {
+  const h = await harness();
+  try {
+    const reserved = async (bytes: number) =>
+      reserve(h.db, await getScope(h.db, 'test'), writer(), bytes);
+    await h.db.prepare('UPDATE deployment SET byte_limit = 10').run();
+    await addEntry(h, 'other', 'theirs-old', 4, 200);
+    await addEntry(h, 'other', 'theirs-new', 3, 100);
+    await addEntry(h, 'test', 'mine', 2, 300);
+
+    // `test` is far from its own limit. The deployment is full, and `other` holds the most.
+    await reserved(3);
+    assert.deepEqual(await keysOf(h, 'other'), ['theirs-new']);
+    assert.deepEqual(await keysOf(h, 'test'), ['mine']);
+    assert.equal((await counts(h)).charged, 8);
+
+    // A request larger than the deployment's limit can never fit, and drops nothing.
+    await assert.rejects(reserved(11), { status: 413, code: 'size_limit' });
+    assert.deepEqual(await keysOf(h, 'other'), ['theirs-new']);
+    assert.deepEqual(await keysOf(h, 'test'), ['mine']);
+
+    // Uploads in flight fill the deployment, and no namespace holds an entry.
+    await h.db.prepare('DELETE FROM entries').run();
+    await reserved(7);
+    assert.equal((await counts(h)).charged, 10);
+    await assert.rejects(reserved(1), { status: 503, code: 'capacity' });
+    assert.equal((await counts(h)).uploads, 2);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a full deployment takes entries from the namespace that holds the most in entries, whatever its uploads in flight charge', async () => {
+  const h = await harness();
+  try {
+    const reserved = async (bytes: number) =>
+      reserve(h.db, await getScope(h.db, 'test'), writer(), bytes);
+    await h.db.prepare('UPDATE deployment SET byte_limit = 10').run();
+    // `test` is charged the most, all of it for an upload in flight. Only `other` holds an entry.
+    await addEntry(h, 'other', 'theirs', 4);
+    await reserved(6);
+    await reserved(1);
+    assert.deepEqual(await keysOf(h, 'other'), []);
+    assert.equal(await state(h), 'entries=0 blobs=0 uploads=2 garbage=1 charged=7');
+
+    // Both hold an entry now. `test` is charged 8 bytes, 7 of them for its uploads in flight, so
+    // `other` holds the most in entries and gives up its own, though it was used last.
+    await addEntry(h, 'test', 'mine', 1, 300);
+    await addEntry(h, 'other', 'theirs', 2, 100);
+    assert.equal((await counts(h)).charged, 10);
+    await reserved(1);
+    assert.deepEqual(await keysOf(h, 'test'), ['mine']);
+    assert.deepEqual(await keysOf(h, 'other'), []);
+    assert.equal(await state(h), 'entries=1 blobs=0 uploads=3 garbage=2 charged=9');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a reservation fails with 503 (capacity) and drops nothing when uploads in flight hold the room it needs', async () => {
+  const h = await harness();
+  try {
+    const reserved = async (bytes: number) =>
+      reserve(h.db, await getScope(h.db, 'test'), writer(), bytes);
+    // A namespace of 10 bytes holds an entry of 4, and an upload in flight reserves the other 6.
+    await h.db.prepare("UPDATE scopes SET byte_limit = 10 WHERE scope_id = 'test'").run();
+    await addEntry(h, 'test', 'kept', 4);
+    await reserved(6);
+    const full = 'entries=1 blobs=0 uploads=1 garbage=0 charged=10';
+    assert.equal(await state(h), full);
+    // Dropping the entry frees 4 bytes. A store of 5 or 6 still wouldn't fit, so the entry stays.
+    for (const bytes of [6, 5]) {
+      await assert.rejects(reserved(bytes), { status: 503, code: 'capacity' }, `${bytes} bytes`);
+      assert.equal(await state(h), full, `${bytes} bytes`);
+    }
+    assert.deepEqual(await keysOf(h), ['kept']);
+    // A store of 4 fits once the entry goes.
+    await reserved(4);
+    assert.equal(await state(h), 'entries=0 blobs=0 uploads=2 garbage=1 charged=10');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a reservation in a full deployment drops no entry of any namespace when uploads in flight hold the room it needs', async () => {
+  const h = await harness();
+  try {
+    const reserved = async (scope: string, bytes: number) =>
+      reserve(h.db, await getScope(h.db, scope), writer(), bytes);
+    // A deployment of 10 bytes. Each namespace holds an entry of 2 and an upload in flight of 3.
+    await h.db.prepare('UPDATE deployment SET byte_limit = 10').run();
+    for (const scope of ['test', 'other']) {
+      await addEntry(h, scope, 'kept', 2);
+      await reserved(scope, 3);
+    }
+    const full = 'entries=2 blobs=0 uploads=2 garbage=0 charged=10';
+    assert.equal(await state(h), full);
+    // The entries of both namespaces hold 4 bytes. A store of 5 wouldn't fit without them either.
+    for (const scope of ['test', 'other']) {
+      await assert.rejects(reserved(scope, 5), { status: 503, code: 'capacity' }, scope);
+      assert.equal(await state(h), full, scope);
+      assert.deepEqual(await keysOf(h, scope), ['kept']);
+    }
+    // A store of 4 fits once both entries go.
+    await reserved('test', 4);
+    assert.equal(await state(h), 'entries=0 blobs=0 uploads=3 garbage=2 charged=10');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a reservation that fits its namespace drops no entry when uploads in flight elsewhere fill the deployment', async () => {
+  const h = await harness();
+  try {
+    const reserved = async (scope: string, bytes: number) =>
+      reserve(h.db, await getScope(h.db, scope), writer(), bytes);
+    // `test` may hold 10 bytes and holds an entry of 4. The deployment may hold 12, and an upload
+    // in flight in `other` reserves 8 of them.
+    await h.db.prepare("UPDATE scopes SET byte_limit = 10 WHERE scope_id = 'test'").run();
+    await h.db.prepare('UPDATE deployment SET byte_limit = 12').run();
+    await addEntry(h, 'test', 'kept', 4);
+    await reserved('other', 8);
+    const full = 'entries=1 blobs=0 uploads=1 garbage=0 charged=12';
+    assert.equal(await state(h), full);
+    // Without the entry, a store of 7 would fit `test`, and still not the deployment.
+    await assert.rejects(reserved('test', 7), { status: 503, code: 'capacity' });
+    assert.equal(await state(h), full);
+    assert.deepEqual(await keysOf(h, 'test'), ['kept']);
+    // A store of 4 fits the deployment once the entry goes.
+    await reserved('test', 4);
+    assert.equal(await state(h), 'entries=0 blobs=0 uploads=2 garbage=1 charged=12');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a store succeeds when dropping entries after its publication fails, and the next store drops them', async () => {
+  const h = await harness();
+  try {
+    await h.db.prepare("UPDATE scopes SET entry_limit = 2 WHERE scope_id = 'test'").run();
+    await addEntry(h, 'test', 'first', 1, 300);
+    await addEntry(h, 'test', 'second', 1, 200);
+    // D1 fails every statement after the publication's transaction.
+    const upload = await reserve(h.db, await getScope(h.db, 'test'), writer(), 1);
+    await publish(
+      failingStatements(h.db, (_sql, batched) => !batched),
+      upload,
+      { key: bytes('third'), valueSize: 1, blob: null, blobSize: null },
+    );
+    // The entry is stored, and the namespace holds a key more than its limit.
+    assert.deepEqual(await keysOf(h), ['first', 'second', 'third']);
+    const usage = await h.db
+      .prepare("SELECT entry_count FROM scopes WHERE scope_id = 'test'")
+      .first();
+    assert.deepEqual(usage, { entry_count: 3 });
+    assert.equal((await counts(h)).uploads, 0);
+
+    await addEntry(h, 'test', 'fourth', 1);
+    assert.deepEqual(await keysOf(h), ['fourth', 'third']);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a D1 failure is a 503, and a publication that fails adds no entry', async () => {
+  const h = await harness();
+  try {
+    const original = await h.mf.getBindings<Env>();
+    const failing = failingStatements(h.db, () => true);
+    const refused = { status: 503, code: 'unavailable' };
+    assert.equal((await h.store(bytes('A'), bytes('value'))).status, 200);
+
+    const deadline = new Deadline(10000);
+    try {
+      await assert.rejects(
+        fetchEntries(
+          fetchRequest(bytes('A')),
+          { ...original, INDEX: failing },
+          { waitUntil: () => {} },
+          'test',
+          defaults,
+          deadline,
+          new Observations(),
+        ),
+        refused,
+      );
+    } finally {
+      deadline.dispose();
+    }
+    await assert.rejects(getScope(failing, 'test'), refused);
     const scope = await getScope(h.db, 'test');
-    for (let i = 0; i < 18; i++) await reserve(h.db, scope, writer(), 100);
-    await h.db.prepare("UPDATE generations SET gc_after = 0 WHERE state = 'uploading'").run();
-    await cleanup(original);
-    assert.equal((await h.db.prepare('SELECT count(*) AS n FROM generations').first())!.n, 3);
-    assert.equal(
-      (await h.db.prepare('SELECT charged_bytes FROM deployment').first())!.charged_bytes,
-      203,
+    await assert.rejects(reserve(failing, scope, writer(), 100), refused);
+    const upload = await reserve(h.db, scope, writer(), 100);
+    await assert.rejects(
+      publish(failing, upload, { key: bytes('B'), valueSize: 3, blob: null, blobSize: null }),
+      refused,
     );
-    await cleanup(original);
-    assert.equal((await h.db.prepare('SELECT count(*) AS n FROM generations').first())!.n, 1);
+    assert.deepEqual(await keysOf(h), ['A']);
+    assert.equal(await state(h), 'entries=1 blobs=0 uploads=1 garbage=0 charged=105');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a store that names a blob gets 404 when the last entry that named it was dropped before publication', async () => {
+  const h = await harness();
+  try {
+    const original = await h.mf.getBindings<Env>();
+    const archive = bytes('archive');
+    const name = await blobName(archive);
+    assert.equal((await h.store(bytes('A'), bytes('first'), archive)).status, 200);
     assert.equal(
-      (await h.db.prepare('SELECT charged_bytes FROM deployment').first())!.charged_bytes,
-      3,
+      (await h.store(bytes('B'), bytes('second'), undefined, { blobName: name })).status,
+      200,
     );
+    // A store that names the blob without bytes. Entries leave after its reservation, while it
+    // writes its value.
+    const sharing = async (key: string, drop: string) =>
+      runStore(
+        h,
+        {
+          ...original,
+          ARTIFACTS: replaced(original.ARTIFACTS, {
+            put: async (object: string, value: ArrayBufferView) => {
+              await h.db.prepare(drop).run();
+              return original.ARTIFACTS.put(object, value);
+            },
+          }),
+        },
+        await storeRequest({ key: bytes(key), value: bytes('new'), blob: name }),
+      );
+
+    // Another entry still names the blob, so it stays and gains the store's entry.
+    const stored = await sharing('C', "DELETE FROM entries WHERE key = CAST('A' AS BLOB)");
+    assert.equal(stored.status, 200);
+    assert.deepEqual(await keysOf(h), ['B', 'C']);
+    assert.deepEqual(await entriesOf(h, bytes('C')), [{ value: bytes('new'), blob: name }]);
+    assert.equal((await counts(h)).blobs, 1);
+
+    // The last entries that name the blob leave, and the blob with them.
+    await assert.rejects(sharing('D', 'DELETE FROM entries'), {
+      status: 404,
+      code: 'blob_missing',
+    });
+    assert.deepEqual(await keysOf(h), []);
+    assert.equal(await entriesOf(h, bytes('D')), null);
+    assert.equal((await h.blob(name)).status, 404);
+    const { entries, blobs, uploads } = await counts(h);
+    assert.deepEqual([entries, blobs, uploads], [0, 0, 1]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a store with new bytes for a blob name leaves the old blob in place when its publication fails', async () => {
+  const h = await harness();
+  try {
+    const original = await h.mf.getBindings<Env>();
+    const archive = bytes('old archive'),
+      replacement = bytes('a new archive');
+    assert.equal(
+      (await h.store(bytes('A'), bytes('old'), archive, { blobName: 'archive' })).status,
+      200,
+    );
+    const blobs = async () =>
+      (await h.db.prepare('SELECT name, object, size FROM blobs').all()).results;
+    const held = await blobs();
+    const before = await objects(h);
+    // The token expires after the new bytes are written, before publication.
+    const bucket = replaced(original.ARTIFACTS, {
+      put: async (key: string, value: ArrayBufferView) => {
+        const result = await original.ARTIFACTS.put(key, value);
+        if (key.endsWith('/blob'))
+          await h.db.prepare('UPDATE uploads SET token_exp = unixepoch()').run();
+        return result;
+      },
+    });
+    await assert.rejects(
+      runStore(
+        h,
+        { ...original, ARTIFACTS: bucket },
+        await storeRequest({ key: bytes('B'), value: bytes('new'), blob: 'archive' }, replacement),
+      ),
+      { status: 503, code: 'publication_guard' },
+    );
+    const unchanged = async () => {
+      assert.deepEqual(await blobs(), held);
+      assert.deepEqual(await download(h, 'archive'), archive);
+      assert.deepEqual(await entriesOf(h, bytes('A')), [{ value: bytes('old'), blob: 'archive' }]);
+      assert.equal(await entriesOf(h, bytes('B')), null);
+    };
+    await unchanged();
+    // The new bytes sit in an object of their own, which Cron removes with the upload.
+    assert.equal((await objects(h)).length, 4);
+    await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
+    await h.cron();
+    assert.deepEqual(await objects(h), before);
+    await unchanged();
+    assert.equal(
+      await state(h),
+      `entries=1 blobs=1 uploads=0 garbage=0 charged=${3 + archive.length}`,
+    );
+
+    // The same store moves the name once its publication succeeds.
+    assert.equal(
+      (await h.store(bytes('B'), bytes('new'), replacement, { blobName: 'archive' })).status,
+      200,
+    );
+    assert.deepEqual(await download(h, 'archive'), replacement);
   } finally {
     await h.close();
   }
@@ -635,10 +1402,17 @@ test('isolate admission stops waiting at the deadline', async () => {
 test('a 503 response names its cause', async () => {
   const unavailable = errorResponse(new HttpError(503, 'concurrency_limit'));
   assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.headers.get('Retry-After'), '60');
   assert.equal(await unavailable.text(), 'Service unavailable (concurrency_limit)');
-  assert.equal(
-    await errorResponse(new HttpError(403, 'write_policy')).text(),
-    'Write not permitted',
-  );
+  for (const cause of ['capacity', 'publication_guard', 'deadline', 'unavailable'])
+    assert.equal(
+      await errorResponse(new HttpError(503, cause)).text(),
+      `Service unavailable (${cause})`,
+    );
+  // Other statuses have one cause each, and name none.
+  const refused = errorResponse(new HttpError(403, 'write_policy'));
+  assert.equal(refused.headers.get('Retry-After'), null);
+  assert.equal(await refused.text(), 'Write not permitted');
+  assert.equal(await errorResponse(new HttpError(404, 'blob_missing')).text(), 'Not found');
   assert.equal(await errorResponse(new Error('internal')).text(), 'Operation failed');
 });

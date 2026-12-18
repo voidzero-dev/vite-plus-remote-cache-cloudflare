@@ -5,30 +5,36 @@ import { runSuite } from '../scripts/e2e/suite.ts';
 import { retireTestData, seedManual, type Admin } from '../scripts/e2e/fixtures.ts';
 import { githubTokens, settingsFrom } from '../scripts/ci.ts';
 
+// The event of a run decides what its token may do. A manual run's is refused, a pull request's
+// stores while the namespace takes pull request uploads, and a push's stores.
 const modes = [
-  { mode: 'read-only smoke', writes: false, full: false, checks: 10, runs: 2 },
-  { mode: 'push smoke', writes: true, full: false, checks: 15, runs: 2 },
-  { mode: 'push full', writes: true, full: true, checks: 16, runs: 1 },
+  { mode: 'manual smoke', event: 'workflow_dispatch', full: false, checks: 10, runs: 2 },
+  { mode: 'pull request smoke', event: 'pull_request', full: false, checks: 11, runs: 2 },
+  { mode: 'push smoke', event: 'push', full: false, checks: 16, runs: 2 },
+  { mode: 'push full', event: 'push', full: true, checks: 17, runs: 1 },
 ];
 
-for (const { mode, writes, full, checks, runs } of modes)
+for (const { mode, event, full, checks, runs } of modes)
   test(`deployed HTTP suite runs against workerd: ${mode}`, async () => {
+    const writes = event === 'push';
+    const pullRequest = event === 'pull_request';
     const h = await harness({
       deploymentId: 'suite-local',
       namespaces: ['test', 'other', 'e2e', 'manual'],
     });
     try {
+      // Staging turns pull request uploads on for its namespaces.
       for (const scope of ['e2e', 'manual'])
         await h.db
           .prepare(`INSERT INTO scopes
-      (scope_id, endpoint, repository, repository_id, repository_owner_id, branch)
-      VALUES (?, ?, 'owner/repo', '123', '456', 'refs/heads/main')`)
+      (scope_id, endpoint, repository, repository_id, repository_owner_id, pull_requests)
+      VALUES (?, ?, 'owner/repo', '123', '456', 1)`)
           .bind(scope, `https://cache.example.com/projects/${scope}`)
           .run();
       const admin: Admin = {
         async sql(sql, params = []) {
-          if (sql.startsWith('SELECT generation_id FROM generations WHERE generation_id = ?'))
-            await (await h.mf.getWorker()).scheduled();
+          // The suite polls with these statements while it waits for Cron.
+          if (/^SELECT (seq FROM entries|object FROM garbage) WHERE /.test(sql)) await h.cron();
           return (
             await h.db
               .prepare(sql)
@@ -46,7 +52,7 @@ for (const { mode, writes, full, checks, runs } of modes)
           return (await h.bucket.head(key)) !== null;
         },
       };
-      // Reuse storage for consecutive smoke runs, including previous test generations.
+      // Reuse storage for consecutive smoke runs, including previous test entries.
       for (let attempt = 0; attempt < runs; attempt++) {
         const manual = await seedManual(admin, 'suite-local');
         const report = await runSuite({
@@ -54,7 +60,7 @@ for (const { mode, writes, full, checks, runs } of modes)
           deployment: 'suite-local',
           admin,
           writes,
-          ...(writes ? {} : { pullRequest: 'feature/cache' }),
+          ...(pullRequest ? { pullRequest: 'feature/cache' } : {}),
           full,
           cron: full,
           cronTimeoutMs: 5000,
@@ -62,14 +68,10 @@ for (const { mode, writes, full, checks, runs } of modes)
           token: (aud) =>
             h.token({
               aud,
-              ...(writes
-                ? {}
-                : {
-                    event_name: 'pull_request',
-                    ref: 'refs/pull/718/merge',
-                    head_ref: 'feature/cache',
-                    base_ref: 'main',
-                  }),
+              event_name: event,
+              ...(pullRequest
+                ? { ref: 'refs/pull/718/merge', head_ref: 'feature/cache', base_ref: 'main' }
+                : {}),
             }),
           async request(url, init) {
             // Serialize Node FormData before crossing Miniflare's fetch implementation.
@@ -91,18 +93,37 @@ for (const { mode, writes, full, checks, runs } of modes)
           report.results.some((result) => result.name.startsWith('real Cron')),
           full,
         );
+        // Retirement expires the suite's entries and keeps the manual fixture.
         await retireTestData(admin);
+        assert.deepEqual(
+          await admin.sql(
+            "SELECT count(*) AS live FROM entries WHERE scope_id IN ('e2e', 'other') AND used_at > 0",
+          ),
+          [{ live: 0 }],
+        );
         assert.ok(await admin.exists(manual.valueObject));
         assert.ok(await admin.exists(manual.blobObject));
-        assert.equal(
-          (
-            await admin.sql('SELECT state FROM generations WHERE generation_id = ?', [
-              manual.generation,
-            ])
-          )[0]?.['state'],
-          'ready',
+        assert.deepEqual(
+          await admin.sql('SELECT used_at > 0 AS live FROM entries WHERE value_object = ?', [
+            manual.valueObject,
+          ]),
+          [{ live: 1 }],
         );
       }
+      // Cron removes what the runs retired and what their refused stores left, once the grace
+      // periods end. The namespace then holds no object and is charged for nothing.
+      for (let run = 0; run < 8; run++) {
+        await h.db.batch([
+          h.db.prepare('UPDATE uploads SET lease_until = 0'),
+          h.db.prepare('UPDATE garbage SET delete_after = 0'),
+        ]);
+        await h.cron();
+      }
+      assert.deepEqual(
+        await admin.sql("SELECT charged_bytes, entry_count FROM scopes WHERE scope_id = 'e2e'"),
+        [{ charged_bytes: 0, entry_count: 0 }],
+      );
+      assert.deepEqual((await h.bucket.list({ prefix: 'v2_/e2e/' })).objects, []);
     } finally {
       await h.close();
     }

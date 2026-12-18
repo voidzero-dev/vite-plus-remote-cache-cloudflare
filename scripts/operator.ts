@@ -67,7 +67,8 @@ function positive(value: string | undefined, fallback: number): number {
 function optionalPositive(value: string | undefined): number | null {
   return value ? positive(value, 1) : null;
 }
-// How many of a key's newest entries a namespace keeps. Each fetch reads up to this many values.
+// How many entries of a key a namespace keeps, the most recently used ones. A fetch reads up to
+// this many values per key.
 function entriesPerKey(value: string | undefined): number | null {
   if (value === undefined) return null;
   const number = positive(value, 1);
@@ -79,26 +80,6 @@ function toggle(value: string | undefined): number | null {
   if (value !== 'on' && value !== 'off') throw new Error('Use on or off');
   return Number(value === 'on');
 }
-// Branches whose pushes and merge queues store protected entries, besides the default branch.
-// The policy holds them as a JSON array of full refs.
-export function protectedRefs(names: string[]): string {
-  if (names.length > 16) throw new Error('A namespace registers at most 16 protected branches');
-  for (const name of names)
-    if (
-      !name ||
-      name.length > 255 ||
-      name.startsWith('refs/') ||
-      // The names `git check-ref-format` refuses, and a comma, which separates names in `--protected-branches`.
-      /[\p{Cc}\s~^:?*[\\,]|\.\.|@\{|\/\/|^[-/.]|\/\.|[/.]$|\.lock(?:\/|$)/u.test(name)
-    )
-      throw new Error('Use branch names, such as release/1.x');
-  return JSON.stringify([...new Set(names)].map((name) => `refs/heads/${name}`));
-}
-// `--protected-branches release/1.x,next`. An empty value registers none.
-function protectedBranches(value: string | undefined): string | null {
-  if (value === undefined) return null;
-  return protectedRefs(value ? value.split(',') : []);
-}
 function identifier(value: string | undefined): string {
   if (!value || !/^[a-z0-9][a-z0-9-]{0,62}$/.test(value))
     throw new Error('Use a lowercase name with letters, digits, and hyphens (1–63 characters)');
@@ -109,7 +90,6 @@ interface Repository {
   name: string;
   id: string;
   owner: string;
-  branch: string;
 }
 
 export async function resolveRepository(
@@ -127,7 +107,6 @@ export async function resolveRepository(
     name: text(repo['full_name']),
     id: String(repo['id']),
     owner: String(owner['id']),
-    branch: `refs/heads/${text(repo['default_branch'])}`,
   };
 }
 
@@ -160,30 +139,36 @@ async function exists(io: OperatorIO, path: string): Promise<boolean> {
   }
 }
 
-export function lifecycleRules(retentionDays: number) {
+// No rule deletes this version's objects by age: an entry lives as long as fetches use it, and
+// Cron deletes its objects. They live under `v2_/`, which no namespace's name can equal.
+// - The bucket's rule aborts multipart uploads that a store left unfinished a day ago.
+// - A namespace's rule deletes the day-old objects of earlier versions, whose keys were
+//   `<namespace>/<id>/...`. The migration emptied their records.
+export function lifecycleRules(namespaces: string[]) {
   return {
     rules: [
       {
-        id: 'remote-cache-generations',
+        id: 'remote-cache-multipart-uploads',
         enabled: true,
         conditions: { prefix: '' },
-        deleteObjectsTransition: {
-          condition: { type: 'Age', maxAge: (retentionDays + 2) * 86400 },
-        },
         abortMultipartUploadsTransition: { condition: { type: 'Age', maxAge: 86400 } },
       },
+      ...namespaces.map((namespace) => ({
+        id: `remote-cache-earlier-versions-${namespace}`,
+        enabled: true,
+        conditions: { prefix: `${namespace}/` },
+        deleteObjectsTransition: { condition: { type: 'Age', maxAge: 86400 } },
+      })),
     ],
   };
 }
 
 async function updateLifecycle(io: OperatorIO, config: Config): Promise<void> {
-  const rows = await query(
-    io,
-    config,
-    'SELECT retention_high_water_seconds AS retention FROM deployment',
+  const scopes = await query(io, config, 'SELECT scope_id FROM scopes');
+  await io.lifecycle(
+    config.r2_buckets[0]!.bucket_name,
+    lifecycleRules(scopes.map((row) => text(row['scope_id']))),
   );
-  const days = Math.ceil(Number(rows[0]?.['retention'] ?? 604800) / 86400);
-  await io.lifecycle(config.r2_buckets[0]!.bucket_name, lifecycleRules(days));
 }
 
 async function findDatabase(
@@ -241,7 +226,6 @@ export async function runOperator(
       'byte-limit': { type: 'string' },
       'entry-limit': { type: 'string' },
       'entries-per-key': { type: 'string' },
-      'protected-branches': { type: 'string' },
       enabled: { type: 'string' },
       writes: { type: 'string' },
       'pull-requests': { type: 'string' },
@@ -268,7 +252,6 @@ export async function runOperator(
   if (values['retention-days'] && positive(values['retention-days'], 7) > 365)
     throw new Error('Retention cannot exceed 365 days');
   entriesPerKey(values['entries-per-key']);
-  protectedBranches(values['protected-branches']);
   toggle(values.enabled);
   toggle(values.writes);
   toggle(values['pull-requests']);
@@ -336,24 +319,21 @@ export async function runOperator(
     config.workers_dev = origin.hostname.endsWith('.workers.dev');
     if (!config.workers_dev) config.routes = [{ pattern: origin.hostname, custom_domain: true }];
     config.vars['GC_BATCH_SIZE'] = profile === 'free' ? '16' : '256';
-    config.vars['FETCH_ENTRY_LIMIT'] = profile === 'free' ? '40' : '128';
     await io.writeConfig(config);
     await io.wrangler(['d1', 'migrations', 'apply', 'INDEX', '--remote', '--config', configPath]);
     // Repeated setup only creates a missing policy; it never re-enables a withdrawn scope.
     await query(
       io,
       config,
-      `INSERT INTO scopes (scope_id, endpoint, repository, repository_id, repository_owner_id, branch, protected_branches, pull_requests, retention_seconds, byte_limit, entry_limit, entries_per_key)
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(scope_id) DO NOTHING`,
+      `INSERT INTO scopes (scope_id, endpoint, repository, repository_id, repository_owner_id, pull_requests, retention_seconds, byte_limit, entry_limit, entries_per_key)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(scope_id) DO NOTHING`,
       [
         namespace,
         `${origin.origin}/projects/${namespace}`,
         repo.name,
         repo.id,
         repo.owner,
-        repo.branch,
-        protectedBranches(values['protected-branches']) ?? '[]',
-        toggle(values['pull-requests']) ?? 1,
+        toggle(values['pull-requests']) ?? 0,
         positive(values['retention-days'], 7) * 86400,
         positive(values['byte-limit'], 8000000000),
         positive(values['entry-limit'], 20000),
@@ -384,11 +364,14 @@ export async function runOperator(
   if (command === 'status') {
     const deployment = await query(io, config, 'SELECT * FROM deployment');
     const scopes = await query(io, config, 'SELECT * FROM scopes');
-    const generations = await query(
+    // Row counts of the cache tables, and what the deployment's namespaces hold in total.
+    const usage = await query(
       io,
       config,
-      `SELECT state, count(*) AS count, sum(charged_bytes) AS bytes,
-      min(gc_after) AS earliest_cleanup FROM generations GROUP BY state`,
+      `SELECT (SELECT count(*) FROM entries) AS entries, (SELECT count(*) FROM blobs) AS blobs,
+      (SELECT count(*) FROM uploads) AS uploads, (SELECT count(*) FROM garbage) AS garbage,
+      coalesce(sum(charged_bytes), 0) AS charged_bytes, coalesce(sum(entry_count), 0) AS entry_count
+      FROM scopes`,
     );
     const db = object(await io.api(`/d1/database/${config.d1_databases[0]!.database_id}`));
     io.print(
@@ -396,7 +379,7 @@ export async function runOperator(
         {
           deployment,
           scopes,
-          generations,
+          usage: usage[0],
           database_bytes: db['file_size'],
           warning:
             Number(db['file_size']) >= 400000000 ? 'D1 storage is at or above 400 MB' : undefined,
@@ -432,16 +415,18 @@ export async function runOperator(
     const databaseExists = await exists(io, `/d1/database/${database}`);
     if (databaseExists) {
       await query(io, config, 'UPDATE deployment SET enabled = 0, writes_enabled = 0');
-      await query(
+      // Expire every entry and end every upload's lease, as purge does for one namespace.
+      await query(io, config, 'UPDATE entries SET used_at = 0');
+      await query(io, config, 'UPDATE uploads SET lease_until = min(lease_until, unixepoch())');
+      const remaining = await query(
         io,
         config,
-        `UPDATE generations SET lease_until = min(lease_until, unixepoch()),
-        gc_after = min(gc_after, unixepoch() + 600), expires_at = 0`,
+        `SELECT (SELECT count(*) FROM entries) + (SELECT count(*) FROM uploads)
+        + (SELECT count(*) FROM garbage) AS count`,
       );
-      const remaining = await query(io, config, 'SELECT count(*) AS count FROM generations');
       if (Number(remaining[0]?.['count']) > 0)
         throw new Error(
-          'Data is withdrawn. Cron will delete it after the upload grace period. Run status, then repeat teardown when generations reach zero.',
+          'Data is withdrawn. Cron will delete it after the upload grace period. Run status, then repeat teardown when entries, uploads and garbage reach zero.',
         );
     }
     // R2 rejects deletion of a nonempty bucket. Keep D1 and Cron until this succeeds.
@@ -462,8 +447,8 @@ export async function runOperator(
       await query(
         io,
         config,
-        `UPDATE scopes SET repository = ?, repository_owner_id = ?, branch = ?, policy_version = policy_version + 1 WHERE scope_id = ?`,
-        [repo.name, repo.owner, repo.branch, namespace],
+        `UPDATE scopes SET repository = ?, repository_owner_id = ?, policy_version = policy_version + 1 WHERE scope_id = ?`,
+        [repo.name, repo.owner, namespace],
       );
     } else {
       const scopes = await query(io, config, 'SELECT endpoint FROM scopes LIMIT 1');
@@ -471,8 +456,8 @@ export async function runOperator(
       await query(
         io,
         config,
-        `INSERT INTO scopes (scope_id, endpoint, repository, repository_id, repository_owner_id, branch) VALUES (?, ?, ?, ?, ?, ?)`,
-        [namespace, `${origin}/projects/${namespace}`, repo.name, repo.id, repo.owner, repo.branch],
+        `INSERT INTO scopes (scope_id, endpoint, repository, repository_id, repository_owner_id) VALUES (?, ?, ?, ?, ?)`,
+        [namespace, `${origin}/projects/${namespace}`, repo.name, repo.id, repo.owner],
       );
     }
     // Retry deployment even if an earlier attempt committed the binding first.
@@ -498,41 +483,27 @@ export async function runOperator(
       'UPDATE scopes SET enabled = 0, writes_enabled = 0, policy_version = policy_version + 1 WHERE scope_id = ?',
       [namespace],
     );
+    // Cron removes expired entries and ended uploads, with their objects.
+    await query(io, config, 'UPDATE entries SET used_at = 0 WHERE scope_id = ?', [namespace]);
     await query(
       io,
       config,
-      `UPDATE generations SET expires_at = 0, lease_until = min(lease_until, unixepoch()),
-      gc_after = min(gc_after, unixepoch() + 600) WHERE scope_id = ?`,
+      'UPDATE uploads SET lease_until = min(lease_until, unixepoch()) WHERE scope_id = ?',
       [namespace],
     );
     io.print('Namespace withdrawn. Cron will remove its data after the upload grace period.');
     return;
   }
-  // Install a longer lifecycle before publishing a longer retention policy.
-  if (values['retention-days']) {
-    const days = positive(values['retention-days'], 7);
-    const max = await query(
-      io,
-      config,
-      'SELECT retention_high_water_seconds AS retention FROM deployment',
-    );
-    await io.lifecycle(
-      config.r2_buckets[0]!.bucket_name,
-      lifecycleRules(Math.max(days, Math.ceil(Number(max[0]?.['retention']) / 86400))),
-    );
-  }
   await query(
     io,
     config,
     `UPDATE scopes SET enabled = coalesce(?, enabled), writes_enabled = coalesce(?, writes_enabled),
-    pull_requests = coalesce(?, pull_requests), protected_branches = coalesce(?, protected_branches),
-    retention_seconds = coalesce(?, retention_seconds), byte_limit = coalesce(?, byte_limit), entry_limit = coalesce(?, entry_limit),
+    pull_requests = coalesce(?, pull_requests), retention_seconds = coalesce(?, retention_seconds), byte_limit = coalesce(?, byte_limit), entry_limit = coalesce(?, entry_limit),
     entries_per_key = coalesce(?, entries_per_key), policy_version = policy_version + 1 WHERE scope_id = ?`,
     [
       toggle(values.enabled),
       toggle(values.writes),
       toggle(values['pull-requests']),
-      protectedBranches(values['protected-branches']),
       values['retention-days'] ? positive(values['retention-days'], 7) * 86400 : null,
       optionalPositive(values['byte-limit']),
       optionalPositive(values['entry-limit']),

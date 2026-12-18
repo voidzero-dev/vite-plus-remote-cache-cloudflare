@@ -65,63 +65,35 @@ export function githubKeys(): JWTVerifyGetKey {
 export interface WriteIdentity {
   exp: number;
   repository_id: string;
-  // Where the run's entries are kept: `protected`, `shared:<branch>` or `queue:<commit>`.
-  partition: string;
   workflow_ref?: string;
   run_id?: string;
   run_attempt?: string;
   sha?: string;
   event_name?: string;
+  ref?: string;
   head_ref?: string;
 }
 
-// The refs whose pushes store `protected` entries: the default branch, and the other branches the
-// namespace registers.
-export function protectedRefs(scope: Pick<Scope, 'branch' | 'protected_branches'>): string[] {
-  const refs = [scope.branch];
-  const registered: unknown = JSON.parse(scope.protected_branches);
-  if (Array.isArray(registered))
-    for (const ref of registered)
-      if (typeof ref === 'string' && ref.startsWith('refs/heads/') && !refs.includes(ref))
-        refs.push(ref);
-  return refs;
-}
-
-// The partition a run's token earns, or null when the write policy rejects the run.
-// - A `push` to a protected branch stores `protected` entries.
-// - A `merge_group` run stores under `queue:` and the commit it builds. GitHub runs it on a branch
-//   `gh-readonly-queue/<target>/<name>`, and the target must be a protected branch. Its commit isn't
-//   on that branch yet, so its entries reach `protected` when the push to that commit stores them
-//   again.
-// - A `pull_request` run stores under `shared:` and its head branch, whatever its base, in a
-//   namespace that takes pull requests. GitHub signs `ref` `refs/pull/<number>/merge` for it. The
-//   `closed` run of a merged PR has the base branch in `ref` and is denied. Fork PR runs carry the
-//   base repository's IDs too; only GitHub withholding `id-token: write` from them keeps them out.
-// An event such as `pull_request_target` or `workflow_run` runs on a protected ref and can build
-// other code, so the ref alone earns nothing.
-function writerPartition(payload: JWTPayload, scope: Scope): string | null {
-  const { ref, sha, head_ref: head } = payload;
-  if (typeof ref !== 'string') return null;
-  const branches = protectedRefs(scope);
-  if (payload.event_name === 'push') return branches.includes(ref) ? 'protected' : null;
-  if (payload.event_name === 'merge_group') {
-    const queued = branches.some((branch) => {
-      const prefix = `refs/heads/gh-readonly-queue/${branch.slice('refs/heads/'.length)}/`;
-      return ref.startsWith(prefix) && /^[^/]+$/.test(ref.slice(prefix.length));
-    });
-    return queued && typeof sha === 'string' && /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(sha)
-      ? `queue:${sha}`
-      : null;
-  }
+// Whether the write policy admits the run that the token signs. The event decides, with no list of
+// branches.
+// - A `push` to any branch of the repository stores.
+// - A `pull_request` run stores, whatever its base, in a namespace that takes pull requests. GitHub
+//   signs `ref` `refs/pull/<number>/merge` for it. The `closed` run of a merged pull request has the
+//   base branch in `ref` and is refused. A fork's pull request carries the base repository's IDs
+//   too: only GitHub withholding `id-token: write` from it keeps it out.
+// Every other event is refused: `pull_request_target` and `workflow_run` run on a branch's ref and
+// can build other code, a `merge_group` run builds a commit that may never reach its branch, and
+// scheduled and manual runs and runs on tags get nothing either. A merge queue's branch is a
+// branch, so a workflow that also runs on `push` for it stores, like a push to any branch that
+// nobody reads. A writer the policy admits is trusted with every key: the server never reads a
+// key, so it can't hold a run to its own branch's.
+function admitted(payload: JWTPayload, scope: Scope): boolean {
+  const { ref } = payload;
+  if (typeof ref !== 'string' || payload.ref_type !== 'branch') return false;
+  if (payload.event_name === 'push') return ref.startsWith('refs/heads/');
   if (payload.event_name === 'pull_request')
-    return scope.pull_requests === 1 &&
-      /^refs\/pull\/[1-9][0-9]*\/merge$/.test(ref) &&
-      typeof head === 'string' &&
-      head.length > 0 &&
-      head.length <= 255
-      ? `shared:${head}`
-      : null;
-  return null;
+    return scope.pull_requests === 1 && /^refs\/pull\/[1-9][0-9]*\/merge$/.test(ref);
+  return false;
 }
 
 export async function authorize(
@@ -193,25 +165,24 @@ export async function authorize(
   ) {
     throw new HttpError(401, 'invalid_token');
   }
-  const partition = writerPartition(payload, scope);
   if (
     !scope.writes_enabled ||
     payload.aud !== scope.endpoint ||
     payload.repository_id !== scope.repository_id ||
     payload.repository_owner_id !== scope.repository_owner_id ||
     payload.repository_visibility !== 'public' ||
-    payload.ref_type !== 'branch' ||
-    partition === null
+    !admitted(payload, scope)
   ) {
     throw new HttpError(403, 'write_policy');
   }
-  const identity: WriteIdentity = { exp, repository_id: scope.repository_id, partition };
+  const identity: WriteIdentity = { exp, repository_id: scope.repository_id };
   for (const name of [
     'workflow_ref',
     'run_id',
     'run_attempt',
     'sha',
     'event_name',
+    'ref',
     'head_ref',
   ] as const) {
     const value = payload[name];

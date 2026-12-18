@@ -1,26 +1,31 @@
 import { badRequest, tooLarge } from './errors.ts';
-import type { Limits } from './limits.ts';
+import { BLOB_NAME, FETCH_KEYS, type Limits } from './limits.ts';
 
 export interface FetchRequest {
-  key: Uint8Array;
-  // The names in the request's `accept` field, in its order. Null when the request has no such
-  // field, as a version 1 client's.
-  accept: string[] | null;
+  // The keys the server reads: the first distinct ones the request names, in its order.
+  keys: Uint8Array[];
 }
 
 export interface StoreMetadata {
   key: Uint8Array;
   value: Uint8Array;
-  // The ID of a blob the new entry shares, in place of a blob part.
-  blob_id: string | null;
+  // The name of the entry's blob. The store's blob part holds its bytes. Without that part, the
+  // entry names a blob the server holds.
+  blob: string | null;
 }
 
-// The field names this version knows, and blob IDs, are short. A field with a longer name is one
-// this version doesn't know.
+// The field names this version knows are short. A field with a longer name is one this version
+// doesn't know.
 const NAME_LIMIT = 256;
-const PARTITION_LIMIT = 1024;
 // The nesting depth of a field this version doesn't know.
 const DEPTH_LIMIT = 16;
+
+// Bytes as text, to compare keys and to use them as map keys.
+export function hex(bytes: Uint8Array): string {
+  let text = '';
+  for (const byte of bytes) text += byte.toString(16).padStart(2, '0');
+  return text;
+}
 
 function text(bytes: Uint8Array): string {
   try {
@@ -89,18 +94,19 @@ class Decoder {
     }
     return text(this.string(3, limit));
   }
-  // The text items of an array. Text longer than `limit` and items of any other type are skipped.
-  texts(limit: number): string[] {
-    const count = this.head(4);
-    const values: string[] = [];
-    for (let i = 0; count === null ? !this.break() : i < count; i++) {
-      if (this.major() !== 3) {
-        this.skip(1);
-        continue;
-      }
-      // The request's size limit bounds the text.
-      const bytes = this.string(3, this.data.length);
-      if (bytes.length <= limit) values.push(text(bytes));
+  // The byte strings of an array: the first `count` distinct ones, in order. The rest are checked
+  // and dropped. An item of another type is invalid.
+  byteStrings(limit: number, count: number): Uint8Array[] {
+    const length = this.head(4);
+    const values: Uint8Array[] = [];
+    const seen = new Set<string>();
+    for (let i = 0; length === null ? !this.break() : i < length; i++) {
+      const bytes = this.string(2, limit);
+      if (values.length === count) continue;
+      const id = hex(bytes);
+      if (seen.has(id)) continue;
+      seen.add(id);
+      values.push(bytes);
     }
     return values;
   }
@@ -178,15 +184,14 @@ function decodeMap(data: Uint8Array, read: (name: string, decoder: Decoder) => b
 }
 
 export function decodeFetch(data: Uint8Array, limits: Limits): FetchRequest {
-  const fields: Partial<FetchRequest> = {};
+  let keys: Uint8Array[] | undefined;
   decodeMap(data, (name, decoder) => {
-    if (name === 'key') fields.key = decoder.string(2, limits.key);
-    else if (name === 'accept') fields.accept = decoder.texts(PARTITION_LIMIT);
-    else return false;
+    if (name !== 'keys') return false;
+    keys = decoder.byteStrings(limits.key, FETCH_KEYS);
     return true;
   });
-  if (!fields.key) badRequest();
-  return { key: fields.key, accept: fields.accept ?? null };
+  if (!keys?.length) badRequest();
+  return { keys };
 }
 
 export function decodeStore(data: Uint8Array, limits: Limits): StoreMetadata {
@@ -194,12 +199,15 @@ export function decodeStore(data: Uint8Array, limits: Limits): StoreMetadata {
   decodeMap(data, (name, decoder) => {
     if (name === 'key') fields.key = decoder.string(2, limits.key);
     else if (name === 'value') fields.value = decoder.string(2, limits.value);
-    else if (name === 'blob_id') fields.blob_id = decoder.optionalText(NAME_LIMIT);
+    // Read a name of any length: one that is too long is invalid, like one with other characters.
+    else if (name === 'blob') fields.blob = decoder.optionalText(limits.metadata);
     else return false;
     return true;
   });
   if (!fields.key || !fields.value) badRequest();
-  return { key: fields.key, value: fields.value, blob_id: fields.blob_id ?? null };
+  const blob = fields.blob ?? null;
+  if (blob !== null && !BLOB_NAME.test(blob)) badRequest();
+  return { key: fields.key, value: fields.value, blob };
 }
 
 export function header(major: number, length: number): Uint8Array {

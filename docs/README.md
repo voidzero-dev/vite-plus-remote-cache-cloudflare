@@ -1,6 +1,6 @@
 # Vite+ remote cache for Cloudflare
 
-This repository is Vite+'s Cloudflare implementation of a remote cache server for `vp run`, designed in the [remote cache RFC](../rfcs/0001-remote-cache.md) ([PR #716](https://github.com/voidzero-dev/vite-task/pull/716)): a TypeScript Worker, primary D1 metadata, and a private R2 Standard bucket. It speaks protocol version 2, from the [shared cache RFC](https://github.com/voidzero-dev/vite-task/pull/1115). Anyone can read an enabled namespace. Only a signed GitHub Actions token for the registered public repository can publish: a `push` to a [protected branch](#protected-branches-and-merge-queues), a run of its merge queue, or a pull request once an operator opts the namespace in to [pull request uploads](#pull-request-uploads).
+This repository is Vite+'s Cloudflare implementation of a remote cache server for `vp run`, designed in the [remote cache RFC](../rfcs/0001-remote-cache.md) ([PR #716](https://github.com/voidzero-dev/vite-task/pull/716)): a TypeScript Worker, primary D1 metadata, and a private R2 Standard bucket. It speaks protocol version 2 of the [shared cache RFC](https://github.com/voidzero-dev/vite-task/pull/1115), as [RFC 0004](../rfcs/0004-protocol-version-2.md) implements it. Anyone can read an enabled namespace. Only a signed GitHub Actions token for the registered public repository can publish: a `push` to one of its branches, or a pull request once an operator opts the namespace in to [pull request uploads](#pull-request-uploads).
 
 This package implements only the HTTP server and operator CLI (the `vp run` client ships in Vite+). Cache keys, values, and blobs remain opaque. A successful lookup does not prove that a result is reusable; a client must validate its inputs and output archive.
 
@@ -12,45 +12,46 @@ This package implements only the HTTP server and operator CLI (the `vp run` clie
 
 The endpoint is `https://<host>/projects/<namespace>`. Namespaces use 1–63 lowercase letters, digits, or hyphens, starting with a letter or digit. An operator can register up to 100 namespaces per deployment.
 
-| Request                                                               | Success                                                                                       |
-| --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------- |
-| `POST /fetch`, `application/cbor`, `{ key: bytes, accept: [string] }` | CBOR `{ kind: "exact", entries: [{ value: bytes, blob_id: string \| null, class: string }] }` |
-| `GET /blob/{blob_id}`                                                 | Raw bytes with `application/octet-stream`                                                     |
-| `POST /store`, `multipart/form-data`                                  | CBOR `{ blob_id: string \| null }`                                                            |
+| Request                                                | Success                                                                                 |
+| ------------------------------------------------------ | --------------------------------------------------------------------------------------- |
+| `POST /fetch`, `application/cbor`, `{ keys: [bytes] }` | CBOR `{ results: [{ key: bytes, entries: [{ value: bytes, blob: string \| null }] }] }` |
+| `POST /store`, `multipart/form-data`                   | CBOR `{}`                                                                               |
+| `GET /blob/{blob}`                                     | Raw bytes with `application/octet-stream`                                               |
 
-Every response carries `VP-Remote-Cache-Protocol: 2`, an error included. A client reads an answer without the header as a version 1 server's.
+Every request and every response carries `VP-Remote-Cache-Protocol: 2`, an error response included. A request without the header comes from a version 1 client, which this server no longer serves. It answers such a request, and one that states a version below 2, with `400`, `Content-Type: application/json`, and a body `{"error": "..."}` that tells the user to upgrade Vite+. A request that states a later version is served.
 
-`/store` requires one `metadata` part with content type `application/cbor` and fields `{ key: bytes, value: bytes }`, plus an optional `blob_id: string`. An optional `blob` part has content type `application/octet-stream`. Either part order works. An omitted blob returns `null`; an empty blob gets an ID. Duplicate parts, unknown parts, duplicate envelope fields, invalid types, and truncated bodies are rejected.
+`/store` requires one `metadata` part with content type `application/cbor` and fields `{ key: bytes, value: bytes }`, plus an optional `blob: string`, the [blob's name](#blobs). An optional `blob` part has content type `application/octet-stream`. Either part order works. Duplicate parts, unknown parts, duplicate envelope fields, invalid types, and truncated bodies are rejected.
 
-The server skips request fields it doesn't know, nested up to 16 levels, so a later version can add fields. That covers a version 1 client's `secondary_key`: the field finds nothing, and a miss has no fallback answer.
+The server skips request fields it doesn't know, nested up to 16 levels, so a later version can add fields.
 
-Empty and non-UTF-8 keys work. CBOR definite and indefinite maps and byte strings work, including noncanonical lengths. The bounded envelope decoder never decodes `value` contents. Chunked strings have a 4,096-chunk bookkeeping limit.
+Empty and non-UTF-8 keys work. CBOR definite and indefinite maps, arrays and byte strings work, including noncanonical lengths. The bounded envelope decoder never decodes `value` contents. Chunked strings have a 4,096-chunk bookkeeping limit.
 
-### Partitions
+### Fetch
 
-Each entry lives in the partition its writer's token earns. The server derives the partition from the verified token; a store can't choose it.
+A fetch names one key or more, the ones the client wants most first. The answer has one item for each key that holds live entries, in the request's order, with that key's entries newest first. A key without entries has no item, and a fetch whose keys hold none returns `404`.
 
-| Writer                                                | Partition         |
-| ----------------------------------------------------- | ----------------- |
-| `push` to a protected branch                          | `protected`       |
-| `merge_group` run of a protected branch's merge queue | `queue:<commit>`  |
-| `pull_request` run                                    | `shared:<branch>` |
+The server reads the first 64 distinct keys of a fetch. It adds keys to the answer in order and stops before a key whose entries would take the answer past 8 MiB of values or 128 entries. The first key that holds entries is always answered. A key the server leaves out has no item, like a key without entries, and the client takes it as a miss.
 
-`<commit>` is the token's `sha`, the commit the queue builds. `<branch>` is the token's `head_ref`, the pull request's head branch.
+A key keeps several entries. A store adds an entry for its key; concurrent stores to a key are all kept. When a key has more than its namespace's `entries_per_key` (8 by default, at most 16), the key's least recently used entries are dropped. The client uses the first entry that matches its inputs.
 
-A fetch answers from the partitions its `accept` field names: those partitions in the order the request names them, and newest first within one. Each entry states its partition in `class`. A request without `accept`, such as a version 1 client's, reads `protected` alone, so it never restores what a pull request stored. Names that aren't a partition's, such as `local`, are skipped, as are repeated names. A fetch reads at most 8 partitions. It returns at most 40 entries under the `free` profile and 128 under `paid`.
+Keys are opaque. `vp run` ends each key in the branch of the run that wrote it, and a run reads the keys of its own branch, its base and the default branch. The server knows none of this.
 
-A key keeps several entries in each partition ([RFC 0003](../rfcs/0003-several-entries-per-key.md)). A store adds an entry for its key; concurrent stores to a key are all kept. When a key has more than its namespace's `entries_per_key` (8 by default, at most 16) in one partition, that partition's oldest entries of the key are retired. Stores from one pull request can't push out a protected branch's entries or another pull request's. The client uses the first entry that matches its inputs.
+### Blobs
 
-### Shared blobs
+A blob has a name that its store chooses: 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`, starting with a letter or digit. `vp run` names an archive `sha256-` and the hex SHA-256 of its bytes. The server neither computes nor checks a name. The client compares each download with the hash its result records.
 
-A store that names `blob_id` adds an entry that points at a blob the namespace already holds, in place of uploading the bytes again. A run uses this to store a result it restored from another partition, for example a push storing what its merge queue built. The response returns the same ID. The ID must name the blob of a live entry in the same namespace: otherwise the store returns `404`. A store with both `blob_id` and a `blob` part returns `400`.
+| `blob` field | `blob` part | Result                                                                         |
+| ------------ | ----------- | ------------------------------------------------------------------------------ |
+| a name       | bytes       | The bytes are stored under the name and replace what the name held             |
+| a name       | none        | The entry names a blob the namespace already holds, or the store returns `404` |
+| absent       | none        | The entry has no blob                                                          |
+| absent       | bytes       | `400`                                                                          |
 
-The server keeps a blob for as long as an entry names it. When the blob's R2 object is less than 24 hours old, the new entry names the same object, and the byte budget charges the object once. An older object would reach the bucket's lifecycle rule before the new entry expires, so the Worker copies it and charges the copy. Cleanup deletes an object when the last entry that names it is gone.
+A blob is stored and charged once, however many entries name it, and it goes with the last entry that names it. A run uses a store without bytes to file a result it restored from its base branch under its own branch. A name belongs to one namespace.
 
-HTTP status codes follow the [local RFC](../rfcs/0001-remote-cache.md#4-http-api-mapping). A fetch returns `404` when no partition it names holds a live entry for the key. An unavailable blob also returns `404`, including when its R2 object is missing, and so does a store whose `blob_id` names no live blob. These responses use plain text. A missing or unreadable value for any of a key's live entries is a storage failure and returns `503`, as specified in [the read design](../rfcs/0001-remote-cache.md#7-fetch-and-download-implementation).
+HTTP status codes follow the [local RFC](../rfcs/0001-remote-cache.md#4-http-api-mapping). A fetch returns `404` when none of its keys holds a live entry. An unavailable blob also returns `404`, including when its R2 object is missing, and so does a store that names a blob the namespace doesn't hold. These responses use plain text. A missing or unreadable value for any entry of the answer is a storage failure and returns `503`, as specified in [the read design](../rfcs/0001-remote-cache.md#7-fetch-and-download-implementation).
 
-Errors have `Content-Type: text/plain; charset=utf-8`. Codes are `400` for invalid input, `401` for invalid/missing/expired tokens, `403` for a signed token that fails write policy, `404` for absent data or unavailable namespaces/routes, `413` for size limits, `500` for an incomplete operation, and `503` for unavailable authorization/storage, failed publication guards, quotas, or concurrency admission after a wait for a slot. `503` includes `Retry-After: 60`. A `503` body names its cause in parentheses, such as `Service unavailable (concurrency_limit)`.
+Errors have `Content-Type: text/plain; charset=utf-8`, except the `400` for a version 1 client. Codes are `400` for invalid input, `401` for invalid/missing/expired tokens, `403` for a signed token that fails write policy, `404` for absent data or unavailable namespaces/routes, `413` for size limits, `500` for an incomplete operation, and `503` for unavailable authorization/storage, failed publication guards, a namespace whose uploads in flight leave no room, or concurrency admission after a wait for a slot. `503` includes `Retry-After: 60`. A `503` body names its cause in parentheses, such as `Service unavailable (concurrency_limit)`.
 
 All responses disable caching. No CDN cache, R2 public URL, presigned URL, administrative HTTP route, or authentication redirect is exposed. The request host is never used as the JWT audience.
 
@@ -88,68 +89,62 @@ pnpm operator setup --name my-public-cache --namespace docs --repo owner/reposit
 
 Use the account's actual Workers subdomain. For a custom domain, set `--origin https://cache.example.com`. Setup disables the unused `workers.dev` alias for a custom domain and disables preview URLs. It rejects an R2 bucket with public custom domains and disables its `r2.dev` access.
 
-Setup discovers resources by name, creates missing resources, applies migrations, resolves public repository and owner IDs through GitHub, records the default branch and exact audience, installs lifecycle/Cron settings, deploys, and prints the endpoint. Repeated setup does not duplicate resources or re-enable a withdrawn namespace. An incompatible origin or repository is rejected before setup changes existing policies, bucket settings, or saved configuration. Configuration is written to the ignored `wrangler.operator.json`; keep a secure backup of this non-secret file.
+Setup discovers resources by name, creates missing resources, applies migrations, resolves public repository and owner IDs through GitHub, records the exact audience, installs lifecycle/Cron settings, deploys, and prints the endpoint. Repeated setup does not duplicate resources or re-enable a withdrawn namespace. An incompatible origin or repository is rejected before setup changes existing policies, bucket settings, or saved configuration. Configuration is written to the ignored `wrangler.operator.json`; keep a secure backup of this non-secret file.
 
-Start with Workers Free. The operator defaults to the `free` resource profile: an 8 GB budget, 20,000 entry keys, 16 generations per Cron run, and 40 entries per fetch. Under protocol version 2 each input state of a task is a key, and so is each index list, so a namespace holds more keys than before: raise `--entry-limit` when stores fail with `503`. A paid subscription is optional. Setup does not purchase or change a Workers subscription, and R2 must be enabled separately.
+Start with Workers Free. The operator defaults to the `free` resource profile: an 8 GB budget, 20,000 entry keys, and a cleanup batch of 16 per Cron run. Under protocol version 2 each input state of a task is a key, and so is each index list, so a namespace holds more keys than before. A namespace at a limit drops its least recently used entries, so a limit that is too small costs hits: raise `--entry-limit` or `--byte-limit` when `status` shows a namespace at one. A paid subscription is optional. Setup does not purchase or change a Workers subscription, and R2 must be enabled separately.
 
 Check deployed CPU and usage for your workload. Workers Free currently allows [10 ms of CPU per invocation](https://developers.cloudflare.com/workers/platform/limits/); maximum payloads are not yet validated against that allowance. Local CPU measurements are diagnostic, not Cloudflare billing measurements. Lower payload limits or select Workers Paid if your workload exceeds Free limits.
 
-For a deployment on Workers Paid, explicitly select `--profile paid` when you need the larger cleanup batch of 256 generations per Cron run or fetches that return up to 128 entries. This option does not upgrade the account or increase storage or retention. Keep `free` on a Workers Free account: a fetch of more than 40 entries passes the 50 subrequests a request gets there. Select those independently with `--byte-limit` and `--retention-days`. Retention can be 1–365 days. For example:
+For a deployment on Workers Paid, explicitly select `--profile paid` when you need the larger cleanup batch of 256 per Cron run. This option does not upgrade the account or increase storage or retention. Select those independently with `--byte-limit` and `--retention-days`. Retention is how long an entry stays after its last use, 1–365 days. For example:
 
 ```sh
 pnpm operator setup --name my-public-cache --namespace docs --repo owner/repository --origin https://cache.example.com --profile paid --retention-days 30 --byte-limit 30000000000
 ```
 
-Set GitHub Actions `id-token: write` only on the trusted publishing job. The token audience must equal the printed endpoint. No cache secret is needed in GitHub. A token with a customized `sub` can work because policy uses signed IDs, branch, visibility, and event claims. Tokens for fork repositories, tags, pushes to other branches, scheduled or manual runs, `pull_request_target`, or `workflow_run` are denied. A PR token stores under its pull request's partition, unless the namespace turned pull request uploads off.
+Set GitHub Actions `id-token: write` only on the trusted publishing job. The token audience must equal the printed endpoint. No cache secret is needed in GitHub. A token with a customized `sub` can work because policy uses signed IDs, ref, visibility, and event claims. A `push` to any branch of the repository stores. Tokens for fork repositories, tags, scheduled or manual runs, merge queue runs, `pull_request_target`, or `workflow_run` are denied. PR tokens are denied too, unless the namespace opts in to pull request uploads.
 
 ### Pull request uploads
 
-A namespace accepts uploads from `pull_request` runs of its repository. An operator turns them off with `pnpm operator policy --namespace docs --pull-requests off`, or passes `--pull-requests off` to the setup that creates the namespace. `--pull-requests on` turns them on again. The namespace accepts a `pull_request` token that passes the same audience, repository/owner ID, and visibility checks as a push and also has `ref` `refs/pull/<number>/merge`, `ref_type` `branch`, and a `head_ref`. The base branch doesn't matter, so a stacked pull request stores too. `pull_request_target`, `workflow_run`, tags, and workflows in fork repositories remain denied.
+`pull_request` tokens are denied by default. An operator opts a namespace in with `pnpm operator policy --namespace docs --pull-requests on`, or passes `--pull-requests on` to the setup that creates the namespace. `--pull-requests off` withdraws the opt-in. An opted-in namespace accepts a `pull_request` token that passes the same audience, repository/owner ID, and visibility checks as a push and also has `ref` `refs/pull/<number>/merge` and `ref_type` `branch`. The base branch doesn't matter, so a stacked pull request stores too. `pull_request_target`, `workflow_run`, tags, and workflows in fork repositories remain denied.
 
-A pull request's entries go to `shared:<head branch>`. A build of a protected branch reads `protected` and its merge queue's partition, so it never restores what unreviewed code stored. The readers of a `shared` partition are the runs that name it: the pull request's later runs, the pull requests stacked on it, and developer machines on those branches. They trust that branch's code as much as the repository does.
+The opt-in trusts every pull request's job with the whole namespace. `vp run` stores a pull request's results under keys that end in its head branch, and a default-branch build reads keys that end in the default branch, so an unmodified client never gives a default-branch build what a pull request stored. The server doesn't enforce that: keys are opaque to it, and a pull request's token stores under any key. Code from any same-repository PR, including Renovate dependency branches, runs before review. Keep the opt-in off for a repository that doesn't trust every branch's CI with the default branch's builds.
 
-Pull request entries count against the namespace's byte and entry limits. A namespace at its limit rejects every store that needs room, a protected branch's included: raise `--byte-limit` and `--entry-limit`, or turn pull request uploads off.
+Pull request entries count against the namespace's byte and entry limits. A full namespace drops its least recently used entries: the entries that default-branch runs keep reading stay, and pull request entries that nobody reads go first.
 
 Fork PR workflows run in the base repository, so their tokens carry its repository and owner IDs; the server cannot tell them from same-repository PRs. The policy depends on GitHub not granting `id-token: write` to fork PR workflows. GitHub grants write permissions to them only when the repository enables **Send write tokens to workflows from pull requests**, a setting [GitHub offers for private repositories only](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#enabling-workflows-for-forks-of-private-repositories). GitHub treats Dependabot PRs like fork PRs.
 
-### Protected branches and merge queues
-
-A push to the repository's default branch stores `protected` entries. `pnpm operator policy --namespace docs --protected-branches release/1.x,next` registers more branches, such as release branches, and replaces the earlier list. An empty value clears it. A namespace registers up to 16 branches besides the default one. The client must name the same branches in its config.
-
-A `merge_group` run stores under `queue:` and the commit it builds. Its `ref` must be a queue branch of a protected branch (`refs/heads/gh-readonly-queue/<branch>/<name>`), and its `sha` must be a full commit ID. The queue's commit isn't on the branch yet, so its entries reach `protected` when the push to that commit stores them again, [sharing their blobs](#shared-blobs).
-
 ## Limits and authorization
 
-| Resource                            | Default maximum    |
-| ----------------------------------- | ------------------ |
-| Each key                            | 16 KiB             |
-| Opaque value                        | 4 MiB              |
-| Store metadata                      | 5 MiB              |
-| Fetch request                       | 40 KiB             |
-| Blob                                | 64 MiB             |
-| Entire store request                | 72 MiB             |
-| Multipart headers per part          | 8 KiB              |
-| Multipart parts                     | 2                  |
-| R2 upload part                      | 5 MiB, sequential  |
-| Store request deadline              | 2 minutes          |
-| Metadata / blob lookup deadline     | 15 seconds         |
-| Upload lease                        | 15 minutes         |
-| Entries per key and partition       | 8, at most 16      |
-| Partitions read by a fetch          | 8                  |
-| Entries returned by a fetch         | 40 (`paid`: 128)   |
-| Protected branches per namespace    | The default + 16   |
-| Blob shared without a copy          | Up to 24 hours old |
-| Retired-entry/late-upload grace     | 10 minutes         |
-| Concurrent stores/reads per isolate | 2 / 32             |
-| Wait for a store/read slot          | 30 / 10 seconds    |
+| Resource                            | Default maximum          |
+| ----------------------------------- | ------------------------ |
+| Each key                            | 1 KiB                    |
+| Opaque value                        | 4 MiB                    |
+| Store metadata                      | 5 MiB                    |
+| Fetch request                       | 128 KiB                  |
+| Keys read by a fetch                | 64                       |
+| Values in a fetch response          | 8 MiB past the first key |
+| Entries in a fetch response         | 128                      |
+| Blob                                | 64 MiB                   |
+| Blob name                           | 128 characters           |
+| Entire store request                | 72 MiB                   |
+| Multipart headers per part          | 8 KiB                    |
+| Multipart parts                     | 2                        |
+| R2 upload part                      | 5 MiB, sequential        |
+| Store request deadline              | 2 minutes                |
+| Metadata / blob lookup deadline     | 15 seconds               |
+| Upload lease                        | 15 minutes               |
+| Entries per key                     | 8, at most 16            |
+| Dropped-object/late-upload grace    | 10 minutes               |
+| Concurrent stores/reads per isolate | 2 / 32                   |
+| Wait for a store/read slot          | 30 / 10 seconds          |
 
-The `LIMITS` Wrangler variable is a JSON object with optional keys `key`, `value`, `metadata`, `fetch`, `blob`, `store`, `headers`, and `deadlineMs`. It can lower the tested ceilings. Envelope limits must accommodate their field limits and framing. Raising ceilings requires code changes and new memory, CPU, and account-limit measurements. An HTTP request without `Content-Length` reserves the full store limit. Actual bytes replace that reservation only at publication; pending, retired, and deleting generations remain charged.
+The `LIMITS` Wrangler variable is a JSON object with optional keys `key`, `value`, `metadata`, `fetch`, `answer`, `blob`, `store`, `headers`, and `deadlineMs`. `answer` is the bytes of values in a fetch response. It can lower the tested ceilings. Envelope limits must accommodate their field limits and framing. Raising ceilings requires code changes and new memory, CPU, and account-limit measurements. An HTTP request without `Content-Length` reserves the full store limit. Actual bytes replace that reservation only at publication; a failed upload stays charged until cleanup removes it.
 
-GitHub authorization uses `jose`, `RS256`, the fixed issuer `https://token.actions.githubusercontent.com`, and its fixed HTTPS JWKS endpoint. The server checks exact string types for audience, repository/owner IDs, visibility, `ref`, ref type, and event, plus `head_ref` for a pull request and `sha` for a merge queue run. It requires integer `exp`, `nbf`, and `iat`, permits 30 seconds of skew for not-before/issued-at checks, accepts at most a 15-minute token lifetime, and never publishes after expiry. Token headers cannot supply signing-key URLs or embedded keys.
+GitHub authorization uses `jose`, `RS256`, the fixed issuer `https://token.actions.githubusercontent.com`, and its fixed HTTPS JWKS endpoint. The server checks exact string types for audience, repository/owner IDs, visibility, `ref`, ref type, and event. It requires integer `exp`, `nbf`, and `iat`, permits 30 seconds of skew for not-before/issued-at checks, accepts at most a 15-minute token lifetime, and never publishes after expiry. Token headers cannot supply signing-key URLs or embedded keys.
 
-Tokens are limited to 16 KiB. JWKS bodies are limited to 64 KiB, requests to five seconds, cached keys to ten minutes, and refresh attempts to one per 30 seconds per isolate, including failures. Requests that need keys while a refresh runs wait for it and share its result. Unknown key IDs cannot cause unlimited refreshes. Missing usable keys fail closed. A maintainer's policy change increments its version; publication checks that version, current scope/deployment state, token expiry, lease, bytes, and identity quotas inside the D1 transaction.
+Tokens are limited to 16 KiB. JWKS bodies are limited to 64 KiB, requests to five seconds, cached keys to ten minutes, and refresh attempts to one per 30 seconds per isolate, including failures. Requests that need keys while a refresh runs wait for it and share its result. Unknown key IDs cannot cause unlimited refreshes. Missing usable keys fail closed. A maintainer's policy change increments its version; publication checks that version, current scope/deployment state, token expiry, and lease inside the D1 transaction.
 
-Requests aren't rate limited. Reads do not write D1 counters or refresh retention.
+Requests aren't rate limited. A fetch that returns an entry counts as a use of it. The server records the use after the response, at most once a day per entry, and an entry expires its namespace's retention after its last use.
 
 ## Operations
 
@@ -159,7 +154,6 @@ pnpm operator bind --namespace another-project --repo owner/another-repository
 pnpm operator bind --namespace docs --repo owner/repository
 pnpm operator policy --namespace docs --writes off
 pnpm operator policy --namespace docs --pull-requests off
-pnpm operator policy --namespace docs --protected-branches release/1.x,next
 pnpm operator policy --namespace docs --enabled off
 pnpm operator policy --namespace docs --enabled on --writes on
 pnpm operator policy --namespace docs --retention-days 30 --byte-limit 30000000000
@@ -170,17 +164,19 @@ pnpm operator deployment --enabled off
 pnpm operator upgrade
 ```
 
-`bind` refreshes repository display data, owner ID, and default branch for an existing repository, or registers a new namespace. It never silently moves existing public data to a different repository. Per-scope and deployment byte/entry limits all apply; use `--byte-limit` and `--entry-limit` to change them explicitly. The entry limit counts keys, once for each partition that holds the key, not each key's entries. `--entries-per-key` sets how many entries a key keeps; a fetch reads up to that many values. Lowering a limit below current use blocks further publication until cleanup or an operator change restores capacity.
+`bind` refreshes repository display data and owner ID for an existing repository, or registers a new namespace. It never silently moves existing public data to a different repository. Per-scope and deployment byte/entry limits all apply; use `--byte-limit` and `--entry-limit` to change them explicitly. The entry limit counts keys, not each key's entries. `--entries-per-key` sets how many entries a key keeps; a fetch reads up to that many values per key. No store is refused for volume: a namespace at a limit drops its least recently used entries to admit it, and when the deployment's limit is reached, the namespace that holds the most gives up entries. Lowering a limit below current use drops entries at the next store. A store larger than a byte limit returns `413`.
 
-`status` reports policy, charged bytes, entry counts, generation states, cleanup eligibility, and actual D1 storage. It warns at 400 MB. Set provider alerts at 80% of request, CPU, R2 operation/storage, and D1 read/write/storage allowances. Monitor cleanup delay and pending bytes, and pause writes before a backlog reaches the storage ceiling. Public requests and other services in the same account can exhaust allowances even when this cache's byte budget is respected.
+`status` reports policy, charged bytes, key counts, the numbers of entries, blobs, uploads in flight and objects waiting for deletion, and actual D1 storage. It warns at 400 MB. Set provider alerts at 80% of request, CPU, R2 operation/storage, and D1 read/write/storage allowances. Monitor cleanup delay and pending bytes, and pause writes before a backlog reaches the storage ceiling. Public requests and other services in the same account can exhaust allowances even when this cache's byte budget is respected.
 
-Sampled structured logs include request ID, namespace, operation, the protocol version the client stated, exact/miss/error outcome, HTTP status, request/response sizes, duration, D1 rows/query latency/storage, and R2 operation attempts. Verified writes add signed repository ID, workflow ref, run ID/attempt, commit SHA, event name, a pull request's head branch, and the partition the store went to. They exclude tokens, keys, values, blobs, and database errors. `LOG_SAMPLE_RATE` defaults to `0.1` and applies to failures too. Provider transfer metrics account for disconnected downloads; logged response size describes the selected response. A server exact hit is distinct from a client-validated cache hit.
+Sampled structured logs include request ID, namespace, operation, the protocol version the client stated, hit/miss/error outcome, HTTP status, request/response sizes, duration, D1 rows/query latency/storage, and R2 operation attempts. Verified writes add signed repository ID, workflow ref, run ID/attempt, commit SHA, event name, ref, and a pull request's head branch. They exclude tokens, keys, values, blobs, and database errors. `LOG_SAMPLE_RATE` defaults to `0.1` and applies to failures too. Provider transfer metrics account for disconnected downloads; logged response size describes the selected response. A server hit is distinct from a client-validated cache hit.
 
 ### Cleanup and withdrawal
 
-Every five minutes Cron claims a bounded indexed set of eligible generations, aborts known multipart uploads, deletes immutable object names, then releases charges. Failed deletion is retried after ten minutes. Conditional claims and generation-specific foreign keys preserve a key's newer entries. A blob object that another entry still names stays, and that entry takes over its charge.
+Every five minutes Cron does three bounded jobs. It deletes entries that no fetch returned for their namespace's retention. It removes uploads that failed or stopped more than ten minutes after their lease, aborting known multipart uploads. And it deletes the R2 objects of dropped entries, replaced blobs and removed uploads once their ten-minute grace period has passed. A failed job is retried on the next run and doesn't stop the others.
 
-Each entry expires seven days after its store by default. A retired entry's blob ID keeps its bytes for ten minutes. Abandoned uploads get a late-operation grace period after their lease ends. R2 lifecycle rules abort unfinished multipart uploads after one day and expire objects after retention plus two days (9/32 days for 7/30-day retention). A retention high-water mark prevents later policy reductions from deleting older generations early. Lifecycle covers the crash window between multipart creation and recording its ID; it supplements D1 accounting.
+An entry leaves in one of three ways: it goes unused for the retention, seven days by default; its key gets more than `entries_per_key` entries; or its namespace needs room for a store. Each is one D1 transaction that releases the entry's charge, queues its value object for deletion, and drops its blob when no other entry names it. Object names are never reused, so a late delete can't remove a newer object.
+
+R2 lifecycle rules no longer delete cache objects by age, because an entry lives as long as runs read it. One rule aborts unfinished multipart uploads after one day, which covers the crash window between multipart creation and recording its ID. One rule per namespace deletes the objects under `<namespace>/` after one day: those are objects of earlier versions, whose records migration `0004` removed. Objects of this version live under `v2_/`.
 
 To withdraw and delete one namespace:
 
@@ -194,15 +190,15 @@ To delete all deployment data and resources:
 pnpm operator teardown --confirm my-public-cache
 ```
 
-Teardown first disables access and writes and schedules deletion. If generations remain, it exits with a message to check `status` and repeat after Cron drains them. It keeps Cron and accounting available until R2 accepts deletion of the empty bucket, then deletes D1 and the Worker. Lifecycle may need to finish orphan cleanup before the bucket is empty. These commands require the operator's Cloudflare credentials; no HTTP caller can administer the service.
+Teardown first disables access and writes and schedules deletion. If entries, uploads or objects waiting for deletion remain, it exits with a message to check `status` and repeat after Cron drains them. It keeps Cron and accounting available until R2 accepts deletion of the empty bucket, then deletes D1 and the Worker. Lifecycle may need to finish orphan cleanup before the bucket is empty. These commands require the operator's Cloudflare credentials; no HTTP caller can administer the service.
 
 Public data can include logs, source maps, and input metadata. Only publish results intended for public distribution. Making a GitHub repository private does not withdraw existing cache data; disable/purge its namespace. Disabling writes or changing policy stops pending publication at the D1 guard. Job cancellation alone does not revoke an already issued bearer token, and downloaded public copies cannot be recalled.
 
 ### Upgrade and recovery
 
-Keep the lockfile and compatibility date pinned. `upgrade` applies migrations before deploying the Worker. Migration `0004_partitions` moves a deployment to protocol version 2. It clears cache data and keeps policy rows, like `0003_entries_per_key` before it: entries stored earlier carry no record of their writer, so the server can't file them under a partition. The bucket's lifecycle rules delete the old objects. The migration also drops the association limits, so remove `--association-limit` from scripts that call the operator. It turns pull request uploads on in every namespace: after the upgrade, run `pnpm operator policy --namespace <namespace> --pull-requests off` for a namespace that should refuse them. Between the migration and the Worker deployment, a few seconds apart, the running Worker answers `503`, which clients treat as a miss. Back up `wrangler.operator.json` and the `scopes`/`deployment` policy rows separately from disposable cache data. `status` exports readable policy data. Before a migration that changes the schema contract, retain a compatible Worker bundle; do not roll back to code that predates a required schema change.
+Keep the lockfile and compatibility date pinned. `upgrade` applies migrations before deploying the Worker. Migration `0004_protocol_version_2` moves a deployment to protocol version 2. It clears cache data and keeps policy rows, like `0003_entries_per_key` before it: version 2 keys carry a new cache version, so no client would read the old entries. The bucket's lifecycle rules delete the old objects. The migration keeps each namespace's pull request setting. It drops the association limits and the registered branch, so remove `--association-limit` from scripts that call the operator. After the upgrade the server refuses version 1 clients: upgrade Vite+ in the repositories that use the cache. Between the migration and the Worker deployment, a few seconds apart, the running Worker answers `503`, which clients treat as a miss. Back up `wrangler.operator.json` and the `scopes`/`deployment` policy rows separately from disposable cache data. `status` exports readable policy data. Before a migration that changes the schema contract, retain a compatible Worker bundle; do not roll back to code that predates a required schema change.
 
-A D1 restore cannot restore deleted R2 objects. Missing live values return `503`; missing blobs return `404`. After partial recovery, create a new namespace and retire the old one, or reconcile the generation records and objects before enabling it. Do not restore stale policy over an intentional withdrawal.
+A D1 restore cannot restore deleted R2 objects. Missing live values return `503`; missing blobs return `404`. After partial recovery, create a new namespace and retire the old one, or reconcile the entry and blob records and objects before enabling it. Do not restore stale policy over an intentional withdrawal.
 
 ## Measurements and release checks
 
@@ -210,6 +206,6 @@ Run `pnpm benchmark` for isolated workerd profiling of cold/warm JWKS stores, 25
 
 The benchmark records wall time, V8 CPU samples, and heap/backing-store observations. Codec encode/decode CPU is measured separately in Node. Sampling is diagnostic, excludes some native runtime work, and is not Cloudflare's CPU billing metric. Post-operation heap readings are not peak isolate memory. Maximum-sized concurrent requests also pass the local runtime's memory checks, but production CPU, memory, R2/D1 latency, and usage still require a limited trial before a Free-plan release claim. Use [Cloudflare's CPU profiling tools](https://developers.cloudflare.com/workers/observability/dev-tools/cpu-usage/) and deployed request metrics for that gate.
 
-The tests cover protocol fixtures, every multipart split position, binary identity semantics, all write-policy claim classes, partition isolation and fetch order, shared and copied blobs, JWKS outages/cooldowns, no-blob/empty-blob behavior, atomic concurrent stores, failed publication guards, quota accounting, R2 failures, unknown-length cancellation, namespace withdrawal, and deletion retries. No platform is skipped. The Worker deployment template and operator commands are checked locally; actual resource provisioning requires an operator account.
+The tests cover protocol fixtures, every multipart split position, binary identity semantics, all write-policy claim classes, fetches of several keys and their budgets, named and shared blobs, the refusal of version 1 clients, JWKS outages/cooldowns, no-blob/empty-blob behavior, atomic concurrent stores, failed publication guards, expiry by disuse, eviction and its accounting, R2 failures, unknown-length cancellation, namespace withdrawal, and deletion retries. No platform is skipped. The Worker deployment template and operator commands are checked locally; actual resource provisioning requires an operator account.
 
 Implementation references: [D1 transactions](https://developers.cloudflare.com/d1/worker-api/d1-database/), [R2 Worker API](https://developers.cloudflare.com/r2/api/workers/workers-api-reference/), and [lifecycle rules](https://developers.cloudflare.com/r2/buckets/object-lifecycles/).

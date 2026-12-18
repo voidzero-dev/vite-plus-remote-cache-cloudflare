@@ -1,5 +1,5 @@
-import { HttpError, unavailable } from './errors.ts';
-import { GRACE_SECONDS, LEASE_SECONDS, SHARE_SECONDS } from './limits.ts';
+import { HttpError, tooLarge, unavailable } from './errors.ts';
+import { GARBAGE_BATCH, GRACE_SECONDS, LEASE_SECONDS, USE_SECONDS } from './limits.ts';
 import { measured, type Observations } from './observations.ts';
 
 export interface Scope {
@@ -7,48 +7,64 @@ export interface Scope {
   endpoint: string;
   repository_id: string;
   repository_owner_id: string;
-  // The default branch's ref. Pushes to it store `protected` entries.
-  branch: string;
-  // A JSON array of the refs of the other branches whose pushes do.
-  protected_branches: string;
   policy_version: number;
   writes_enabled: number;
-  // 1 when `pull_request` runs may also publish, each under its head branch's partition.
+  // 1 when `pull_request` runs may also store.
   pull_requests: number;
 }
-export interface Generation {
-  generation_id: string;
+// A store in flight, with the R2 objects it may write.
+export interface Upload {
+  upload_id: string;
   scope_id: string;
   value_object: string;
   blob_object: string;
-  blob_id: string | null;
-  value_size: number;
-  blob_size: number;
-  // The bytes the reservation charged.
-  charged_bytes: number;
-  // Set when `blob_object` is another generation's object, with the time its upload began.
-  shared_blob?: { uploaded_at: number };
 }
-// An entry of a fetch response, with the partition that holds it.
+// An entry of a fetch response.
 export interface Entry {
+  // The entry's key, in lowercase hex.
+  key: string;
+  seq: number;
   value_object: string;
   value_size: number;
-  blob_id: string | null;
-  partition: string;
-  seq: number;
+  blob: string | null;
+  // 1 when the entry's recorded use is old enough to record this one: see `recordUse`.
+  stale: number;
+  entries_per_key: number;
 }
-// A blob that a store can share, with whether its object is young enough to share as it is.
-export interface SharedBlob {
-  blob_object: string;
-  blob_size: number;
-  blob_uploaded_at: number;
-  shareable: number;
+// What a namespace and its deployment hold, against their limits.
+interface Usage {
+  policy_version: number;
+  writes: number;
+  entry_count: number;
+  entry_limit: number;
+  charged_bytes: number;
+  byte_limit: number;
+  deployment_entries: number;
+  deployment_entry_limit: number;
+  deployment_bytes: number;
+  deployment_byte_limit: number;
+  // The bytes that uploads in flight reserve, which no dropped entry frees.
+  upload_bytes: number;
+  deployment_upload_bytes: number;
+  // 1 when the namespace holds the blob the statement names.
+  blob_held: number;
 }
+
+// Objects of this version live under a prefix that no namespace's name can equal, apart from the
+// objects of earlier versions, which the bucket's lifecycle rules delete by namespace prefix.
+const OBJECT_PREFIX = 'v2_/';
+// How many times a store drops entries to make room before it gives up.
+const ROOM_ROUNDS = 8;
+// The least recently used entries one round looks at.
+const EVICTION_SCAN = 512;
 
 // Preserve empty and non-UTF-8 keys as BLOBs, without text or hash conversions.
 export function binary(bytes: Uint8Array): ArrayBuffer {
   return bytes.slice().buffer;
 }
+
+const placeholders = (count: number, first: number) =>
+  Array.from({ length: count }, (_, i) => `?${first + i}`).join(', ');
 
 export async function getScope(db: D1Database, id: string, stats?: Observations): Promise<Scope> {
   let scope: Scope | null;
@@ -69,29 +85,24 @@ export async function getScope(db: D1Database, id: string, stats?: Observations)
   return scope;
 }
 
+// The live entries of `keys`, newest first within a key. One statement reads every key in one
+// SQLite snapshot. An entry past its retention is gone, whether or not cleanup removed its row.
 export async function selectEntries(
   db: D1Database,
   scope: string,
-  key: Uint8Array,
-  partitions: string[],
+  keys: Uint8Array[],
   stats?: Observations,
 ): Promise<Entry[]> {
-  // One statement reads the key's newest live entries of each named partition in one SQLite
-  // snapshot. The caller puts the partitions in order.
   try {
     const { results } = await measured(
       db
-        .prepare(`
-      SELECT value_object, value_size, blob_id, partition, seq FROM (
-        SELECT g.value_object, g.value_size, g.blob_id, e.partition, e.seq,
-          row_number() OVER (PARTITION BY e.partition ORDER BY e.seq DESC) AS position
-        FROM entries e JOIN generations g ON g.generation_id = e.generation_id
-        JOIN scopes s ON s.scope_id = e.scope_id CROSS JOIN deployment d
-        WHERE e.scope_id = ?1 AND e.key = ?2 AND e.partition IN (SELECT value FROM json_each(?3))
-          AND g.state = 'ready' AND g.expires_at > unixepoch() AND s.enabled = 1 AND d.enabled = 1)
-      WHERE position <= (SELECT entries_per_key FROM scopes WHERE scope_id = ?1)
-      ORDER BY partition, seq DESC`)
-        .bind(scope, binary(key), JSON.stringify(partitions))
+        .prepare(`SELECT lower(hex(e.key)) AS key, e.seq, e.value_object, e.value_size, e.blob,
+        (e.used_at <= unixepoch() - min(?2, s.retention_seconds / 7)) AS stale, s.entries_per_key
+      FROM entries e JOIN scopes s ON s.scope_id = e.scope_id CROSS JOIN deployment d
+      WHERE e.scope_id = ?1 AND e.key IN (${placeholders(keys.length, 3)})
+        AND s.enabled = 1 AND d.enabled = 1 AND e.used_at > unixepoch() - s.retention_seconds
+      ORDER BY e.key, e.seq DESC`)
+        .bind(scope, USE_SECONDS, ...keys.map(binary))
         .all<Entry>(),
       stats,
     );
@@ -101,23 +112,45 @@ export async function selectEntries(
   }
 }
 
-// Several generations can carry one blob ID: an entry stored with the ID of a blob shares it. They
-// name one object, or copies of it, so any of them serves a download.
+// Record that a fetch returned `entries`, which name each entry as its `Entry.key`, a colon and
+// its `seq`. `keys` are their keys.
+// - Only an entry whose recorded use is a day old is written, so reads cost at most one write per
+//   entry and day. A namespace that keeps entries for less than a week records a use after a
+//   seventh of its retention, or no fetch could renew an entry before it expires.
+// - An entry of the same key that the fetch didn't return keeps its time. So does an entry that
+//   expired or was purged since the fetch read it, and every entry of a namespace that was disabled
+//   since: a late write must not bring them back.
+export async function recordUse(
+  db: D1Database,
+  scope: string,
+  keys: Uint8Array[],
+  entries: string[],
+): Promise<void> {
+  await db
+    .prepare(`UPDATE entries SET used_at = unixepoch()
+    WHERE scope_id = ?1 AND key IN (${placeholders(keys.length, 4)})
+      AND lower(hex(key)) || ':' || seq IN (SELECT value FROM json_each(?3))
+      AND EXISTS (SELECT 1 FROM scopes s, deployment d
+        WHERE s.scope_id = ?1 AND s.enabled = 1 AND d.enabled = 1
+          AND entries.used_at > unixepoch() - s.retention_seconds
+          AND entries.used_at <= unixepoch() - min(?2, s.retention_seconds / 7))`)
+    .bind(scope, USE_SECONDS, JSON.stringify(entries), ...keys.map(binary))
+    .run();
+}
+
 export async function selectBlob(
   db: D1Database,
   scope: string,
-  blob: string,
+  name: string,
   stats?: Observations,
-): Promise<Pick<Generation, 'blob_object' | 'blob_size'> | null> {
+): Promise<{ object: string; size: number } | null> {
   try {
     const { results } = await measured(
       db
-        .prepare(`SELECT g.blob_object, g.blob_size FROM generations g JOIN scopes s ON s.scope_id = g.scope_id CROSS JOIN deployment d
-      WHERE g.scope_id = ? AND g.blob_id = ? AND s.enabled = 1 AND d.enabled = 1
-        AND ((g.state = 'ready' AND g.expires_at > unixepoch()) OR (g.state = 'retired' AND g.gc_after > unixepoch()))
-      ORDER BY g.gc_after DESC LIMIT 1`)
-        .bind(scope, blob)
-        .all<Pick<Generation, 'blob_object' | 'blob_size'>>(),
+        .prepare(`SELECT b.object, b.size FROM blobs b JOIN scopes s ON s.scope_id = b.scope_id CROSS JOIN deployment d
+      WHERE b.scope_id = ? AND b.name = ? AND s.enabled = 1 AND d.enabled = 1`)
+        .bind(scope, name)
+        .all<{ object: string; size: number }>(),
       stats,
     );
     return results[0] ?? null;
@@ -126,181 +159,292 @@ export async function selectBlob(
   }
 }
 
-// The blob of a live entry, for a store that names its ID in place of an upload. Of the objects
-// that carry the ID, the youngest is the likeliest to be shareable as it is.
-export async function selectSharedBlob(
+const USAGE = `SELECT s.policy_version,
+    (s.enabled AND s.writes_enabled AND d.enabled AND d.writes_enabled) AS writes,
+    s.entry_count, s.entry_limit, s.charged_bytes, s.byte_limit,
+    (SELECT sum(entry_count) FROM scopes) AS deployment_entries, d.entry_limit AS deployment_entry_limit,
+    (SELECT sum(charged_bytes) FROM scopes) AS deployment_bytes, d.byte_limit AS deployment_byte_limit,
+    (SELECT coalesce(sum(charged_bytes), 0) FROM uploads WHERE scope_id = s.scope_id) AS upload_bytes,
+    (SELECT coalesce(sum(charged_bytes), 0) FROM uploads) AS deployment_upload_bytes,
+    EXISTS (SELECT 1 FROM blobs b WHERE b.scope_id = s.scope_id AND b.name = ?2) AS blob_held
+  FROM scopes s, deployment d WHERE s.scope_id = ?1`;
+
+// What must leave for `scope` to hold `bytes` more: how many bytes and how many entries at least,
+// and whose. Null when everything fits. A namespace past its own limits drops its own entries.
+// When the deployment as a whole is full, `scope` is null: the namespace that holds the most gives
+// up its least recently used entries.
+interface Room {
+  scope: string | null;
+  bytes: number;
+  entries: number;
+}
+// An entry that eviction leaves alone.
+interface Kept {
+  scope: string;
+  key: Uint8Array;
+  seq: number;
+}
+function overflow(scope: string, usage: Usage, bytes: number): Room | null {
+  const keys = usage.entry_count - usage.entry_limit;
+  const size = usage.charged_bytes + bytes - usage.byte_limit;
+  if (keys > 0 || size > 0) return { scope, bytes: Math.max(size, 0), entries: Math.max(keys, 0) };
+  const allSize = usage.deployment_bytes + bytes - usage.deployment_byte_limit;
+  if (allSize > 0) return { scope: null, bytes: allSize, entries: 0 };
+  const allKeys = usage.deployment_entries - usage.deployment_entry_limit;
+  if (allKeys > 0) return { scope: null, bytes: 0, entries: allKeys };
+  return null;
+}
+
+// The namespace that holds the most: bytes in entries and blobs, or keys. Uploads in flight don't
+// count, since dropping entries frees none of their bytes. Null when no namespace holds an entry.
+async function fullest(
+  db: D1Database,
+  bytes: boolean,
+  stats?: Observations,
+): Promise<string | null> {
+  const order = bytes
+    ? `s.charged_bytes - (SELECT coalesce(sum(u.charged_bytes), 0) FROM uploads u WHERE u.scope_id = s.scope_id)`
+    : `s.entry_count`;
+  const { results } = await measured(
+    db
+      .prepare(
+        `SELECT s.scope_id FROM scopes s WHERE s.entry_count > 0 ORDER BY ${order} DESC LIMIT 1`,
+      )
+      .all<{ scope_id: string }>(),
+    stats,
+  );
+  return results[0]?.scope_id ?? null;
+}
+
+// Make the room that `room` asks for. Returns how many entries it dropped.
+async function makeRoom(
+  db: D1Database,
+  room: Room,
+  stats?: Observations,
+  keep?: Kept,
+): Promise<number> {
+  const scope = room.scope ?? (await fullest(db, room.bytes > 0, stats));
+  return scope ? evict(db, scope, room.bytes, room.entries, stats, keep) : 0;
+}
+
+// Drop the least recently used entries of `scope`: enough to free `bytes`, and `entries` of them at
+// least. Returns how many it dropped. The `release_entry` trigger queues each value object for
+// deletion and drops a blob with the last entry that names it. A blob's size counts for every entry
+// that names it, so a round can free less than `bytes`: the caller checks and runs another.
+// `keep` is the entry a store just added. Stores within one second record the same time, so the
+// order alone could pick the new entry before an older one.
+async function evict(
   db: D1Database,
   scope: string,
-  blob: string,
+  bytes: number,
+  entries: number,
   stats?: Observations,
-): Promise<SharedBlob | null> {
-  try {
-    const { results } = await measured(
-      db
-        .prepare(`SELECT g.blob_object, g.blob_size, g.blob_uploaded_at,
-        (g.blob_uploaded_at + ?3 > unixepoch()) AS shareable
-      FROM generations g JOIN scopes s ON s.scope_id = g.scope_id CROSS JOIN deployment d
-      WHERE g.scope_id = ?1 AND g.blob_id = ?2 AND s.enabled = 1 AND d.enabled = 1
-        AND g.state = 'ready' AND g.expires_at > unixepoch()
-      ORDER BY g.blob_uploaded_at DESC LIMIT 1`)
-        .bind(scope, blob, SHARE_SECONDS)
-        .all<SharedBlob>(),
-      stats,
-    );
-    return results[0] ?? null;
-  } catch {
-    unavailable();
-  }
+  keep?: Kept,
+): Promise<number> {
+  const { results } = await measured(
+    db
+      .prepare(`DELETE FROM entries WHERE scope_id = ?1 AND (key, seq) IN (
+      SELECT key, seq FROM (
+        SELECT key, seq, row_number() OVER (ORDER BY used_at, key, seq) AS position,
+          coalesce(sum(frees) OVER (ORDER BY used_at, key, seq ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS freed
+        FROM (
+          SELECT e.key, e.seq, e.used_at, e.value_size + coalesce(b.size, 0) AS frees
+          FROM entries e LEFT JOIN blobs b ON b.scope_id = e.scope_id AND b.name = e.blob
+          WHERE e.scope_id = ?1 AND NOT (e.scope_id IS ?5 AND e.key IS ?6 AND e.seq IS ?7)
+          ORDER BY e.used_at LIMIT ?4))
+      WHERE freed < ?2 OR position <= ?3) RETURNING seq`)
+      .bind(
+        scope,
+        bytes,
+        entries,
+        EVICTION_SCAN,
+        keep?.scope ?? null,
+        keep ? binary(keep.key) : null,
+        keep?.seq ?? null,
+      )
+      .all(),
+    stats,
+  );
+  return results.length;
 }
 
+// Reserve `bytes` for a store, the length of its request. No store is refused for volume: when the
+// namespace or the deployment is full, the least recently used entries go to make room. A store
+// can still fail here when it alone is larger than a limit, or when uploads in flight hold the
+// room it needs: dropping entries wouldn't help then, so none is dropped.
 export async function reserve(
   db: D1Database,
   scope: Scope,
-  writer: { exp: number; partition: string },
+  writer: { exp: number },
   bytes: number,
   stats?: Observations,
-): Promise<Generation> {
+): Promise<Upload> {
   const id = crypto.randomUUID();
-  const prefix = `${scope.scope_id}/${id}`;
-  try {
-    await measured(
-      db
-        .prepare(`INSERT INTO generations
-      (generation_id, scope_id, partition, state, policy_version, token_exp, lease_until, gc_after, value_object, blob_object, charged_bytes)
-      VALUES (?, ?, ?, 'uploading', ?, ?, unixepoch() + ?, unixepoch() + ?, ?, ?, ?)`)
-        .bind(
-          id,
-          scope.scope_id,
-          writer.partition,
-          scope.policy_version,
-          writer.exp,
-          LEASE_SECONDS,
-          LEASE_SECONDS + GRACE_SECONDS,
-          `${prefix}/value`,
-          `${prefix}/blob`,
-          bytes,
-        )
-        .run(),
-      stats,
-    );
-  } catch {
-    unavailable();
-  }
-  return {
-    generation_id: id,
+  const upload = {
+    upload_id: id,
     scope_id: scope.scope_id,
-    value_object: `${prefix}/value`,
-    blob_object: `${prefix}/blob`,
-    blob_id: null,
-    value_size: 0,
-    blob_size: 0,
-    charged_bytes: bytes,
+    value_object: `${OBJECT_PREFIX}${scope.scope_id}/${id}/value`,
+    blob_object: `${OBJECT_PREFIX}${scope.scope_id}/${id}/blob`,
   };
-}
-
-// Raise an upload's reservation to `bytes`, within the namespace's and the deployment's budgets. A
-// store that copies a blob needs room the request's own length didn't reserve.
-export async function extend(
-  db: D1Database,
-  generation: Generation,
-  bytes: number,
-  stats?: Observations,
-): Promise<void> {
-  if (bytes <= generation.charged_bytes) return;
-  let result: D1Result;
-  try {
-    result = await measured(
-      db
-        .prepare(`UPDATE generations SET charged_bytes = ?1
-      WHERE generation_id = ?2 AND state = 'uploading' AND lease_until > unixepoch() AND EXISTS (
-        SELECT 1 FROM scopes s, deployment d WHERE s.scope_id = generations.scope_id
-          AND s.charged_bytes + ?1 - generations.charged_bytes <= s.byte_limit
-          AND d.charged_bytes + ?1 - generations.charged_bytes <= d.byte_limit
-      ) RETURNING generation_id`)
-        .bind(bytes, generation.generation_id)
-        .run(),
-      stats,
-    );
-  } catch {
-    unavailable();
+  for (let round = 0; ; round++) {
+    let room: Room | null;
+    try {
+      const [inserted, read] = await measured(
+        db.batch([
+          db
+            .prepare(`INSERT INTO uploads (upload_id, scope_id, policy_version, token_exp, lease_until, value_object, blob_object, charged_bytes)
+          SELECT ?1, s.scope_id, s.policy_version, ?3, unixepoch() + ?4, ?5, ?6, ?7 FROM scopes s, deployment d
+          WHERE s.scope_id = ?2 AND s.policy_version = ?8 AND ?3 > unixepoch()
+            AND s.enabled = 1 AND s.writes_enabled = 1 AND d.enabled = 1 AND d.writes_enabled = 1
+            AND s.charged_bytes + ?7 <= s.byte_limit
+            AND (SELECT sum(charged_bytes) FROM scopes) + ?7 <= d.byte_limit
+          RETURNING upload_id`)
+            .bind(
+              id,
+              scope.scope_id,
+              writer.exp,
+              LEASE_SECONDS,
+              upload.value_object,
+              upload.blob_object,
+              bytes,
+              scope.policy_version,
+            ),
+          db.prepare(USAGE).bind(scope.scope_id, null),
+        ]),
+        stats,
+      );
+      if (inserted!.results.length === 1) return upload;
+      const usage = read!.results[0] as Usage | undefined;
+      // The policy changed after the request read it, or the token expired meanwhile.
+      if (!usage || !usage.writes || usage.policy_version !== scope.policy_version) unavailable();
+      if (bytes > usage.byte_limit || bytes > usage.deployment_byte_limit) tooLarge();
+      // Uploads in flight keep their bytes whatever is dropped. When they leave too little room in
+      // the namespace or in the deployment, no entry is dropped for a store that fails anyway.
+      if (
+        usage.upload_bytes + bytes > usage.byte_limit ||
+        usage.deployment_upload_bytes + bytes > usage.deployment_byte_limit
+      )
+        throw new HttpError(503, 'capacity');
+      room = overflow(scope.scope_id, usage, bytes);
+      if (!room) unavailable();
+      if (round === ROOM_ROUNDS || !(await makeRoom(db, room, stats)))
+        throw new HttpError(503, 'capacity');
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      unavailable();
+    }
   }
-  if (result.results.length !== 1) unavailable();
-  generation.charged_bytes = bytes;
 }
 
 export async function recordMultipart(
   db: D1Database,
-  generation: Generation,
-  uploadId: string,
+  upload: Upload,
+  multipartId: string,
   stats?: Observations,
 ): Promise<void> {
   const result = await measured(
     db
       .prepare(
-        `UPDATE generations SET upload_id = ? WHERE generation_id = ? AND state = 'uploading' AND lease_until > unixepoch()`,
+        `UPDATE uploads SET multipart_id = ? WHERE upload_id = ? AND state = 'uploading' AND lease_until > unixepoch()`,
       )
-      .bind(uploadId, generation.generation_id)
+      .bind(multipartId, upload.upload_id)
       .run(),
     stats,
   );
   if (result.meta.changes !== 1) unavailable();
 }
 
+// Add the upload's entry to its key, in one transaction: a zero-row guard changes nothing.
+// - `blobSize` is the size of the bytes the store sent for `blob`. They take the name, and the
+//   `replace_blob` trigger queues the object the name held before.
+// - Without bytes, the entry names a blob the namespace holds. The check and the entry share the
+//   transaction, so a blob that is leaving gains no entry.
+// - The key keeps its `entries_per_key` most recently used entries. The new one is among them.
+// Afterwards the namespace's least recently used entries go until it fits its limits again.
 export async function publish(
   db: D1Database,
-  generation: Generation,
-  key: Uint8Array,
+  upload: Upload,
+  entry: { key: Uint8Array; valueSize: number; blob: string | null; blobSize: number | null },
   stats?: Observations,
 ): Promise<void> {
-  // A generation that shares another's object doesn't pay for it. The object's upload time comes
-  // from the generation it shares with, and one of those must still be live: once none is, cleanup
-  // deletes the object.
-  const shared = generation.shared_blob;
-  const actual = generation.value_size + (shared ? 0 : generation.blob_size);
+  const key = binary(entry.key);
+  const published = `EXISTS (SELECT 1 FROM uploads WHERE upload_id = ?1 AND state = 'published')`;
+  const statements = [
+    db
+      .prepare(`UPDATE uploads SET state = 'published'
+      WHERE upload_id = ?1 AND state = 'uploading' AND lease_until > unixepoch() AND token_exp > unixepoch()
+        AND EXISTS (
+          SELECT 1 FROM scopes s, deployment d WHERE s.scope_id = uploads.scope_id
+            AND s.policy_version = uploads.policy_version AND s.enabled = 1 AND s.writes_enabled = 1
+            AND d.enabled = 1 AND d.writes_enabled = 1)
+        AND (?2 IS NULL OR ?3 IS NOT NULL OR EXISTS (
+          SELECT 1 FROM blobs b WHERE b.scope_id = uploads.scope_id AND b.name = ?2))
+      RETURNING upload_id`)
+      .bind(upload.upload_id, entry.blob, entry.blobSize),
+    ...(entry.blobSize === null
+      ? []
+      : [
+          db
+            .prepare(`INSERT INTO blobs (scope_id, name, object, size)
+        SELECT scope_id, ?2, blob_object, ?3 FROM uploads WHERE upload_id = ?1 AND state = 'published'
+        ON CONFLICT (scope_id, name) DO UPDATE SET object = excluded.object, size = excluded.size`)
+            .bind(upload.upload_id, entry.blob, entry.blobSize),
+        ]),
+    db
+      .prepare(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
+      SELECT u.scope_id, ?2,
+        (SELECT coalesce(max(seq), 0) + 1 FROM entries e WHERE e.scope_id = u.scope_id AND e.key = ?2),
+        u.value_object, ?3, ?4, unixepoch()
+      FROM uploads u WHERE u.upload_id = ?1 AND u.state = 'published' RETURNING seq`)
+      .bind(upload.upload_id, key, entry.valueSize, entry.blob),
+    db
+      .prepare(`DELETE FROM entries WHERE scope_id = ?2 AND key = ?3 AND ${published} AND seq IN (
+        SELECT seq FROM entries WHERE scope_id = ?2 AND key = ?3 ORDER BY used_at DESC, seq DESC
+        LIMIT -1 OFFSET (SELECT entries_per_key FROM scopes WHERE scope_id = ?2))`)
+      .bind(upload.upload_id, upload.scope_id, key),
+    db
+      .prepare(`DELETE FROM uploads WHERE upload_id = ?1 AND state = 'published'`)
+      .bind(upload.upload_id),
+    db.prepare(USAGE).bind(upload.scope_id, entry.blob),
+  ];
   let results: D1Result[];
   try {
-    results = await measured(
-      db.batch([
-        db
-          .prepare(`UPDATE generations SET state = 'ready', key = ?1, blob_id = ?2, blob_object = ?3,
-      blob_uploaded_at = (CASE WHEN ?2 IS NULL THEN NULL ELSE coalesce(?4, created_at) END),
-      value_size = ?5, blob_size = ?6, charged_bytes = ?7, upload_id = NULL,
-      expires_at = unixepoch() + (SELECT retention_seconds FROM scopes WHERE scope_id = generations.scope_id),
-      gc_after = unixepoch() + (SELECT retention_seconds FROM scopes WHERE scope_id = generations.scope_id)
-      WHERE generation_id = ?8 AND state = 'uploading' AND lease_until > unixepoch() AND token_exp > unixepoch()
-        AND charged_bytes >= ?7 AND EXISTS (
-          SELECT 1 FROM scopes s, deployment d WHERE s.scope_id = generations.scope_id
-            AND s.policy_version = generations.policy_version AND s.enabled = 1 AND s.writes_enabled = 1
-            AND d.enabled = 1 AND d.writes_enabled = 1 AND s.charged_bytes <= s.byte_limit AND d.charged_bytes <= d.byte_limit
-        ) AND (?4 IS NULL OR EXISTS (
-          SELECT 1 FROM generations source WHERE source.scope_id = generations.scope_id
-            AND source.blob_object = ?3 AND source.state = 'ready' AND source.expires_at > unixepoch()
-        )) RETURNING generation_id`)
-          .bind(
-            binary(key),
-            generation.blob_id,
-            generation.blob_object,
-            shared?.uploaded_at ?? null,
-            generation.value_size,
-            generation.blob_size,
-            actual,
-            generation.generation_id,
-          ),
-      ]),
-      stats,
-    );
+    results = await measured(db.batch(statements), stats);
   } catch {
     unavailable();
   }
-  if (results[0]?.results.length !== 1) throw new HttpError(503, 'publication_guard');
+  let usage = results.at(-1)!.results[0] as Usage | undefined;
+  if (results[0]!.results.length !== 1) {
+    if (entry.blob !== null && entry.blobSize === null && usage && !usage.blob_held)
+      throw new HttpError(404, 'blob_missing');
+    throw new HttpError(503, 'publication_guard');
+  }
+  // The entry is stored. Making room for it is best effort: the next store tries again. The new
+  // entry stays whatever the others' recorded times are.
+  const added = results[entry.blobSize === null ? 1 : 2]!.results[0] as { seq: number };
+  const keep = { scope: upload.scope_id, key: entry.key, seq: added.seq };
+  try {
+    for (let round = 0; usage && round < ROOM_ROUNDS; round++) {
+      const room = overflow(upload.scope_id, usage, 0);
+      if (!room || !(await makeRoom(db, room, stats, keep))) break;
+      const read = await measured(
+        db.prepare(USAGE).bind(upload.scope_id, null).all<Usage>(),
+        stats,
+      );
+      usage = read.results[0];
+    }
+  } catch {
+    console.warn(JSON.stringify({ operation: 'store', error: 'eviction_failed' }));
+  }
 }
 
 export async function abandon(db: D1Database, id: string): Promise<void> {
-  // Keep charges during the grace period for R2 operations that finish late.
+  // The upload keeps its charge during the grace period, for R2 operations that finish late.
   await db
-    .prepare(`UPDATE generations SET lease_until = min(lease_until, unixepoch()), gc_after = min(gc_after, unixepoch() + ?)
-    WHERE generation_id = ? AND state = 'uploading'`)
-    .bind(GRACE_SECONDS, id)
+    .prepare(
+      `UPDATE uploads SET lease_until = min(lease_until, unixepoch()) WHERE upload_id = ? AND state = 'uploading'`,
+    )
+    .bind(id)
     .run();
 }
 
@@ -310,84 +454,88 @@ function uploadGone(error: unknown): boolean {
   return error instanceof Error && error.message.endsWith('(10024)');
 }
 
-export async function cleanup(env: Env): Promise<void> {
+// Cron's three jobs. Each is safe to repeat and to run twice at once: an R2 delete of an object
+// that is gone succeeds, and every row is removed after its objects.
+export async function cleanup(
+  env: Pick<Env, 'INDEX' | 'ARTIFACTS' | 'GC_BATCH_SIZE'>,
+): Promise<void> {
   const limit = Number(env.GC_BATCH_SIZE);
   if (!Number.isInteger(limit) || limit < 1 || limit > 256)
     throw new Error('Invalid GC batch size');
-  const claim = crypto.randomUUID();
-  const claimed =
-    await env.INDEX.prepare(`UPDATE generations SET state = 'deleting', gc_claim = ?, gc_after = unixepoch() + 600
-    WHERE generation_id IN (SELECT generation_id FROM generations WHERE gc_after <= unixepoch() ORDER BY gc_after LIMIT ?)
-    RETURNING generation_id, value_object, blob_object, blob_id, upload_id`)
-      .bind(claim, limit)
-      .all<{
-        generation_id: string;
-        value_object: string;
-        blob_object: string;
-        blob_id: string | null;
-        upload_id: string | null;
-      }>();
-  let deleted = 0;
-  for (const generation of claimed.results) {
-    try {
-      // A recorded upload may already be complete, aborted, or gone: R2 doesn't check that a
-      // resumed upload still exists. Only an error that confirms this lets deletion go on. Any
-      // other failure keeps the generation, its charge, and its upload ID for the next retry.
-      if (generation.upload_id)
-        await env.ARTIFACTS.resumeMultipartUpload(generation.blob_object, generation.upload_id)
-          .abort()
-          .catch((error: unknown) => {
-            if (!uploadGone(error)) throw error;
-          });
-      // A generation costs at most three subrequests: the abort or the hand-over, the object
-      // delete, and the row delete. With the claim, a batch of 16 makes 49 of the 50 that Workers
-      // Free allows. D1 counts a batch as one query.
-      const objects = [generation.value_object];
-      if (!(await handOver(env.INDEX, generation))) objects.push(generation.blob_object);
-      await env.ARTIFACTS.delete(objects);
-      // FK deletion only removes entries still selecting this generation.
-      await env.INDEX.prepare(
-        `DELETE FROM generations WHERE generation_id = ? AND state = 'deleting' AND gc_claim = ?`,
-      )
-        .bind(generation.generation_id, claim)
-        .run();
-      deleted++;
-    } catch {
-      console.warn(
-        JSON.stringify({
-          operation: 'cleanup',
-          error: 'deletion_failed',
-          generation: generation.generation_id,
-        }),
-      );
-    }
-  }
-  console.log(JSON.stringify({ operation: 'cleanup', claimed: claimed.results.length, deleted }));
-}
+  const summary = { operation: 'cleanup', expired: 0, uploads: 0, objects: 0 };
+  const failed = (step: string) =>
+    console.warn(JSON.stringify({ operation: 'cleanup', error: `${step}_failed` }));
 
-// Whether another published generation still names the claimed generation's blob object. That one
-// then takes over the object's charge, and the object stays. A store can add a generation to an
-// object only while a live one names it, and a claimed generation is no longer live, so an object
-// that no published generation names stays that way and can be deleted.
-async function handOver(
-  db: D1Database,
-  generation: { generation_id: string; blob_object: string; blob_id: string | null },
-): Promise<boolean> {
-  // Only a published blob has an ID, and only a blob with an ID can be shared.
-  if (generation.blob_id === null) return false;
-  const others = `SELECT generation_id FROM generations
-    WHERE blob_object = ?2 AND generation_id != ?1 AND state IN ('ready', 'retired')`;
-  const [heir] = await db.batch([
-    db
-      .prepare(`UPDATE generations SET charged_bytes = charged_bytes +
-        (SELECT charged_bytes - value_size FROM generations WHERE generation_id = ?1)
-      WHERE generation_id = (${others} ORDER BY gc_after DESC LIMIT 1) RETURNING generation_id`)
-      .bind(generation.generation_id, generation.blob_object),
-    db
-      .prepare(
-        `UPDATE generations SET charged_bytes = value_size WHERE generation_id = ?1 AND EXISTS (${others})`,
+  // Entries that no fetch returned for the namespace's retention. The batch bounds the rows one run
+  // writes.
+  try {
+    const expired = await env.INDEX.prepare(`DELETE FROM entries WHERE (scope_id, key, seq) IN (
+      SELECT e.scope_id, e.key, e.seq FROM scopes s JOIN entries e ON e.scope_id = s.scope_id
+      WHERE e.used_at <= unixepoch() - s.retention_seconds LIMIT ?) RETURNING seq`)
+      .bind(limit)
+      .all();
+    summary.expired = expired.results.length;
+  } catch {
+    failed('expiry');
+  }
+
+  // Stores that failed or stopped before publication. Each left up to two objects and a multipart
+  // upload. A recorded multipart upload may already be complete, aborted, or gone: only an error
+  // that confirms this lets deletion go on. Any other failure keeps the upload, its charge and its
+  // multipart ID for the next run.
+  try {
+    const abandoned =
+      await env.INDEX.prepare(`SELECT upload_id, value_object, blob_object, multipart_id FROM uploads
+      WHERE state = 'uploading' AND lease_until <= unixepoch() - ?1 LIMIT ?2`)
+        .bind(GRACE_SECONDS, limit)
+        .all<Upload & { multipart_id: string | null }>();
+    const removable: Upload[] = [];
+    for (const upload of abandoned.results) {
+      try {
+        if (upload.multipart_id)
+          await env.ARTIFACTS.resumeMultipartUpload(upload.blob_object, upload.multipart_id)
+            .abort()
+            .catch((error: unknown) => {
+              if (!uploadGone(error)) throw error;
+            });
+        removable.push(upload);
+      } catch {
+        failed('abort');
+      }
+    }
+    if (removable.length) {
+      await env.ARTIFACTS.delete(
+        removable.flatMap((upload) => [upload.value_object, upload.blob_object]),
+      );
+      await env.INDEX.prepare(`DELETE FROM uploads WHERE state = 'uploading' AND lease_until <= unixepoch() - ?1
+        AND upload_id IN (SELECT value FROM json_each(?2))`)
+        .bind(GRACE_SECONDS, JSON.stringify(removable.map((upload) => upload.upload_id)))
+        .run();
+      summary.uploads = removable.length;
+    }
+  } catch {
+    failed('uploads');
+  }
+
+  // Objects whose records are gone, past their grace period.
+  try {
+    const due = await env.INDEX.prepare(
+      `SELECT object FROM garbage WHERE delete_after <= unixepoch() ORDER BY delete_after LIMIT ?`,
+    )
+      .bind(GARBAGE_BATCH)
+      .all<{ object: string }>();
+    if (due.results.length) {
+      const objects = due.results.map((row) => row.object);
+      await env.ARTIFACTS.delete(objects);
+      await env.INDEX.prepare(
+        `DELETE FROM garbage WHERE delete_after <= unixepoch() AND object IN (SELECT value FROM json_each(?))`,
       )
-      .bind(generation.generation_id, generation.blob_object),
-  ]);
-  return heir!.results.length > 0;
+        .bind(JSON.stringify(objects))
+        .run();
+      summary.objects = objects.length;
+    }
+  } catch {
+    failed('objects');
+  }
+  console.log(JSON.stringify(summary));
 }
