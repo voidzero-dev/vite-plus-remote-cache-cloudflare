@@ -82,7 +82,7 @@ export function cloudflareAdmin(config: Config): Admin {
   if (!account || !/^[a-f0-9]{32}$/.test(account) || !token)
     throw new Error('Cloudflare staging credentials are required');
   const bucket = config.r2_buckets[0]!.bucket_name;
-  // This is the authenticated object API used by the pinned Wrangler CLI.
+  // This is the authenticated object API behind `cf r2 objects`.
   // Binary responses cannot pass through the operator's JSON API adapter.
   async function object(key: string, method: string, value?: Uint8Array) {
     if (!/^v2_\/(e2e|other|manual)\/[a-f0-9-]{36}\/(value|blob)$/.test(key))

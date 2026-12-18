@@ -1,9 +1,9 @@
 import { readdir, readFile } from 'node:fs/promises';
 import { fileURLToPath, URL } from 'node:url';
-import { build } from 'esbuild';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { encode, decode } from 'cborg';
+import { build } from 'vite-plus/pack';
 import { ISSUER, JWKS_URL } from '../src/auth.ts';
 
 export const endpoint = 'https://cache.example.com/projects/test';
@@ -48,24 +48,30 @@ export async function harness(
 ) {
   const pair = await generateKeyPair('RS256', { extractable: true });
   const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'test-key', alg: 'RS256', use: 'sig' };
-  const bundle = await build({
-    entryPoints: [fileURLToPath(new URL('../src/index.ts', import.meta.url))],
-    bundle: true,
+  const { bundles } = await build({
+    entry: [fileURLToPath(new URL('../src/index.ts', import.meta.url))],
+    config: false,
+    // Keep the bundle in memory. Without `clean: false` the build still empties `dist`.
     write: false,
+    clean: false,
+    dts: false,
     format: 'esm',
     platform: 'neutral',
     target: 'es2022',
-    external: ['node:*', 'cloudflare:*'],
+    logLevel: 'warn',
+    deps: { neverBundle: [/^node:/, /^cloudflare:/], alwaysBundle: [/.*/] },
   });
+  const worker = bundles[0]?.chunks.find((chunk) => chunk.type === 'chunk' && chunk.isEntry);
+  if (worker?.type !== 'chunk') throw new Error('The Worker bundle has no entry chunk');
   let jwksRequests = 0;
   const mf = new Miniflare(
     convertV4MiniflareOptions({
-      // Tests must not discover or restart other local Wrangler/Miniflare sessions.
+      // Tests must not discover or restart other local dev sessions.
       unsafeDevRegistryPath: '',
       unsafeRegisterWorker: false,
       ...(options.inspector ? { inspectorPort: 0 } : {}),
       modules: true,
-      script: bundle.outputFiles[0]!.text,
+      script: worker.code,
       compatibilityDate: '2026-09-11',
       compatibilityFlags: ['nodejs_compat'],
       d1Databases: ['INDEX'],
@@ -92,7 +98,7 @@ export async function harness(
   try {
     const db = await mf.getD1Database('INDEX');
     const bucket = await mf.getR2Bucket('ARTIFACTS');
-    // Apply every migration in order, like `wrangler d1 migrations apply`. Preserve complete
+    // Apply every migration in order, like `cf d1 migrations apply`. Preserve complete
     // trigger bodies. Each prepared statement is a real D1 migration statement.
     const migrations = new URL('../migrations/', import.meta.url);
     const files: { name: string; statements: string[] }[] = [];

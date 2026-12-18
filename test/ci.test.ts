@@ -84,7 +84,7 @@ test('CI deployments set up every namespace before one Worker deployment and pre
         visibility: 'public',
       };
     },
-    async wrangler(args) {
+    async cf(args) {
       log.push(args.slice(0, 2).join(' '));
       if (args[1] === 'migrations' && !migrated) {
         await h.migrate();
@@ -127,7 +127,7 @@ test('CI deployments set up every namespace before one Worker deployment and pre
   const deploys = () => log.filter((entry) => entry === 'prepare' || entry.startsWith('deploy'));
   try {
     const result = await run();
-    assert.deepEqual(deploys(), ['prepare', 'deploy --config']);
+    assert.deepEqual(deploys(), ['prepare', 'deploy --mode']);
     assert.deepEqual(waits, []);
     assert.equal(config!.vars['DEPLOYMENT_ID'], deployment);
     assert.deepEqual(JSON.parse(config!.vars['NAMESPACES']!).sort(), ['one', 'two']);
@@ -156,7 +156,7 @@ test('CI deployments set up every namespace before one Worker deployment and pre
     config = undefined;
     log.length = 0;
     const retry = await run();
-    assert.deepEqual(deploys(), ['prepare', 'deploy --config']);
+    assert.deepEqual(deploys(), ['prepare', 'deploy --mode']);
     assert.equal(retry.endpoints[1]!.enabled, false);
 
     log.length = 0;
@@ -286,7 +286,7 @@ async function productionDatabase() {
       ];
     },
     github: unexpected,
-    wrangler: unexpected,
+    cf: unexpected,
     readConfig: unexpected,
     writeConfig: unexpected,
     lifecycle: unexpected,

@@ -13,8 +13,8 @@ import { bytes, harness } from './helpers.ts';
 type Harness = Awaited<ReturnType<typeof harness>>;
 
 // An operator of a deployed cache. Its D1 queries run against the harness database, and `api`
-// answers its other Cloudflare API requests. It records what it prints and the Wrangler commands
-// it runs.
+// answers its other Cloudflare API requests. It records what it prints and the `cf` commands it
+// runs.
 async function deployedOperator(h: Harness, api: (path: string) => unknown = () => ({})) {
   const config = await readTemplate();
   const printed: string[] = [];
@@ -39,7 +39,7 @@ async function deployedOperator(h: Harness, api: (path: string) => unknown = () 
     },
     writeConfig: unexpected,
     lifecycle: unexpected,
-    async wrangler(args) {
+    async cf(args) {
       commands.push(args.slice(0, 2).join(' '));
     },
     print: (message) => printed.push(message),
@@ -99,7 +99,7 @@ test('operator setup validates before writes and preserves withdrawal on retries
         visibility: 'public',
       };
     },
-    async wrangler(args) {
+    async cf(args) {
       writes.push(args.join(' '));
       commands.push(args);
       if (failDeploy && args[0] === 'deploy') throw new Error('Deployment failed');
@@ -239,8 +239,8 @@ test('operator upgrade applies migrations before deploying', async () => {
     async writeConfig() {
       steps.push('write');
     },
-    async wrangler(args) {
-      steps.push(args.slice(0, 2).join(' '));
+    async cf(args) {
+      steps.push(args.join(' '));
     },
     async lifecycle(_bucket, rules) {
       steps.push('lifecycle');
@@ -249,7 +249,11 @@ test('operator upgrade applies migrations before deploying', async () => {
     print() {},
   };
   await runOperator(['upgrade'], io);
-  assert.deepEqual(steps, ['d1 migrations', 'lifecycle', 'deploy --config']);
+  assert.deepEqual(steps, [
+    `d1 migrations apply ${config.d1_databases[0]!.database_id} --dir migrations`,
+    'lifecycle',
+    'deploy --mode operator --force',
+  ]);
   // The rules delete the objects of the version that the migration replaced.
   assert.deepEqual(installed, lifecycleRules(['docs']));
 });
@@ -334,7 +338,7 @@ test('operator setup creates resources and initializes an empty database', async
     async writeConfig(value) {
       config = structuredClone(value);
     },
-    async wrangler(args) {
+    async cf(args) {
       if (args[0] === 'd1' && args[1] === 'create') database = true;
       if (args[0] === 'r2' && args[2] === 'create') bucket = true;
       if (args[1] === 'migrations') await h.migrate();
@@ -407,7 +411,7 @@ test('teardown resumes after partial resource deletion', async () => {
       throw new Error('Unexpected lifecycle write');
     },
     print() {},
-    async wrangler(args) {
+    async cf(args) {
       if (args[0] === 'r2') {
         bucket = false;
         deleted.push('bucket');
@@ -598,7 +602,7 @@ test('teardown withdraws every namespace and keeps the bucket until Cron removed
     assert.deepEqual(await remaining(), { entries: 0, uploads: 0, garbage: 0 });
     assert.equal((await h.bucket.list()).objects.length, 0);
     await runOperator(args, io);
-    assert.deepEqual(commands, ['r2 bucket', 'd1 delete', 'delete --config']);
+    assert.deepEqual(commands, ['r2 buckets', 'd1 delete', 'workers delete']);
   } finally {
     await h.close();
   }

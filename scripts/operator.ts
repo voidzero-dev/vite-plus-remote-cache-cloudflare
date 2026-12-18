@@ -1,7 +1,6 @@
 import { spawn } from 'node:child_process';
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
-import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { parseArgs } from 'node:util';
@@ -11,6 +10,15 @@ import { readJson } from './http.ts';
 const root = fileURLToPath(new URL('../', import.meta.url));
 const configPath = join(root, 'wrangler.operator.json');
 const require = createRequire(import.meta.url);
+// `--mode operator` makes cloudflare.config.ts read wrangler.operator.json. `--force` keeps the
+// `wrangler deploy` behavior: without it a non-interactive `cf deploy` stops when the Worker was
+// last changed in the dashboard or through the API.
+export const deployCommand = ['deploy', '--mode', 'operator', '--force'];
+// `cf` addresses D1 by database ID and applies migrations to the remote database by default.
+const migrateCommand = (config: Config) => {
+  const database = config.d1_databases[0]!;
+  return ['d1', 'migrations', 'apply', database.database_id, '--dir', database.migrations_dir];
+};
 
 export async function readTemplate(): Promise<Config> {
   const errors: ParseError[] = [];
@@ -24,7 +32,7 @@ export async function readTemplate(): Promise<Config> {
 export interface OperatorIO {
   api(path: string, method?: string, body?: unknown): Promise<unknown>;
   github(repository: string): Promise<unknown>;
-  wrangler(args: string[]): Promise<void>;
+  cf(args: string[]): Promise<void>;
   readConfig(): Promise<Config>;
   writeConfig(config: Config): Promise<void>;
   lifecycle(bucket: string, rules: unknown): Promise<void>;
@@ -187,15 +195,7 @@ async function ensurePrivateBucket(io: OperatorIO, name: string, create = true):
       throw new Error('Use an R2 Standard bucket');
   } catch (error) {
     if (!create || !(error instanceof ApiError) || error.status !== 404) throw error;
-    await io.wrangler([
-      'r2',
-      'bucket',
-      'create',
-      name,
-      '--storage-class',
-      'Standard',
-      '--no-update-config',
-    ]);
+    await io.cf(['r2', 'buckets', 'create', '--name', name, '--storage-class', 'Standard']);
   }
   // Refuse to adopt a bucket with public custom domains, then disable r2.dev.
   const domains = object(await io.api(`/r2/buckets/${name}/domains/custom`));
@@ -283,7 +283,7 @@ export async function runOperator(
       ? object(await io.api(`/d1/database/${resources.database.database_id}`))
       : await findDatabase(io, name);
     if (!db) {
-      await io.wrangler(['d1', 'create', name, '--no-update-config']);
+      await io.cf(['d1', 'create', '--name', name]);
       db = await findDatabase(io, name);
     }
     if (!db) throw new Error('D1 creation did not return the database');
@@ -320,7 +320,7 @@ export async function runOperator(
     if (!config.workers_dev) config.routes = [{ pattern: origin.hostname, custom_domain: true }];
     config.vars['GC_BATCH_SIZE'] = profile === 'free' ? '16' : '256';
     await io.writeConfig(config);
-    await io.wrangler(['d1', 'migrations', 'apply', 'INDEX', '--remote', '--config', configPath]);
+    await io.cf(migrateCommand(config));
     // Repeated setup only creates a missing policy; it never re-enables a withdrawn scope.
     await query(
       io,
@@ -350,15 +350,15 @@ export async function runOperator(
     config.vars['NAMESPACES'] = JSON.stringify(scopes.map((row) => text(row['scope_id'])));
     await io.writeConfig(config);
     await updateLifecycle(io, config);
-    await io.wrangler(['deploy', '--config', configPath]);
+    await io.cf(deployCommand);
     io.print(text(scopes.find((row) => row['scope_id'] === namespace)?.['endpoint']));
     return;
   }
   const config = await io.readConfig();
   if (command === 'upgrade') {
-    await io.wrangler(['d1', 'migrations', 'apply', 'INDEX', '--remote', '--config', configPath]);
+    await io.cf(migrateCommand(config));
     await updateLifecycle(io, config);
-    await io.wrangler(['deploy', '--config', configPath]);
+    await io.cf(deployCommand);
     return;
   }
   if (command === 'status') {
@@ -431,9 +431,9 @@ export async function runOperator(
     }
     // R2 rejects deletion of a nonempty bucket. Keep D1 and Cron until this succeeds.
     if (await exists(io, `/r2/buckets/${bucket}`))
-      await io.wrangler(['r2', 'bucket', 'delete', bucket]);
-    if (databaseExists) await io.wrangler(['d1', 'delete', database, '--skip-confirmation']);
-    await io.wrangler(['delete', '--config', configPath, '--force']);
+      await io.cf(['r2', 'buckets', 'delete', bucket, '--force']);
+    if (databaseExists) await io.cf(['d1', 'delete', database, '--force']);
+    await io.cf(['workers', 'delete', config.name, '--force']);
     io.print('Removed cache storage and Worker.');
     return;
   }
@@ -464,7 +464,7 @@ export async function runOperator(
     const all = await query(io, config, 'SELECT scope_id FROM scopes');
     config.vars['NAMESPACES'] = JSON.stringify(all.map((row) => text(row['scope_id'])));
     await io.writeConfig(config);
-    await io.wrangler(['deploy', '--config', configPath]);
+    await io.cf(deployCommand);
     const scopes = await query(io, config, 'SELECT endpoint FROM scopes WHERE scope_id = ?', [
       namespace,
     ]);
@@ -562,17 +562,17 @@ export const operatorIO: OperatorIO = {
       }),
     );
   },
-  async wrangler(args) {
-    const wrangler = join(dirname(require.resolve('wrangler/package.json')), 'bin/wrangler.js');
+  async cf(args) {
+    const cf = join(dirname(require.resolve('cf/package.json')), 'bin/cf');
     await new Promise<void>((resolve, reject) => {
-      const child = spawn(process.execPath, [wrangler, ...args], {
+      const child = spawn(process.execPath, [cf, ...args], {
         cwd: root,
         stdio: 'inherit',
         shell: false,
       });
       child.once('error', reject);
       child.once('exit', (code) =>
-        code === 0 ? resolve() : reject(new Error(`Wrangler failed (exit ${code})`)),
+        code === 0 ? resolve() : reject(new Error(`cf failed (exit ${code})`)),
       );
     });
   },
@@ -583,23 +583,16 @@ export const operatorIO: OperatorIO = {
     await writeFile(configPath, JSON.stringify(config, null, 2) + '\n');
   },
   async lifecycle(bucket, rules) {
-    const dir = await mkdtemp(join(tmpdir(), 'vp-cache-lifecycle-'));
-    try {
-      const path = join(dir, 'lifecycle.json');
-      await writeFile(path, JSON.stringify(rules));
-      await operatorIO.wrangler([
-        'r2',
-        'bucket',
-        'lifecycle',
-        'set',
-        bucket,
-        '--file',
-        path,
-        '--force',
-      ]);
-    } finally {
-      await rm(dir, { recursive: true, force: true });
-    }
+    await operatorIO.cf([
+      'r2',
+      'buckets',
+      'lifecycle',
+      'replace',
+      bucket,
+      '--body',
+      JSON.stringify(rules),
+      '--force',
+    ]);
   },
   print: (message) => console.log(message),
 };

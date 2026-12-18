@@ -5,32 +5,31 @@
   "license": "MIT",
   "type": "module",
   "scripts": {
-    "dev": "wrangler dev --test-scheduled",
-    "build": "wrangler deploy --dry-run --outdir dist",
-    "deploy": "node --import tsx scripts/deploy.ts",
-    "types": "node -e \"require('node:fs').mkdirSync('.wrangler', { recursive: true })\" && wrangler types .wrangler/worker-configuration.d.ts --env-interface Env --strict-vars false",
+    "dev": "cf dev",
+    "build": "cf build",
+    "deploy": "vpx scripts/deploy.ts",
+    "types": "cf workers types",
     "check": "vp run types && vp check && tsc --noEmit",
     "test": "vp test run",
     "smoke": "vp run test && vp run build",
-    "operator": "node --import tsx scripts/operator.ts",
-    "benchmark": "node --import tsx scripts/benchmark.ts",
-    "ci:deploy": "node --import tsx scripts/ci.ts deploy",
-    "e2e": "node --import tsx scripts/ci.ts test"
+    "operator": "vpx scripts/operator.ts",
+    "benchmark": "vpx scripts/benchmark.ts",
+    "ci:deploy": "vpx scripts/ci.ts deploy",
+    "e2e": "vpx scripts/ci.ts test"
   },
   "dependencies": {
     "jose": "6.3.1"
   },
   "devDependencies": {
-    "@cloudflare/workers-types": "5.20261210.1",
-    "@types/node": "26.6.11",
-    "cborg": "7.0.0",
-    "esbuild": "0.28.2",
+    "@cloudflare/vite-plugin": "2.0.3",
+    "@cloudflare/workers-types": "5.20261214.1",
+    "@types/node": "26.6.12",
+    "cborg": "7.0.1",
+    "cf": "1.1.0",
     "jsonc-parser": "3.3.1",
     "miniflare": "5.20261208.1",
-    "tsx": "4.23.15",
     "typescript": "7.0.2",
-    "vite-plus": "catalog:",
-    "wrangler": "4.173.1"
+    "vite-plus": "catalog:"
   },
   "engines": {
     "node": "^22.18.0 || ^24.11.0 || >=26.0.0"

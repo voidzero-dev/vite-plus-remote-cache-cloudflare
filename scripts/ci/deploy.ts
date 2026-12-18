@@ -2,7 +2,14 @@ import assert from 'node:assert/strict';
 import { appendFile } from 'node:fs/promises';
 import { setTimeout } from 'node:timers/promises';
 import { namespaceEnabled, waitForDeployment } from '../deploy.ts';
-import { operatorIO, query, runOperator, type Config, type OperatorIO } from '../operator.ts';
+import {
+  deployCommand,
+  operatorIO,
+  query,
+  runOperator,
+  type Config,
+  type OperatorIO,
+} from '../operator.ts';
 
 export interface RunContext {
   repository: string;
@@ -78,9 +85,9 @@ export async function deployTarget(
   const origin = `https://${target.name}.${account.subdomain}.workers.dev`;
   const setupIO: OperatorIO = {
     ...io,
-    async wrangler(args) {
+    async cf(args) {
       // Install every namespace policy before the single final deployment.
-      if (args[0] !== 'deploy') await io.wrangler(args);
+      if (args[0] !== 'deploy') await io.cf(args);
     },
     async writeConfig(config) {
       config.vars['DEPLOYMENT_ID'] = context.deployment;
@@ -112,7 +119,7 @@ export async function deployTarget(
   const scopes = await query(io, config, 'SELECT scope_id FROM scopes');
   config.vars['NAMESPACES'] = JSON.stringify(scopes.map((scope) => String(scope['scope_id'])));
   await io.writeConfig(config);
-  await io.wrangler(['deploy', '--config', 'wrangler.operator.json']);
+  await io.cf(deployCommand);
   const bucket = config.r2_buckets[0]!.bucket_name;
   const managed = (await io.api(`/r2/buckets/${bucket}/domains/managed`)) as { enabled: boolean };
   const custom = (await io.api(`/r2/buckets/${bucket}/domains/custom`)) as { domains: unknown[] };

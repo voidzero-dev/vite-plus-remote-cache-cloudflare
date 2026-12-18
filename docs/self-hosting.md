@@ -92,7 +92,7 @@ $env:CLOUDFLARE_API_TOKEN = [System.Net.NetworkCredential]::new('', $token).Pass
 Remove-Variable token
 ```
 
-The operator reads these environment variables directly. Putting them in `.dev.vars` or signing in with `wrangler login` alone does not configure the operator. Keep these credentials in the deployment terminal or deployment automation. Application build jobs use GitHub OIDC instead.
+The operator reads these environment variables directly. Putting them in `.dev.vars` or signing in with `cf auth login` alone does not configure the operator. Keep these credentials in the deployment terminal or deployment automation. Application build jobs use GitHub OIDC instead.
 
 ## 3. Deploy and bind your repository
 
