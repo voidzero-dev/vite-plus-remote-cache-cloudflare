@@ -20,6 +20,9 @@ ALTER TABLE deployment DROP COLUMN entry_count;
 -- Objects no longer leave by age, so no lifecycle rule follows the longest retention.
 ALTER TABLE deployment DROP COLUMN retention_high_water_seconds;
 UPDATE scopes SET charged_bytes = 0, entry_count = 0;
+-- A purge sets `purged_at`. What the namespace stored up to that second is gone, whether or not
+-- cleanup removed its rows: an entry last used by then, and a blob stored by then.
+ALTER TABLE scopes ADD COLUMN purged_at INTEGER NOT NULL DEFAULT 0;
 
 -- Direct policy edits must invalidate uploads that captured the previous policy.
 CREATE TRIGGER changed_policy AFTER UPDATE OF endpoint, repository_id, repository_owner_id,
@@ -45,17 +48,22 @@ CREATE TABLE uploads (
   charged_bytes INTEGER NOT NULL CHECK (charged_bytes >= 0)
 );
 -- A blob under the name its store gave it. `object` is the R2 object that holds its bytes: a store
--- with bytes for a name that exists writes a new object and moves the name to it.
+-- with bytes for a name that exists writes a new object and moves the name to it. `stored_at` is
+-- the time of the store that sent the bytes.
 CREATE TABLE blobs (
   scope_id TEXT NOT NULL REFERENCES scopes(scope_id),
   name TEXT NOT NULL,
   object TEXT NOT NULL,
   size INTEGER NOT NULL CHECK (size >= 0),
+  stored_at INTEGER NOT NULL,
   PRIMARY KEY (scope_id, name)
 ) WITHOUT ROWID;
 -- One row per entry. `seq` numbers the stores of a key in order, so the newest sort first even
 -- within one second. `used_at` is the time of the store, then of the last fetch that returned the
--- entry, recorded at most once a day. `blob` is the name of the entry's blob, if it has one.
+-- entry, recorded at most once a day. `blob` is the name of the entry's blob, if it has one. No
+-- foreign key ties it to `blobs`: deleting a blob would then search the namespace's entries for
+-- rows that name it, by a plan that reads all of them. The publication's guard and the
+-- `release_entry` trigger keep every entry's blob in place inside their transactions.
 CREATE TABLE entries (
   scope_id TEXT NOT NULL REFERENCES scopes(scope_id),
   key BLOB NOT NULL CHECK (typeof(key) = 'blob'),
@@ -64,8 +72,7 @@ CREATE TABLE entries (
   value_size INTEGER NOT NULL CHECK (value_size >= 0),
   blob TEXT,
   used_at INTEGER NOT NULL,
-  PRIMARY KEY (scope_id, key, seq),
-  FOREIGN KEY (scope_id, blob) REFERENCES blobs(scope_id, name)
+  PRIMARY KEY (scope_id, key, seq)
 ) WITHOUT ROWID;
 CREATE INDEX entries_used ON entries(scope_id, used_at);
 CREATE INDEX entries_blob ON entries(scope_id, blob) WHERE blob IS NOT NULL;
@@ -76,10 +83,17 @@ CREATE TABLE garbage (
   object TEXT NOT NULL,
   PRIMARY KEY (delete_after, object)
 ) WITHOUT ROWID;
+-- Cleanup deletes the value objects of entries that have been gone for the grace period, then
+-- their rows. `objects_deleted` is 1 while it deletes those rows, inside its transaction, and tells
+-- `release_entry` that no object is left to queue.
+CREATE TABLE cleanup (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  objects_deleted INTEGER NOT NULL DEFAULT 0 CHECK (objects_deleted IN (0, 1))
+);
+INSERT INTO cleanup (id) VALUES (1);
 
 -- `charged_bytes` of a namespace covers its uploads in flight, its entries' values and its blobs.
--- `entry_count` counts its keys: a key's first entry counts it, and its last entry's removal
--- uncounts it.
+-- `entry_count` counts its entries, which is what its rows in D1 and its value objects follow.
 CREATE TRIGGER charge_upload AFTER INSERT ON uploads BEGIN
   UPDATE scopes SET charged_bytes = charged_bytes + NEW.charged_bytes WHERE scope_id = NEW.scope_id;
 END;
@@ -98,19 +112,20 @@ CREATE TRIGGER release_blob AFTER DELETE ON blobs BEGIN
   UPDATE scopes SET charged_bytes = charged_bytes - OLD.size WHERE scope_id = OLD.scope_id;
   INSERT OR IGNORE INTO garbage (delete_after, object) VALUES (unixepoch() + 600, OLD.object);
 END;
-CREATE TRIGGER charge_entry BEFORE INSERT ON entries BEGIN
-  UPDATE scopes SET charged_bytes = charged_bytes + NEW.value_size,
-    entry_count = entry_count + (NOT EXISTS (SELECT 1 FROM entries WHERE scope_id = NEW.scope_id AND key = NEW.key))
+CREATE TRIGGER charge_entry AFTER INSERT ON entries BEGIN
+  UPDATE scopes SET charged_bytes = charged_bytes + NEW.value_size, entry_count = entry_count + 1
     WHERE scope_id = NEW.scope_id;
 END;
 -- Every way an entry leaves runs this: a store past the key's limit, a full namespace, expiry and
--- a purge. Its value object goes after the grace period, and its blob goes with the last entry that
--- names it, in the same transaction, so a blob that is leaving gains no entry.
+-- a purge. Its value object goes after the grace period, unless cleanup deleted it already. Its
+-- blob goes with the last entry that names it, in the same transaction, so a blob that is leaving
+-- gains no entry.
 CREATE TRIGGER release_entry AFTER DELETE ON entries BEGIN
-  UPDATE scopes SET charged_bytes = charged_bytes - OLD.value_size,
-    entry_count = entry_count - (NOT EXISTS (SELECT 1 FROM entries WHERE scope_id = OLD.scope_id AND key = OLD.key))
+  UPDATE scopes SET charged_bytes = charged_bytes - OLD.value_size, entry_count = entry_count - 1
     WHERE scope_id = OLD.scope_id;
-  INSERT OR IGNORE INTO garbage (delete_after, object) VALUES (unixepoch() + 600, OLD.value_object);
+  INSERT OR IGNORE INTO garbage (delete_after, object)
+    SELECT unixepoch() + 600, OLD.value_object
+    WHERE coalesce((SELECT objects_deleted FROM cleanup), 0) = 0;
   DELETE FROM blobs WHERE scope_id = OLD.scope_id AND name = OLD.blob
     AND NOT EXISTS (SELECT 1 FROM entries WHERE scope_id = OLD.scope_id AND blob = OLD.blob);
 END;

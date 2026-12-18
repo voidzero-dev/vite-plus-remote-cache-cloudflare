@@ -171,6 +171,23 @@ export function lifecycleRules(namespaces: string[]) {
   };
 }
 
+// Teardown's one rule for the whole bucket. R2 deletes every object a day after its creation and
+// aborts every multipart upload a day after its start, so the bucket empties with no row read or
+// written and without Cron. R2 deletes a bucket only when it holds neither.
+export function teardownRules() {
+  return {
+    rules: [
+      {
+        id: 'remote-cache-teardown',
+        enabled: true,
+        conditions: { prefix: '' },
+        deleteObjectsTransition: { condition: { type: 'Age', maxAge: 86400 } },
+        abortMultipartUploadsTransition: { condition: { type: 'Age', maxAge: 86400 } },
+      },
+    ],
+  };
+}
+
 async function updateLifecycle(io: OperatorIO, config: Config): Promise<void> {
   const scopes = await query(io, config, 'SELECT scope_id FROM scopes');
   await io.lifecycle(
@@ -236,7 +253,7 @@ export async function runOperator(
   const command = positionals[0];
   if (values.help || !command) {
     io.print(
-      'Commands: setup, bind, policy, deployment, status, upgrade, purge, teardown. See docs/README.md for options.',
+      'Commands: setup, bind, policy, deployment, status, upgrade, purge, teardown. See docs/README.md for options. --entry-limit counts entries: a key that holds several counts once for each.',
     );
     return;
   }
@@ -364,7 +381,9 @@ export async function runOperator(
   if (command === 'status') {
     const deployment = await query(io, config, 'SELECT * FROM deployment');
     const scopes = await query(io, config, 'SELECT * FROM scopes');
-    // Row counts of the cache tables, and what the deployment's namespaces hold in total.
+    // Row counts of the cache tables, and what the deployment's namespaces hold in total. A
+    // namespace's `entry_count` counts its entries, and its `entry_limit` bounds that number, so
+    // the sum equals `entries`. Both count the rows that Cron has yet to remove.
     const usage = await query(
       io,
       config,
@@ -412,28 +431,30 @@ export async function runOperator(
       );
     const database = config.d1_databases[0]!.database_id;
     const bucket = config.r2_buckets[0]!.bucket_name;
+    // No step writes a row per entry or waits for Cron: the database goes with its rows, and R2
+    // empties the bucket by a lifecycle rule. Each step checks what is left, so a repeat goes on
+    // where the last run stopped.
     const databaseExists = await exists(io, `/d1/database/${database}`);
-    if (databaseExists) {
+    // The Worker stops serving at once, also when its deletion fails.
+    if (databaseExists)
       await query(io, config, 'UPDATE deployment SET enabled = 0, writes_enabled = 0');
-      // Expire every entry and end every upload's lease, as purge does for one namespace.
-      await query(io, config, 'UPDATE entries SET used_at = 0');
-      await query(io, config, 'UPDATE uploads SET lease_until = min(lease_until, unixepoch())');
-      const remaining = await query(
-        io,
-        config,
-        `SELECT (SELECT count(*) FROM entries) + (SELECT count(*) FROM uploads)
-        + (SELECT count(*) FROM garbage) AS count`,
-      );
-      if (Number(remaining[0]?.['count']) > 0)
-        throw new Error(
-          'Data is withdrawn. Cron will delete it after the upload grace period. Run status, then repeat teardown when entries, uploads and garbage reach zero.',
-        );
-    }
-    // R2 rejects deletion of a nonempty bucket. Keep D1 and Cron until this succeeds.
-    if (await exists(io, `/r2/buckets/${bucket}`))
-      await io.cf(['r2', 'buckets', 'delete', bucket, '--force']);
+    // The Worker goes first. After it nothing stores an object, so every object's day has started
+    // when the rule is installed.
+    if (await exists(io, `/workers/workers/${config.name}`))
+      await io.cf(['workers', 'delete', config.name, '--force']);
+    const bucketExists = await exists(io, `/r2/buckets/${bucket}`);
+    if (bucketExists) await io.lifecycle(bucket, teardownRules());
     if (databaseExists) await io.cf(['d1', 'delete', database, '--force']);
-    await io.cf(['workers', 'delete', config.name, '--force']);
+    if (bucketExists) {
+      try {
+        await io.cf(['r2', 'buckets', 'delete', bucket, '--force']);
+      } catch (error) {
+        throw new Error(
+          `The Worker and the database are gone. R2 did not delete the bucket ${bucket}: it refuses a bucket that holds objects or unfinished multipart uploads. The lifecycle rule of this run empties the bucket within about two days. Repeat teardown then.`,
+          { cause: error },
+        );
+      }
+    }
     io.print('Removed cache storage and Worker.');
     return;
   }
@@ -477,21 +498,27 @@ export async function runOperator(
       throw new Error(
         'Pass --confirm with the exact namespace to withdraw and delete its public data',
       );
+    // One written row withdraws everything the namespace stored up to this second, however many
+    // entries it holds. No reader gets an entry or a blob from before `purged_at`, also after
+    // the namespace is enabled again. The time never moves back: a store after a purge records
+    // `purged_at + 1` at the least, and a second purge in the same second covers it too.
     await query(
       io,
       config,
-      'UPDATE scopes SET enabled = 0, writes_enabled = 0, policy_version = policy_version + 1 WHERE scope_id = ?',
+      'UPDATE scopes SET enabled = 0, writes_enabled = 0, purged_at = max(unixepoch(), purged_at + 1), policy_version = policy_version + 1 WHERE scope_id = ?',
       [namespace],
     );
-    // Cron removes expired entries and ended uploads, with their objects.
-    await query(io, config, 'UPDATE entries SET used_at = 0 WHERE scope_id = ?', [namespace]);
+    // A store in flight can't publish under the new policy version. Its lease ends now, so Cron
+    // removes its objects after the grace period.
     await query(
       io,
       config,
       'UPDATE uploads SET lease_until = min(lease_until, unixepoch()) WHERE scope_id = ?',
       [namespace],
     );
-    io.print('Namespace withdrawn. Cron will remove its data after the upload grace period.');
+    io.print(
+      'Namespace withdrawn. Its data is gone for readers and stays gone when the namespace is enabled again. Cron removes the rows and objects in its batches.',
+    );
     return;
   }
   await query(

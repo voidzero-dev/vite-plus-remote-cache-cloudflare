@@ -35,6 +35,17 @@ export const mergeGroup = (sha: string, branch = 'main') => ({
   sha,
 });
 
+// Wait for `check` to hold. What a request leaves for after its response has no other signal: a
+// fetch records its uses and drops the row of a value it didn't find, and a failed store ends its
+// lease.
+export async function eventually(check: () => Promise<boolean>, what: string): Promise<void> {
+  for (let attempt = 0; attempt < 400; attempt++) {
+    if (await check()) return;
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out waiting for ${what}`);
+}
+
 export async function harness(
   options: {
     jwksStatus?: number;
@@ -148,7 +159,8 @@ export async function harness(
     // A store's metadata is `{ key, value, blob? }`. A blob part gets the name the client would give
     // its bytes, unless `blobName` says otherwise: a name of its own, or null for none. `blobName`
     // without a blob part names a blob the namespace holds. `fields` adds other fields, and
-    // `headers` replaces the protocol header.
+    // `headers` replaces the protocol header. `unsized` sends the body as a stream, so the request
+    // states no `Content-Length`.
     async function store(
       key: Uint8Array,
       value: Uint8Array,
@@ -160,6 +172,7 @@ export async function harness(
         blobName?: string | null;
         fields?: Record<string, unknown>;
         headers?: Record<string, string>;
+        unsized?: boolean;
       } = {},
     ) {
       const form = new FormData();
@@ -195,7 +208,9 @@ export async function harness(
       return mf.dispatchFetch(request.url, {
         method: 'POST',
         headers: Object.fromEntries(request.headers),
-        body: await request.arrayBuffer(),
+        ...(options.unsized
+          ? { body: request.body, duplex: 'half' as const }
+          : { body: await request.arrayBuffer() }),
       });
     }
     // A fetch names one key or several, the ones it wants most first.

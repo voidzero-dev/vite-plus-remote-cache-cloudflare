@@ -1,5 +1,5 @@
 import { cborString, decodeFetch, header, hex } from './cbor.ts';
-import { recordUse, selectEntries, type Entry } from './database.ts';
+import { dropEntries, recordUse, selectEntries, type Entry } from './database.ts';
 import { badRequest, HttpError, unavailable } from './errors.ts';
 import { FETCH_ENTRIES, type Limits } from './limits.ts';
 import { parameters } from './multipart.ts';
@@ -53,25 +53,52 @@ export async function fetchEntries(
   stats.request_bytes = body.length;
   const { keys } = decodeFetch(body, limits);
   const rows = await deadline.run(selectEntries(env.INDEX, scope, keys, stats));
-  const results = answered(keys, rows, limits.answer);
-  const entries = results.flatMap((result) => result.entries);
+  let results = answered(keys, rows, limits.answer);
+  let entries = results.flatMap((result) => result.entries);
   if (!entries.length) throw new HttpError(404, 'miss');
 
   stats.r2_operations += entries.length;
   const settled = await deadline
     .run(Promise.allSettled(entries.map((entry) => env.ARTIFACTS.get(entry.value_object))))
     .catch(() => unavailable());
-  const objects = settled.map((result) => (result.status === 'fulfilled' ? result.value : null));
-  // Check every value before responding, so a missing, failed, or resized object is still a 503:
-  // a fetch answers for every key it reads or fails as a whole.
+  // Check every value before responding. A read that failed or an object of another size is a
+  // fault, and the fetch fails as a whole: `503`.
   if (
-    objects.some(
-      (object, i) =>
-        !object || object.size !== entries[i]!.value_size || object.size > limits.value,
+    settled.some(
+      (result, i) =>
+        result.status === 'rejected' ||
+        (result.value !== null &&
+          (result.value.size !== entries[i]!.value_size || result.value.size > limits.value)),
     )
   ) {
-    for (const object of objects) object?.body.cancel().catch(() => {});
+    for (const result of settled)
+      if (result.status === 'fulfilled') result.value?.body.cancel().catch(() => {});
     unavailable();
+  }
+  // An object that R2 says doesn't exist is a record that was dropped: a restored database, or an
+  // object removed by hand. The entry is left out, like one that expired, and its row goes after
+  // the response. Left in place, it would fail every fetch that names its key.
+  const objects = new Map<Entry, R2ObjectBody>();
+  settled.forEach((result, i) => {
+    if (result.status === 'fulfilled' && result.value) objects.set(entries[i]!, result.value);
+  });
+  const missing = entries.filter((entry) => !objects.has(entry));
+  if (missing.length) {
+    ctx.waitUntil(
+      dropEntries(
+        env.INDEX,
+        scope,
+        results.map((result) => result.key),
+        missing.map((entry) => entry.value_object),
+      ).catch(() => {
+        console.warn(JSON.stringify({ operation: 'fetch', error: 'drop_missing_failed' }));
+      }),
+    );
+    for (const result of results)
+      result.entries = result.entries.filter((entry) => objects.has(entry));
+    results = results.filter((result) => result.entries.length);
+    entries = results.flatMap((result) => result.entries);
+    if (!entries.length) throw new HttpError(404, 'miss');
   }
 
   // A fetch that returns an entry is a use of it. The write comes after the response, and only for
@@ -96,13 +123,12 @@ export async function fetchEntries(
     ...cborString('results'),
     header(4, results.length),
   ];
-  let next = 0;
   for (const result of results) {
     parts.push(header(5, 2), ...cborString('key'), ...cborString(result.key));
     parts.push(...cborString('entries'), header(4, result.entries.length));
     for (const entry of result.entries) {
       parts.push(header(5, 2), ...cborString('value'), header(2, entry.value_size));
-      parts.push(objects[next++]!.body);
+      parts.push(objects.get(entry)!.body);
       parts.push(...cborString('blob'));
       if (entry.blob === null) parts.push(Uint8Array.of(246));
       else parts.push(...cborString(entry.blob));

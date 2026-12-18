@@ -36,6 +36,9 @@ That client needs four things from a server, and this RFC supplies them:
 | Expiry           | the retention after the store                          | the retention after the last use                                   |
 | A full namespace | refuses stores with `503`                              | drops its least recently used entries                              |
 | Entries per key  | the newest N                                           | the N most recently used                                           |
+| `entry_limit`    | counts keys                                            | counts entries                                                     |
+| A lost value     | fails the fetch with `503`                             | the entry is left out and removed                                  |
+| No length        | a store reserves the store limit                       | `411`                                                              |
 | Associations     | one per secondary key                                  | removed                                                            |
 | R2 lifecycle     | deletes every object by age                            | aborts unfinished multipart uploads, and deletes version 1 objects |
 | Data             |                                                        | cleared; no data migration                                         |
@@ -53,6 +56,7 @@ POST {endpoint}/store     multipart/form-data: metadata { key: bytes, value: byt
   200   {}
   403   the write policy refuses the writer
   404   `blob` named without bytes, and the namespace holds no such blob
+  411   no Content-Length
 
 GET  {endpoint}/blob/{blob}
   200   raw bytes
@@ -65,7 +69,8 @@ GET  {endpoint}/blob/{blob}
 - **`results`** has one item per key that holds live entries, in the order of `keys`. A key's entries come newest first, at most `entries_per_key` of them. A key without entries has no item.
 - **One statement reads every key,** so the answer comes from one SQLite snapshot. A statement that fails is a `503` for the whole request.
 - **The answer has a budget:** 8 MiB of values and 128 entries. The Worker knows each value's size from its row. It adds keys in order and stops before a key whose entries would take the answer past either bound. The first key that holds entries is always answered, whatever its size. A key left out has no item, and the answer doesn't say where the Worker stopped.
-- **A value object that is missing, resized or unreadable fails the whole fetch with `503`,** as in RFC 0001. The Worker checks every object before it sends the status.
+- **An entry whose value object R2 no longer holds is left out,** like one that expired. The Worker reads every object before it sends the status. It answers with the other entries and keys, `404` when none is left, and deletes the entry's row after the response. RFC 0001 failed the whole fetch with `503`, and every fetch that named the key kept failing until the entry expired.
+- **An object of another size, or a read that fails, is `503` for the whole fetch.** The first is a fault to look at, and the second may pass on a retry.
 - **The response streams.** The Worker writes the CBOR framing itself and copies each value from R2, so its memory doesn't grow with the answer. `Content-Length` is exact.
 - **A fetch needs no token** and no `getScope` round trip: the statement that reads the entries also checks that the namespace and the deployment are enabled.
 
@@ -80,6 +85,8 @@ The two parts and their order rules are RFC 0001's. The metadata gains an option
 | absent | none      | An entry without a blob.                                                                      |
 | absent | bytes     | `400`.                                                                                        |
 
+- **A store states its length.** A request without `Content-Length` gets `411`. A store reserves its request's length before it writes, and RFC 0001 reserved the whole store limit, 72 MiB, for a request without one: a full namespace dropped that much to admit it. `vp run` sends the length.
+- **What the metadata alone decides is refused before any write.** The client sends the metadata part first. The Worker decodes it before it reserves room, so a `404` for a blob the namespace lacks and a `400` for bytes without a name cost no row and no object. When the blob part comes first, the Worker reserves before it reads the bytes, and Cron removes what a refusal leaves.
 - **A name** matches `^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$`: what a URL path segment carries without escaping. The client's names are `sha256-` and 64 hex digits. The Worker doesn't hash the bytes or compare them with the name. The client checks each download against the hash its result records.
 - **A name belongs to one namespace.** Two namespaces that store the same archive hold it twice.
 - **A store adds an entry.** It never replaces the key's other entries. Concurrent stores to one key are all kept, within N.
@@ -110,7 +117,7 @@ Content-Type: application/json
 
 ### Errors
 
-Other errors keep RFC 0001's plain text bodies and codes. `503` carries `Retry-After: 60` and names its cause in parentheses. Two causes are new: `capacity` and `publication_guard` (section 6).
+Other errors keep RFC 0001's plain text bodies and codes. `411` is new, with the body `Length required`. `503` carries `Retry-After: 60` and names its cause in parentheses. Two causes are new: `capacity` and `publication_guard` (section 6).
 
 ## 4. Write policy
 
@@ -126,15 +133,17 @@ Token verification is RFC 0001's: the fixed issuer and JWKS, the audience equal 
 - **No branch is registered.** The `scopes.branch` column and the check against it are gone. A push to a release branch or a feature branch stores.
 - **A pull request's base doesn't matter.** A stacked pull request stores. The token's `base_ref` and `head_ref` are logged and not checked.
 - **Pull request uploads stay off by default.** A pull request's job runs unreviewed code with a token that can store under any key, the default branch's included. The shared cache RFC's security model trusts every writer, so a repository that doesn't trust its pull requests' jobs keeps the switch off. An operator turns it on with `--pull-requests on`.
+- **The switch picks an event, and a push to any branch stores either way.** A push runs the workflow file of the pushed commit, and that job's token passes the policy. A Renovate or Dependabot branch whose workflow runs on `push` executes a new dependency's install script with a token that stores under any key. RFC 0001 admitted the registered branch only. The shared cache RFC requires that pushes to any branch can store, so a repository that wants only reviewed code to store limits the storing job itself, with `on.push.branches` or a job `if`. Section 14 has a stricter mode that a namespace could opt into.
 - **The policy decides who stores, never under which key.** The Worker doesn't parse a key or compare its branch with the token's `ref`.
 - **Merge queue runs don't store.** GitHub signs their token with `event_name` `merge_group`. A workflow that also runs on `push` for a `gh-readonly-queue/*` branch gets a `push` token for a branch, and that store passes (section 14).
 - **A policy change stops uploads in flight,** as before: `policy_version` is checked when a store reserves and again when it publishes.
 
 ## 5. Storage
 
-Migration `0004_protocol_version_2` drops `generations`, `entries`, `associations` and `maintenance`, and creates four tables.
+Migration `0004_protocol_version_2` drops `generations`, `entries`, `associations` and `maintenance`, adds `scopes.purged_at` and creates five tables.
 
 ```sql
+ALTER TABLE scopes ADD COLUMN purged_at INTEGER NOT NULL DEFAULT 0;
 CREATE TABLE uploads (
   upload_id TEXT PRIMARY KEY,
   scope_id TEXT NOT NULL REFERENCES scopes(scope_id),
@@ -152,6 +161,7 @@ CREATE TABLE blobs (
   name TEXT NOT NULL,
   object TEXT NOT NULL,
   size INTEGER NOT NULL CHECK (size >= 0),
+  stored_at INTEGER NOT NULL,
   PRIMARY KEY (scope_id, name)
 ) WITHOUT ROWID;
 CREATE TABLE entries (
@@ -162,8 +172,7 @@ CREATE TABLE entries (
   value_size INTEGER NOT NULL CHECK (value_size >= 0),
   blob TEXT,
   used_at INTEGER NOT NULL,
-  PRIMARY KEY (scope_id, key, seq),
-  FOREIGN KEY (scope_id, blob) REFERENCES blobs(scope_id, name)
+  PRIMARY KEY (scope_id, key, seq)
 ) WITHOUT ROWID;
 CREATE INDEX entries_used ON entries(scope_id, used_at);
 CREATE INDEX entries_blob ON entries(scope_id, blob) WHERE blob IS NOT NULL;
@@ -172,24 +181,33 @@ CREATE TABLE garbage (
   object TEXT NOT NULL,
   PRIMARY KEY (delete_after, object)
 ) WITHOUT ROWID;
+CREATE TABLE cleanup (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  objects_deleted INTEGER NOT NULL DEFAULT 0 CHECK (objects_deleted IN (0, 1))
+);
 ```
 
 - **`uploads`** is a store in flight. Its row exists before the store writes an R2 object, so cleanup finds every object a failed store left. It replaces the `pending` state of a generation.
 - **`entries`** has one row per entry. `seq` numbers a key's stores, so the newest sort first within one second. `used_at` is the time of the store, then of the last recorded use.
-- **`blobs`** maps a name to the R2 object that holds its bytes. New bytes for a name are written to a new object, and the row then moves to it. A reader gets the old bytes or the new ones.
+- **`blobs`** maps a name to the R2 object that holds its bytes. New bytes for a name are written to a new object, and the row then moves to it. A reader gets the old bytes or the new ones. `stored_at` is the time of the store that sent the bytes.
+- **`entries.blob` has no foreign key.** The publication and the triggers keep an entry's blob in place. With the key declared, SQLite checked every deleted blob against its namespace's entries, and the index it picked for that check read every one of them.
 - **`garbage`** lists R2 objects that no row names any more, with the time after which Cron may delete them.
+- **`cleanup`** holds one row, a switch that Cron sets around the deletes of section 7.
+- **`scopes.purged_at`** is the time of the namespace's last purge, 0 without one.
+
+**Existence is a condition on two times.** An entry exists for readers while `used_at > max(now - retention_seconds, purged_at)`, and a blob while `stored_at > purged_at`. A fetch, the recording of a use, a blob download and a store that names a blob without bytes all apply it. A row that fails it is gone whether or not Cron removed it. A store records `max(now, purged_at + 1)` for what it adds, so a store in the second of a purge is visible.
 
 **R2 objects.** A store writes `v2_/<namespace>/<upload id>/value` and, with bytes, `v2_/<namespace>/<upload id>/blob`. Object names are never reused. A namespace's name can't contain `_`, so no object of this version sits under a prefix that a version 1 object uses (`<namespace>/`).
 
-**Accounting lives in triggers.** `scopes.charged_bytes` is the sum of the namespace's uploads in flight, its entries' values and its blobs. `scopes.entry_count` is the number of its keys: a key's first entry counts it, and the removal of its last entry uncounts it. A blob that eight entries name is charged once.
+**Accounting lives in triggers.** `scopes.charged_bytes` is the sum of the namespace's uploads in flight, its entries' values and its blobs. `scopes.entry_count` is the number of its entries. A blob that eight entries name is charged once.
 
-**Every way an entry leaves runs one trigger.** `release_entry` fires after a row of `entries` is deleted. It uncharges the value, queues the value object in `garbage`, and deletes the entry's blob when no other entry names it, which queues the blob's object too. A store past N, a full namespace, expiry and a purge are all a `DELETE FROM entries`.
+**Every way an entry leaves runs one trigger.** `release_entry` fires after a row of `entries` is deleted. It uncharges the value, queues the value object in `garbage`, and deletes the entry's blob when no other entry names it, which queues the blob's object too. A store past N, a full namespace, a fetch that found no value object and Cron's expiry are all a `DELETE FROM entries`. Cron deletes the value objects itself first and tells the trigger so (section 7).
 
-**The deployment keeps no counters.** Its usage is the sum over `scopes`, at most 100 rows, read when a store needs it. RFC 0001 updated a deployment row on every store.
+**The deployment keeps no counters.** Its usage is the sum over `scopes`, at most 100 rows. Every store reads it: 5 rows per registered namespace. RFC 0001 updated a deployment row on every store.
 
 ### A store, step by step
 
-1. **Reserve.** One batch inserts the `uploads` row, charged with the request's `Content-Length` (the store limit when the request has none), if the policy still holds and the bytes fit the namespace and the deployment. When they don't fit, section 6 makes room.
+1. **Reserve.** One batch inserts the `uploads` row, charged with the request's `Content-Length`, if the policy still holds and the bytes fit the namespace and the deployment. When they don't fit, section 6 makes room. The store reserves when it is about to write its first object. A store that names a blob without bytes reserves only if the namespace holds the blob.
 2. **Write.** The value goes to R2 with one `put`. A blob goes with one `put`, or with a multipart upload in 5 MiB parts whose ID is recorded in the row first.
 3. **Publish.** One batch, which D1 runs as one transaction:
    - mark the upload `published`, if its lease and token are still valid, the policy version is the one it reserved under, and, for a store that names a blob without bytes, the namespace holds the blob
@@ -210,6 +228,7 @@ A store that names a blob without bytes checks the blob and inserts its entry in
 | Recording a use   | When the recorded time is a day old, after the response is sent                              |
 | Expiry            | `retention_seconds` after the last use, 7 days by default                                    |
 | Entries per key   | `entries_per_key`, 8 by default, at most 16. A store keeps the key's most recently used ones |
+| Entries           | `entry_limit` counts entries, 20,000 by default for a namespace and for the deployment       |
 | A full namespace  | Its least recently used entries go until the store fits. No store is refused for volume      |
 | A full deployment | The namespace that holds the most gives up its least recently used entries                   |
 | A blob            | Goes with the last entry that names it                                                       |
@@ -217,29 +236,40 @@ A store that names a blob without bytes checks the blob and inserts its entry in
 
 - **Recording a use** is one `UPDATE` in `ctx.waitUntil`, for the entries of the answer whose recorded time is a day old. An entry costs at most one write a day however many fetches return it. A namespace whose retention is under a week records a use once the recorded time is a seventh of the retention old: with a one-day retention and a one-day threshold, no fetch could renew an entry before it expired. An entry the fetch didn't return keeps its time, an expired entry of the same key included. The write skips an entry that expired or was purged after the fetch read it, and every entry of a namespace disabled since, so a late write brings nothing back. A failed write is logged and the fetch still succeeds.
 - **Expiry takes effect at once.** A fetch filters on `used_at`, so an expired entry isn't returned before Cron deletes its row. `--retention-days` now means days after the last use.
+- **"Least recently used" goes by the recorded time,** which lags the last use by up to a day. Among entries stored or recorded within one day, the order is the order of those writes: an entry that every run has read since yesterday's record ranks as older than one stored an hour ago that nobody read. The shared cache RFC calls entries used on the same day equally recent. An exact order would cost a write per fetched entry. A namespace whose limits hold more than a day of new entries never drops inside that window, so set `entry_limit` and `byte_limit` above what a day of stores adds.
 - **A store never drops the entry it adds.** Within its key, its `used_at` is the newest and its `seq` breaks a tie. The eviction after a publication leaves the new entry out, since stores within one second record the same time.
-- **Making room for bytes** happens before the upload. When the reservation doesn't fit, the Worker deletes the namespace's least recently used entries until the freed bytes cover the shortfall, and tries again, up to 8 rounds. A round can free less than it counted, because a blob leaves only with its last entry.
-- **Making room for keys** happens after the publication, which may or may not have added a key. A namespace can hold one key more than `entry_limit` per store in flight for a moment. If this eviction fails, the store has still succeeded, and the next store evicts.
-- **Eviction looks at the 512 least recently used entries** of a namespace per round, by the `entries_used` index.
+- **Making room for bytes** happens before the upload. When the reservation doesn't fit, the Worker deletes the namespace's least recently used entries until the freed bytes cover the shortfall, and tries again, up to 4 rounds. The first round reads the 16 least recently used entries, and the next ones 64, 256 and 512, so a store that needs little reads little. A round can free less than it counted, because a blob leaves only with its last entry.
+- **Making room for entries** happens after the publication. One statement drops as many least recently used entries as the namespace is over its limit, one for a store into a full namespace. A namespace can hold one entry more than `entry_limit` per store in flight for a moment. If this eviction fails, the store has still succeeded, and the next store evicts.
+- **Rows that are gone leave first.** An expired or purged entry that Cron hasn't removed still counts, and its recorded time is older than every live entry's.
+- **A store runs at most 38 D1 statements,** with every round used before and after the publication. D1 Free allows 50 queries per invocation.
 - **`413`** answers a store whose request is larger than the namespace's or the deployment's byte limit. No eviction could fit it.
 - **`503 (capacity)`** answers a store when uploads in flight hold the room it needs. Dropping every entry wouldn't make it fit, so the Worker drops none. It clears when the uploads finish or their leases end.
-- **Deployment limits.** When the namespaces together pass the deployment's byte or key limit, the namespace that holds the most bytes in entries and blobs (or the most keys) drops entries, whichever namespace the store came from. Picking by recency across namespaces would need an index over every entry. Namespace limits that add up to less than the deployment's keep this rule from ever running.
-- **The grace period** covers a fetch or a download that selected an object just before its record was dropped. The bytes are uncharged when the record goes, so a namespace's R2 usage can exceed `charged_bytes` by what was dropped in the last ten minutes plus one Cron interval.
+- **Deployment limits.** When the namespaces together pass the deployment's byte or entry limit, the namespace that holds the most bytes in entries and blobs (or the most entries) drops entries, whichever namespace the store came from. Picking by recency across namespaces would need an index over every entry. Namespace limits that add up to less than the deployment's keep this rule from ever running. The defaults don't: a namespace and the deployment both default to 8 GB and 20,000 entries, so a deployment of several namespaces fills as a whole first, and its fullest namespace then pays for every namespace's stores. An operator who wants each repository bounded on its own lowers the namespaces' limits or raises the deployment's.
+- **The grace period** covers a fetch or a download that selected an object just before its record was dropped. The bytes are uncharged when the record goes, so a namespace's R2 usage can exceed `charged_bytes` by what was dropped in the last ten minutes plus one Cron interval. Nobody has measured whether R2 finishes a read whose object is deleted meanwhile, so no drop relies on it.
 
 ## 7. Cleanup
 
 Cron runs every five minutes, as before, and does three jobs. Each is safe to repeat, and a failure in one doesn't stop the others.
 
-1. **Expire.** Delete up to `GC_BATCH_SIZE` entries unused for their namespace's retention.
+1. **Expire.** Select up to `GC_BATCH_SIZE` entries that have been gone for ten minutes: unused for their namespace's retention plus ten minutes, or stored before a purge that is ten minutes old. Delete their value objects in one R2 call, then their rows in one batch.
 2. **Remove abandoned uploads.** Take up to `GC_BATCH_SIZE` uploads whose lease ended more than ten minutes ago. Abort a recorded multipart upload, delete both objects, delete the row. An abort that fails for any reason other than "no such upload" keeps the upload and its charge for the next run.
 3. **Delete objects.** Delete up to 1,000 objects of `garbage` whose time has come, in one R2 call, then their rows.
 
-`GC_BATCH_SIZE` stays 16 on the `free` profile and 256 on `paid`. It bounds the rows a run writes: expiring an entry writes 3 rows, and 6 when its blob leaves with it.
+**Expiry deletes objects before rows.** No fetch selected these entries in the last ten minutes, so their value objects need no further wait:
+
+- **The batch sets `cleanup.objects_deleted` to 1, deletes the rows and sets it back to 0.** D1 runs a batch as one transaction. While the switch is 1, `release_entry` queues no `garbage` row for a value object. An expired entry leaves for 2 rows written, its own and its namespace's counters. Through `garbage` it took 4.
+- **A blob still waits in `garbage`.** Its row serves downloads until its last entry's row is deleted, so its object gets the grace period from that moment.
+- **A run that stops between the two steps** leaves rows whose objects are gone. No reader sees those rows, and the next run deletes them.
+- **The delete names each row by namespace, key, `seq` and value object.** A key's `seq` comes back after its newest entry left, and a row that took a selected row's place keeps its object.
+
+`GC_BATCH_SIZE` stays 16 on the `free` profile and 256 on `paid`. It bounds what a run reads and writes: 2 rows written per entry, 5 when its blob leaves with it, and 2 per run for the switch. A run with nothing to do writes nothing and reads a few rows per namespace, 6 in a deployment of one: its statement starts from `scopes` and reads each namespace's oldest entries through `entries_used`.
 
 **R2 lifecycle.** RFC 0001's rule deleted every object after the retention plus two days. An entry now lives as long as runs read it, so no rule may delete a live object by age. The operator installs:
 
 - one rule for the whole bucket that aborts unfinished multipart uploads after one day, the backstop for an upload whose ID was never recorded
 - one rule per namespace, with prefix `<namespace>/`, that deletes objects after one day. Version 1 objects sit under that prefix, and the migration deleted their records. No object of this version does.
+
+`teardown` replaces them with one rule that deletes every object (section 9).
 
 `deployment.retention_high_water_seconds` and its triggers are gone with the rule they protected.
 
@@ -253,6 +283,8 @@ Cron runs every five minutes, as before, and does three jobs. Each is safe to re
 | Values in a fetch's answer   | N × 4 MiB             | 8 MiB past the first key |
 | Entries in a fetch's answer  | N                     | 128                      |
 | Blob name                    |                       | 128 characters           |
+| Store without a length       | reserves 72 MiB       | `411`                    |
+| Eviction rounds per store    |                       | 4 before, 4 after        |
 | Entries expired per Cron run |                       | 16 (`paid`: 256)         |
 | Objects deleted per Cron run | 16 (`paid`: 256)      | 1,000                    |
 
@@ -267,10 +299,10 @@ Cron runs every five minutes, as before, and does three jobs. Each is safe to re
 - **`setup` and `bind`** no longer record a default branch.
 - **`policy --pull-requests on|off`** keeps its meaning and its default, off. A pull request's base no longer matters.
 - **`policy --retention-days`** now counts from an entry's last use. Raising it needs no lifecycle change first.
-- **`purge`** disables the namespace, marks its entries unused since the epoch and ends its uploads' leases. Cron then removes rows and objects, `GC_BATCH_SIZE` entries per run: 20,000 entries take about four days on the `free` profile and seven hours on `paid`.
-- **`teardown`** does the same for every namespace and deletes the bucket once `entries`, `uploads` and `garbage` are empty.
-- **`status`** reports counts of entries, blobs, uploads in flight and objects waiting for deletion.
-- **`--entry-limit`** still counts keys. The shared cache RFC gives each input state of each task its own key, so a namespace holds many more keys than under RFC 0003. A limit that is too small now costs hits, where it used to refuse stores.
+- **`purge`** disables the namespace, records the time in `scopes.purged_at` (never an earlier one than it holds) and ends its uploads' leases. It writes one row to `scopes` whatever the namespace holds. Everything stored up to that second is gone for readers, and stays gone when the operator enables the namespace again. Cron then removes rows and objects, `GC_BATCH_SIZE` entries per run: 20,000 entries take about four days on the `free` profile and seven hours on `paid`. Until then they count against the limits, and a full namespace drops them first.
+- **`teardown`** disables the deployment, deletes the Worker, installs one lifecycle rule that deletes every object after a day, deletes the database and tries to delete the bucket. R2 refuses to delete a bucket that holds objects, and removes them within about two days: the operator runs `teardown` again then. It writes no row per entry and waits for no Cron run.
+- **`status`** reports counts of entries, blobs, uploads in flight and objects waiting for deletion. It counts the rows themselves, next to the namespaces' counters, so one call reads every row of those four tables.
+- **`--entry-limit`** counts entries. RFC 0003 counted keys, each with up to 16 entries, so 20,000 keys bounded 320,000 rows. D1 rows and R2 objects follow entries. The shared cache RFC gives each input state of each task its own key, so a namespace holds many more entries than under RFC 0003. A limit that is too small now costs hits, where it used to refuse stores.
 
 ## 10. Rollout
 
@@ -281,56 +313,88 @@ Cron runs every five minutes, as before, and does three jobs. Each is safe to re
 - **Version 1 objects** leave a day or two after the upgrade, through the per-namespace lifecycle rules.
 - **Version 1 clients** get the `400` of section 3 from then on. Repositories upgrade Vite+ before or after the server: a version 2 client falls back to version 1 requests against a version 1 server.
 - **No rollback past the migration.** A Worker bundle from before it can't run on the new schema.
+- **Staging is one database, shared by `main` and every pull request.** A pull request's run that applies a migration changes the schema under `main`'s Worker. The staging workflow therefore runs a pull request that changes `migrations/` through the local checks and deploys nothing. The migration reaches staging when it merges.
+- **The migration file changes in place until it merges.** A database that applied an earlier draft of it has to be recreated. Shared staging did, once, before the workflow had that rule.
 
 ## 11. Costs and risks
 
-Rows written and read per operation, measured in local workerd against the schema above:
+Rows written and read per operation, measured in local workerd against a namespace of 20,000 entries:
 
-| Operation                               | D1 rows written | D1 rows read |
-| --------------------------------------- | --------------- | ------------ |
-| Store without a blob                    | 9               | about 50     |
-| Store with a new blob                   | 12              | about 55     |
-| Store that names a blob without bytes   | 10              | about 55     |
-| Store that drops an entry of its key    | 12              | about 75     |
-| Recording a use, per entry and day      | 2               | 12           |
-| Expiring an entry, with its blob        | 3, 6            | about 25     |
-| Fetch of 3 keys that returns 10 entries | 0               | 35           |
+| Operation                                                 | D1 rows written | D1 rows read       |
+| --------------------------------------------------------- | --------------- | ------------------ |
+| Store without a blob                                      | 9               | 42                 |
+| Store with a new blob                                     | 12              | 47                 |
+| Store that names a blob without bytes                     | 10              | 47                 |
+| Store that names a blob the namespace lacks (`404`)       | 0               | 13                 |
+| Store that drops an entry of its key                      | 12              | 51                 |
+| Store at the entry limit, which drops one entry           | 12              | 64                 |
+| Store 10 bytes past the byte limit, which drops one entry | 12              | 157                |
+| A dropped entry whose blob leaves with it                 | 3 more          | up to 20 more      |
+| Fetch of 1 key that returns 1 entry                       | 0               | 4                  |
+| Fetch of 3 keys that returns 10 entries                   | 0               | 37                 |
+| Fetch of 64 keys that returns 512 entries                 | 0               | 1,665              |
+| Fetch of 64 keys that returns nothing                     | 0               | 66                 |
+| Recording a use, per entry and day                        | 2               | 7                  |
+| Cron run with nothing to do                               | 0               | 6                  |
+| Cron run that removes 16 expired entries                  | 34              | 133                |
+| The same, each entry with a blob of its own               | 82, then 16     | 165, then about 65 |
+| Purge                                                     | 1               | 1                  |
 
-- **D1 Free allows 100,000 rows written a day.** That is about 8,000 stores a day with nothing else writing. Past the allowance every D1 query fails until the next day, fetches included.
+- **No count grows with what a namespace holds.** `test/quota.test.ts` runs each operation against 5,000 entries and fails when one passes its bound. An earlier draft of this change read the whole namespace on every store and the whole deployment on every Cron run, and a table measured on an empty database didn't show it.
+- **A store reads 5 more rows per other registered namespace,** for the deployment's sums.
+- **The counts are local workerd's `rows_read` and `rows_written`,** which include index rows. Nobody has compared them with a production bill.
+- **D1 Free allows 5 million rows read and 100,000 written a day.** Past either, every D1 query fails until the next day, fetches included. Writes bound stores: about 11,000 a day with nothing else writing. Reads bound fetches: 135,000 fetches of 3 keys a day, or 3,000 fetches of 64 keys with 8 entries each.
+- **Reads need no token, so the read allowance is open to anyone.** Keys of a public repository can be computed by running its build. The Worker limits no request rate. An operator who needs a bound puts the Workers rate limiting binding in front of the routes, or a rate limiting rule on a custom domain. Each sampled request log and each Cron summary carries `d1_rows_read`, the number to watch.
 - **Uses add writes that RFC 0003 didn't have:** two rows per entry per day it is fetched. A namespace whose runs read 20,000 distinct entries a day spends 40,000 of the 100,000.
-- **A store makes 3 D1 round trips:** the namespace's policy, the reservation and the publication. A blob over 5 MiB adds one, to record its multipart upload, and a full namespace adds one per eviction round.
+- **A store makes 3 D1 round trips:** the namespace's policy, the reservation and the publication. A blob over 5 MiB adds one, to record its multipart upload, and a full namespace adds two or three per eviction round.
 - **A fetch makes one D1 round trip and one R2 read per entry,** up to 128. Workers hold six connections open at a time and queue the rest.
 - **Any reader keeps records alive.** Reads need no token, so a client that fetches a namespace's keys once a day stops them from expiring. The namespace's limits still bound its storage, and least recently used entries still go when it is full.
 - **A failed store holds its reservation for ten minutes or more,** until Cron removes the upload. In a full namespace that room comes from live entries: a burst of failed stores of large blobs can push out entries that a successful store of the same size would also have pushed out.
-- **A store without `Content-Length` reserves the whole store limit,** 72 MiB, and a full namespace drops that much to admit it. `vp run` sends the length, so this takes another client.
+- **A store whose blob part comes first pays for a refusal.** Its `404` or `400` comes after the upload and leaves an upload row and objects for Cron. `vp run` sends the metadata first.
+- **A purged or expired entry holds its place until Cron removes it.** After a purge of a full namespace, the first stores each drop one purged entry.
 - **A full namespace loses hits without an error.** RFC 0001 answered `503` when a namespace was full, which an operator sees in logs. Eviction is silent. `status` shows usage against limits.
 - **Writers are trusted with every key.** Section 4 and the shared cache RFC's security model say what that means. This server adds no check on a key's branch.
 - **Blob names aren't verified.** A store can put any bytes under any name in its namespace. The client's hash check turns a wrong blob into a miss, and the next store replaces it.
 
 ## 12. Differences from the shared cache RFC's reference server
 
-The shared cache RFC describes this server in its "Server changes" section. This implementation differs in four places:
+The shared cache RFC describes this server in its "Server changes" section. This implementation differs in these places:
 
 - **The fetch budget.** That text stops before a key that would pass the budget "unless that key is the first". This server stops unless the answer is still empty. With the literal rule, a fetch whose first key holds nothing and whose second key holds more than the budget would answer `404` for as long as the second key holds those entries.
 - **The sweep.** That text has a daily sweep for entries unused for 7 days. This server's Cron runs every five minutes with a bounded batch, and a fetch hides an expired entry at once.
-- **Deleting objects.** That text deletes an entry's value object in the transaction that drops the entry. R2 has no transaction with D1, so this server queues the object and deletes it ten minutes later.
+- **Deleting objects.** That text deletes an entry's value object in the transaction that drops the entry. R2 has no transaction with D1. This server queues the object and deletes it ten minutes later, and Cron's expiry deletes objects before rows.
 - **A full deployment.** That text has no deployment-wide limit. This server keeps RFC 0001's, with the rule of section 6.
+- **The entry limit.** That text drops entries when a namespace passes its "key or byte limit". This server counts entries.
+- **Recency within a day.** That text calls entries used on the same day equally recent for eviction. This server orders them by recorded time, so a store ranks as the newest use (section 6).
+- **Recording a use.** That text records a use at most once a day. This server's threshold is a day or a seventh of the retention, whichever is shorter.
+- **`401`.** That text answers `403` to every refused writer. This server answers `401` to a missing, malformed or expired token and `403` to a token the policy refuses, as RFC 0001 did.
+- **Public repositories only.** This server refuses a token whose repository is private or internal. That text has no such rule.
+- **Refusals.** A fetch body over 128 KiB is `413`, where that text lets a server stop reading keys. A multipart part with another name, a repeated CBOR field and a store without `Content-Length` (`411`) are refused. Unknown CBOR fields are ignored, as required.
+- **Blob names** match the pattern of section 3. That text lets the client choose any string.
+- **No backstop for stray objects.** That text names a bucket lifecycle rule as the last backstop for abandoned uploads. Here the rule aborts multipart uploads only, since no rule may delete a live object by age. An object that no row names stays, and no command lists such objects.
 
 ## 13. Alternatives considered
 
 - **Serving version 1 clients.** Section 3 says why not.
-- **A fifth migration on top of `0004_partitions`.** An earlier draft of this change kept entries in partitions that the server derived from tokens. That migration was never applied to a deployment, so this RFC replaces it under the same number.
+- **A fifth migration on top of `0004_partitions`.** An earlier draft of this change kept entries in partitions that the server derived from tokens. That migration never merged and no deployment applied it, so this RFC replaces it under the same number.
 - **Deleting objects by lifecycle rule alone.** RFC 0001 could rely on age. With expiry by disuse the server must delete each object itself, and the lifecycle only backs up multipart uploads.
 - **Recording every use.** One write per fetched entry per request would spend D1 Free's daily writes on reads.
 - **`used_at` per key, in its own table.** It would save the writes for a key's other entries. Eviction and the per-key limit both order entries, so the time has to sit on the entry.
-- **Keeping the deployment's counters.** Every store would write the deployment row, which serializes stores of all namespaces on one row. Summing at most 100 namespace rows on the stores that need it costs reads and no writes.
+- **Keeping the deployment's counters.** Every store would write the deployment row, which serializes stores of all namespaces on one row. Summing at most 100 namespace rows on every store costs 5 rows read per namespace and no writes.
 - **Evicting across namespaces by recency.** It needs an index on `used_at` alone, which every use and every store would update.
+- **Counting keys in `entry_limit`.** RFC 0003 did. The count needs a lookup per inserted and deleted row, one eviction statement can't know how many rows free a key, and the limit bounds neither D1 rows nor R2 objects.
+- **Marking a purged namespace's entries as unused.** An earlier draft set `used_at` to 0 on every entry: one index row and one table row written per entry before Cron deleted anything, 40,000 rows for a default namespace on a 100,000 a day allowance.
+- **Draining a deployment before `teardown` deletes it.** The same draft waited for Cron to remove every entry, at 16 a run. The database is deleted whole, and a lifecycle rule empties the bucket without a row written.
+- **Queueing every value object in `garbage`.** Cron's expiry then writes 4 rows per entry: the entry, the counters, and a `garbage` row in and out. Entries that expired ten minutes ago need no second wait.
 - **A budget share for pull requests.** The shared cache RFC rejects it: least recently used entries go first, and the default branch's runs keep reading theirs.
 - **Content-addressed blobs that the server verifies.** The Worker would hash up to 64 MiB per store within its CPU allowance. The client checks each download instead.
 
 ## 14. Open questions
 
-- **The default `entry_limit`.** It is 20,000 keys per namespace. The shared cache RFC expects operators to raise it, and nobody has measured how many keys a repository holds under the new client.
+- **The default `entry_limit`.** It is 20,000 entries per namespace and per deployment. The shared cache RFC expects operators to raise it, and nobody has measured how many entries a repository holds under the new client.
 - **Whether `capacity` should be `413`.** It is `503` so that the client retries once the uploads in flight finish.
 - **Whether to keep the per-namespace lifecycle rules** after the version 1 objects are gone. They delete nothing from then on.
 - **Pushes to merge queue branches.** A workflow that runs on `push` without a branch filter also runs for `gh-readonly-queue/*` branches, and its token passes the policy. Its client writes under a lineage nobody reads, so the cost is storage until the entries go unused. Refusing those refs would be the server's one rule about a branch name.
+- **A namespace that takes pushes from protected branches only.** GitHub's discovery document lists a `ref_protected` claim. A namespace switch could admit only `push` tokens that carry it as `true`, with no branch list. Nobody has checked the claim on a real token yet, and the shared cache RFC wants pushes to any branch to store, so the mode would be opt-in.
+- **Small values in D1.** A value under a few hundred bytes could sit in its row and save an R2 write per store and an R2 read per fetched entry. It would add to the database, which D1 Free caps at 500 MB.
+- **Buffers sized from `Content-Length`.** A store allocates 5 MiB for its metadata and 5 MiB for its blob part whatever their size, and an isolate admits two stores at a time. Version 2 sends several small stores per task.

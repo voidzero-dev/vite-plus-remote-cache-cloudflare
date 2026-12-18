@@ -9,9 +9,9 @@ import { githubTokens, settingsFrom } from '../scripts/ci.ts';
 // stores while the namespace takes pull request uploads, and a push's stores.
 const modes = [
   { mode: 'manual smoke', event: 'workflow_dispatch', full: false, checks: 10, runs: 2 },
-  { mode: 'pull request smoke', event: 'pull_request', full: false, checks: 11, runs: 2 },
-  { mode: 'push smoke', event: 'push', full: false, checks: 16, runs: 2 },
-  { mode: 'push full', event: 'push', full: true, checks: 17, runs: 1 },
+  { mode: 'pull request smoke', event: 'pull_request', full: false, checks: 12, runs: 2 },
+  { mode: 'push smoke', event: 'push', full: false, checks: 17, runs: 2 },
+  { mode: 'push full', event: 'push', full: true, checks: 18, runs: 1 },
 ];
 
 for (const { mode, event, full, checks, runs } of modes)
@@ -31,16 +31,18 @@ for (const { mode, event, full, checks, runs } of modes)
       VALUES (?, ?, 'owner/repo', '123', '456', 1)`)
           .bind(scope, `https://cache.example.com/projects/${scope}`)
           .run();
+      // The rows that D1 counts as written by the administrator's statements.
+      let written = 0;
       const admin: Admin = {
         async sql(sql, params = []) {
           // The suite polls with these statements while it waits for Cron.
           if (/^SELECT (seq FROM entries|object FROM garbage) WHERE /.test(sql)) await h.cron();
-          return (
-            await h.db
-              .prepare(sql)
-              .bind(...params)
-              .all()
-          ).results;
+          const result = await h.db
+            .prepare(sql)
+            .bind(...params)
+            .all();
+          written += result.meta.rows_written;
+          return result.results;
         },
         async put(key, value) {
           await h.bucket.put(key, value);
@@ -74,12 +76,20 @@ for (const { mode, event, full, checks, runs } of modes)
                 : {}),
             }),
           async request(url, init) {
-            // Serialize Node FormData before crossing Miniflare's fetch implementation.
+            // Serialize Node FormData before crossing Miniflare's fetch implementation. A body
+            // that the suite streams stays a stream, so it reaches the Worker without a
+            // `Content-Length`, as it does on Cloudflare.
             const request = new Request(url, init);
+            const body =
+              request.method === 'GET'
+                ? {}
+                : init?.body instanceof ReadableStream
+                  ? { body: request.body, duplex: 'half' as const }
+                  : { body: await request.arrayBuffer() };
             const response = await h.mf.dispatchFetch(url, {
               method: request.method,
               headers: Object.fromEntries(request.headers),
-              ...(request.method === 'GET' ? {} : { body: await request.arrayBuffer() }),
+              ...body,
             });
             return new Response(await response.arrayBuffer(), {
               status: response.status,
@@ -109,14 +119,18 @@ for (const { mode, event, full, checks, runs } of modes)
           ]),
           [{ live: 1 }],
         );
+        // A repeated retirement leaves the retired rows alone: it writes no row.
+        const retired = written;
+        await retireTestData(admin);
+        assert.equal(written, retired);
       }
-      // Cron removes what the runs retired and what their refused stores left, once the grace
-      // periods end. The namespace then holds no object and is charged for nothing.
+      // No store that the server refused left an upload behind.
+      assert.deepEqual(await admin.sql('SELECT count(*) AS left FROM uploads'), [{ left: 0 }]);
+      // Cron removes what the runs retired: each run takes a batch of entries with their value
+      // objects, and the blobs' objects once their grace period ends. The namespace then holds no
+      // object and is charged for nothing.
       for (let run = 0; run < 8; run++) {
-        await h.db.batch([
-          h.db.prepare('UPDATE uploads SET lease_until = 0'),
-          h.db.prepare('UPDATE garbage SET delete_after = 0'),
-        ]);
+        await h.db.prepare('UPDATE garbage SET delete_after = 0').run();
         await h.cron();
       }
       assert.deepEqual(

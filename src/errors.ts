@@ -38,6 +38,7 @@ export function errorResponse(error: unknown): Response {
     401: 'Invalid credentials',
     403: 'Write not permitted',
     404: 'Not found',
+    411: 'Length required',
     413: 'Request too large',
     500: 'Operation failed',
     503: 'Service unavailable',

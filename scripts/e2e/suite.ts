@@ -166,7 +166,7 @@ export async function runSuite(options: Options): Promise<Report> {
   }
   // A blob part gets the name the client gives its bytes, unless `blobName` says otherwise: a
   // name of its own, or null for none. `blobName` without a blob part names a blob the namespace
-  // holds.
+  // holds. `stream` sends the body as a stream, which states no `Content-Length`.
   async function store(
     key: Uint8Array,
     value: Uint8Array,
@@ -217,15 +217,18 @@ export async function runSuite(options: Options): Promise<Report> {
     return options.token(`${origin}/projects/e2e`);
   }
   // A namespace is charged for its uploads in flight, its entries' values and its blobs, and
-  // counts its keys. Real Cron can delete older runs during a check, so the checks compare these
-  // invariants rather than totals.
+  // counts its entries. Real Cron can delete older runs during a check, so the checks compare
+  // these invariants rather than totals.
   const accounting = `SELECT
     (SELECT coalesce(sum(charged_bytes), 0) FROM scopes)
       - (SELECT coalesce(sum(charged_bytes), 0) FROM uploads)
       - (SELECT coalesce(sum(value_size), 0) FROM entries)
       - (SELECT coalesce(sum(size), 0) FROM blobs) AS bytes_delta,
     (SELECT coalesce(sum(entry_count), 0) FROM scopes)
-      - (SELECT count(*) FROM (SELECT DISTINCT scope_id, key FROM entries)) AS entries_delta`;
+      - (SELECT count(*) FROM entries) AS entries_delta`;
+  // The stores in flight. A refused store that reserved nothing adds none.
+  const uploads = async () =>
+    (await admin.sql('SELECT upload_id FROM uploads')).map((row) => row['upload_id']);
   const fixture = await check('deployed revision and D1/R2 readiness', async () => {
     const seeded = await seed(
       admin,
@@ -369,8 +372,6 @@ export async function runSuite(options: Options): Promise<Report> {
     await body(await lookup([fixture.key, new Uint8Array(defaults.key + 1)], 413));
   });
   await check('missing, forged, and wrong-audience credentials cannot write', async () => {
-    const uploads = async () =>
-      (await admin.sql('SELECT upload_id FROM uploads')).map((row) => row['upload_id']);
     const before = new Set(await uploads());
     await body(await call('e2e', 'store', 401, { method: 'POST' }));
     await body(
@@ -407,17 +408,41 @@ export async function runSuite(options: Options): Promise<Report> {
     }
     assert.deepEqual(newest(await envelope(await lookup([fixture.key]))).value, fixture.value);
   });
-  await check('missing live R2 objects have the correct errors', async () => {
+  await check('missing and resized live R2 objects have the correct answers', async () => {
+    // R2 lost two values: a key's only entry, and the newer of another key's two entries. The
+    // server drops the row of such an entry, so these fixtures are this check's own.
+    const only = await seed(admin, 'e2e', `${prefix}-lost-only`, bytes('only'));
+    const kept = await seed(admin, 'e2e', `${prefix}-lost`, bytes('kept'));
+    const lost = await seed(admin, 'e2e', `${prefix}-lost`, bytes('lost'));
+    await admin.delete(only.valueObject);
+    await admin.delete(lost.valueObject);
+    // A fetch whose only entry has no value object is a miss.
+    await body(await lookup([only.key], 404));
+    // A fetch leaves such an entry out, and answers the key's other entry and the other keys.
+    assert.deepEqual(await envelope(await lookup([only.key, lost.key, fixture.key])), {
+      results: [item(kept.key, [kept.value]), item(fixture.key, [fixture.value, fixture.blobName])],
+    });
+    // The rows go after the response, so the check waits for them.
+    const rows = `SELECT value_object FROM entries
+      WHERE scope_id = 'e2e' AND key IN (${sqlBytes(only.key)}, ${sqlBytes(lost.key)})`;
+    const until = Date.now() + 30000;
+    while ((await admin.sql(rows)).length > 1) {
+      assert.ok(Date.now() < until, 'The server did not drop the entries');
+      await delay(options.pollMs ?? 1000);
+    }
+    assert.deepEqual(await admin.sql(rows), [{ value_object: kept.valueObject }]);
+    assert.deepEqual(await admin.sql(accounting), [{ bytes_delta: 0, entries_delta: 0 }]);
+    // An object of another size is a fault: a fetch that reads it fails as a whole, and keeps the
+    // entry.
     try {
-      await admin.delete(fixture.valueObject);
+      await admin.put(fixture.valueObject, new Uint8Array(fixture.value.length + 1));
       await body(await lookup([fixture.key], 503));
-      // A fetch answers for every key it reads or fails as a whole.
       await body(await lookup([listed.key, fixture.key], 503));
       assert.deepEqual(newest(await envelope(await lookup([listed.key]))).value, listed.value);
-      await body(await lookup([bytes(`${prefix}-missing`)], 404));
     } finally {
       await admin.put(fixture.valueObject, fixture.value);
     }
+    assert.deepEqual(newest(await envelope(await lookup([fixture.key]))).value, fixture.value);
     try {
       await admin.delete(fixture.blobObject);
       await body(await call('e2e', `blob/${fixture.blobName}`, 404));
@@ -441,16 +466,26 @@ export async function runSuite(options: Options): Promise<Report> {
       });
     });
 
+  // The server asks for the length after it authorized the token, so this check needs a token
+  // that may store: a push's, or a pull request's while the namespace takes those.
+  if (options.writes || options.pullRequest !== undefined)
+    await check('a store without Content-Length gets 411 and reserves nothing', async () => {
+      const key = bytes(`${prefix}-no-length`);
+      const before = new Set(await uploads());
+      // A streamed body states no length.
+      const refused = await store(key, bytes('rejected'), undefined, { stream: true, status: 411 });
+      assert.equal(Buffer.from(await body(refused)).toString(), 'Length required');
+      assert.ok((await uploads()).every((id) => before.has(id)));
+      await body(await lookup([key], 404));
+    });
+
   if (options.writes) {
     await check('real GitHub OIDC permits opaque and empty HTTP stores', async () => {
       const key = new Uint8Array();
       const value = Uint8Array.of(0, 255, 159, 255);
       const empty = new Uint8Array();
       assert.deepEqual(await envelope(await store(key, value)), {});
-      assert.deepEqual(
-        await envelope(await store(key, value, empty, { blobFirst: true, stream: true })),
-        {},
-      );
+      assert.deepEqual(await envelope(await store(key, value, empty, { blobFirst: true })), {});
       assert.equal((await body(await call('e2e', `blob/${blobName(empty)}`, 200))).length, 0);
       // An entry without a blob has `null`, and an empty blob has a name.
       assert.deepEqual(entries(await envelope(await lookup([key]))).slice(0, 2), [
@@ -493,7 +528,9 @@ export async function runSuite(options: Options): Promise<Report> {
       assert.deepEqual(await admin.sql(held, [name]), [
         { entries: 2, blobs: 1, bytes: blob.length },
       ]);
-      // A name the namespace doesn't hold is a miss, and bytes need a name.
+      // A name the namespace doesn't hold is a miss, and bytes need a name. The metadata comes
+      // first, so the server refuses both stores before it reserves anything.
+      const before = new Set(await uploads());
       await body(
         await store(sharer, bytes('rejected'), undefined, {
           blobName: blobName(bytes(`absent-blob:${prefix}`)),
@@ -501,6 +538,7 @@ export async function runSuite(options: Options): Promise<Report> {
         }),
       );
       await body(await store(sharer, bytes('rejected'), blob, { blobName: null, status: 400 }));
+      assert.ok((await uploads()).every((id) => before.has(id)));
       assert.equal(entries(await envelope(await lookup([sharer]))).length, 1);
       // New bytes under the name replace it for every entry that names it.
       const replaced = bytes(`replaced-blob:${prefix}`);
@@ -609,9 +647,9 @@ export async function runSuite(options: Options): Promise<Report> {
         bytes(`expired-blob:${prefix}`),
       );
       const entry = `scope_id = 'e2e' AND key = ${sqlBytes(expired.key)}`;
-      const objects = [expired.valueObject, expired.blobObject];
       // An entry unused for its namespace's retention is gone for a fetch. Its blob stays until
-      // Cron deletes the entry.
+      // Cron deletes the entry. Cron deletes an entry that has been gone for the grace period,
+      // which a last use of 0 has.
       await admin.sql(`UPDATE entries SET used_at = 0 WHERE ${entry}`);
       await body(await lookup([expired.key], 404));
       if (options.cron) {
@@ -620,25 +658,30 @@ export async function runSuite(options: Options): Promise<Report> {
           assert.ok(Date.now() < until, 'Cron did not remove the entry');
           await delay(options.pollMs ?? 30000);
         }
+        // The run that deleted the row deleted the value object first, and queued nothing for it.
+        assert.equal(await admin.exists(expired.valueObject), false);
+        assert.deepEqual(
+          await admin.sql('SELECT count(*) AS queued FROM garbage WHERE object = ?', [
+            expired.valueObject,
+          ]),
+          [{ queued: 0 }],
+        );
         // The blob went with the last entry that named it.
         await body(await call('e2e', `blob/${expired.blobName}`, 404));
-        // Both objects wait out a grace period, which ends here for them.
-        assert.equal(
-          (
-            await admin.sql(
-              'UPDATE garbage SET delete_after = 0 WHERE object IN (?, ?) RETURNING object',
-              objects,
-            )
-          ).length,
-          2,
+        // The blob's object waits out a grace period, which ends here for it.
+        assert.deepEqual(
+          await admin.sql('UPDATE garbage SET delete_after = 0 WHERE object = ? RETURNING object', [
+            expired.blobObject,
+          ]),
+          [{ object: expired.blobObject }],
         );
         while (
-          (await admin.sql('SELECT object FROM garbage WHERE object IN (?, ?)', objects)).length
+          (await admin.sql('SELECT object FROM garbage WHERE object = ?', [expired.blobObject]))
+            .length
         ) {
-          assert.ok(Date.now() < until, 'Cron did not delete the objects');
+          assert.ok(Date.now() < until, 'Cron did not delete the blob object');
           await delay(options.pollMs ?? 30000);
         }
-        assert.equal(await admin.exists(expired.valueObject), false);
         assert.equal(await admin.exists(expired.blobObject), false);
         assert.deepEqual(await admin.sql(accounting), [{ bytes_delta: 0, entries_delta: 0 }]);
       }

@@ -1,6 +1,6 @@
 import { cborResponse, decodeStore, type StoreMetadata } from './cbor.ts';
 import { abandon, publish, recordMultipart, reserve, type Scope, type Upload } from './database.ts';
-import { badRequest, tooLarge, unavailable } from './errors.ts';
+import { badRequest, HttpError, tooLarge, unavailable } from './errors.ts';
 import { PART_SIZE, type Limits } from './limits.ts';
 import { boundaryFrom, multipart } from './multipart.ts';
 import { collect, contentLength, Deadline, Input } from './streams.ts';
@@ -73,6 +73,10 @@ async function uploadBlob(
 // - `blob` without bytes names a blob the namespace holds: the entry shares it, and the store gets
 //   `404` when the namespace holds none.
 // - Without `blob`, the entry has no blob. Bytes without a name are refused.
+// The store reserves room and writes its first object once it knows which of these it is. A
+// client sends the metadata first, so a store that can't succeed ends before it costs a row or an
+// object: `404` for a blob the namespace lacks, `400` for bytes without a name. When the bytes come
+// first, the store reserves before it reads them, and those refusals come after the upload.
 export async function store(
   request: Request,
   env: Env,
@@ -84,32 +88,44 @@ export async function store(
   stats: Observations,
 ): Promise<Response> {
   const boundary = boundaryFrom(request.headers.get('Content-Type'));
+  // The reservation is the request's length, so a request must state one.
   const length = contentLength(request, limits.store);
-  const upload = await deadline.run(
-    reserve(env.INDEX, scope, identity, length ?? limits.store, stats),
-  );
+  if (length === null) throw new HttpError(411, 'length_required');
+  let upload: Upload | undefined;
+  const reserved = async (shares: string | null) =>
+    (upload ??= await deadline.run(reserve(env.INDEX, scope, identity, length, stats, shares)));
   let input: Input | undefined;
   try {
-    input = new Input(request.body, Math.min(length ?? limits.store, limits.store), deadline);
+    input = new Input(request.body, length, deadline);
     let metadata: StoreMetadata | undefined;
+    let valueWritten = false;
     let blobSize: number | null = null;
+    const writeValue = async (target: Upload, value: Uint8Array) => {
+      stats.r2_operations++;
+      const result = await deadline.run(env.ARTIFACTS.put(target.value_object, value));
+      if (!result) unavailable();
+      valueWritten = true;
+    };
     for await (const part of multipart(input, boundary, limits.headers)) {
       if (part.name === 'metadata') {
         metadata = decodeStore(await collect(part.body, limits.metadata), limits);
-        stats.r2_operations++;
-        const result = await deadline.run(env.ARTIFACTS.put(upload.value_object, metadata.value));
-        if (!result) unavailable();
+        if (upload) await writeValue(upload, metadata.value);
       } else {
-        blobSize = await uploadBlob(env, upload, part.body, limits.blob, deadline, stats);
+        if (metadata && metadata.blob === null) badRequest();
+        const target = await reserved(null);
+        if (metadata && !valueWritten) await writeValue(target, metadata.value);
+        blobSize = await uploadBlob(env, target, part.body, limits.blob, deadline, stats);
       }
     }
-    if (!metadata || (length !== null && input.bytes !== length)) badRequest();
+    if (!metadata || input.bytes !== length) badRequest();
     if (blobSize !== null && metadata.blob === null) badRequest();
+    const target = await reserved(blobSize === null ? metadata.blob : null);
+    if (!valueWritten) await writeValue(target, metadata.value);
     deadline.check();
     await deadline.run(
       publish(
         env.INDEX,
-        upload,
+        target,
         { key: metadata.key, valueSize: metadata.value.length, blob: metadata.blob, blobSize },
         stats,
       ),
@@ -117,18 +133,21 @@ export async function store(
     // An empty map: a later version can add a field, which this version's clients ignore.
     return cborResponse({});
   } catch (error) {
-    // Publication is never deferred. Only cleanup can continue after the response.
-    ctx.waitUntil(
-      abandon(env.INDEX, upload.upload_id).catch(() => {
-        console.warn(
-          JSON.stringify({
-            operation: 'cleanup',
-            error: 'abandon_failed',
-            upload: upload.upload_id,
-          }),
-        );
-      }),
-    );
+    // Publication is never deferred. Only cleanup can continue after the response. A store that
+    // failed before it reserved left nothing behind.
+    const failed = upload;
+    if (failed)
+      ctx.waitUntil(
+        abandon(env.INDEX, failed.upload_id).catch(() => {
+          console.warn(
+            JSON.stringify({
+              operation: 'cleanup',
+              error: 'abandon_failed',
+              upload: failed.upload_id,
+            }),
+          );
+        }),
+      );
     throw error;
   } finally {
     stats.request_bytes = input?.bytes ?? 0;

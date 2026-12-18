@@ -27,7 +27,36 @@ jobs:
     name: Check deployment source
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      staging: ${{ steps.staging.outputs.allowed }}
     steps:
+      # Staging has one database, and main's code must keep working with it. A migration reaches
+      # staging from main only: a pull request that changes one runs the local checks alone.
+      # The deploy job runs only when this step says `true`, so a failure here deploys nothing.
+      - name: Decide whether this run may deploy to shared staging
+        id: staging
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          script: |
+            let allowed = true;
+            if (context.eventName === 'pull_request') {
+              const files = await github.paginate(github.rest.pulls.listFiles, {
+                ...context.repo, pull_number: context.issue.number, per_page: 100,
+              });
+              // GitHub lists at most 3000 files of a pull request. Past that the list may be cut.
+              allowed = files.length < 3000 && !files.some((file) =>
+                [file.filename, file.previous_filename].some((name) => name?.startsWith('migrations/')));
+              if (!allowed) {
+                await core.summary.addHeading('Remote cache staging').addRaw(
+                  'This pull request changes migrations/. Staging has one database, shared by main and every pull request, ' +
+                  'so a migration reaches it from main only. No live deployment passed verification for this PR.'
+                ).write();
+              }
+            }
+            core.setOutput('allowed', String(allowed));
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.REMOTE_CACHE_SOURCE_SHA }}
@@ -61,6 +90,7 @@ jobs:
     # the Cloudflare credentials, like fork PRs.
     if: >-
       vars.REMOTE_CACHE_DEPLOY_ENABLED == 'true' &&
+      needs.check.outputs.staging == 'true' &&
       github.event.pull_request.user.type != 'Bot' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
       (github.event_name != 'workflow_dispatch' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
@@ -128,6 +158,7 @@ jobs:
         env:
           DEPLOY_RESULT: ${{ needs.deploy.result }}
           CHECK_RESULT: ${{ needs.check.result }}
+          STAGING_ALLOWED: ${{ needs.check.outputs.staging }}
           DEPLOY_ENDPOINT: ${{ needs.deploy.outputs.endpoint }}
         with:
           script: |
@@ -152,6 +183,9 @@ jobs:
                 `Compare the deployment ID in the response with the artifact before manual verification. Closing this PR does not remove staging.`;
             } else if (process.env.CHECK_RESULT !== 'success') {
               status = `The source checks did not pass. No verified Cloudflare staging deployment is ready. See the [workflow run](${run}).`;
+            } else if (process.env.STAGING_ALLOWED !== 'true') {
+              status = `This pull request changes \`migrations/\`. Staging has one database, shared by main and every pull request, ` +
+                `so a migration reaches it from main only. The local checks passed. No live deployment passed verification.`;
             } else if (process.env.DEPLOY_RESULT === 'skipped') {
               status = `Cloudflare deployment is disabled. Configure the repository secrets and variables described in the [e2e plan](${docs}), ` +
                 `then set \`REMOTE_CACHE_DEPLOY_ENABLED=true\` and rerun this workflow. No live deployment passed verification.`;

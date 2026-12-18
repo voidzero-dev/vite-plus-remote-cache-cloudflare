@@ -1,0 +1,174 @@
+import assert from 'node:assert/strict';
+import { test } from 'vite-plus/test';
+import { bytes, harness } from './helpers.ts';
+import { cleanup, getScope, publish, recordUse, reserve, selectEntries } from '../src/database.ts';
+import { Observations } from '../src/observations.ts';
+
+// D1 bills the rows a statement reads and writes, and its Free plan allows 5 million rows read and
+// 100,000 rows written a day. These tests fill a namespace and hold each operation to a number of
+// rows that doesn't grow with what the namespace holds. SQLite plans a statement without
+// statistics here, as on a deployment that never ran `ANALYZE`.
+
+type Harness = Awaited<ReturnType<typeof harness>>;
+const ENTRIES = 5000;
+const exp = Math.floor(Date.now() / 1000) + 300;
+
+// Fill `test` with `count` keys of one entry each. Entry `i` was last used `i` seconds ago, and
+// `blobs` gives each a blob of its own.
+async function fill(h: Harness, count = ENTRIES, blobs = false): Promise<void> {
+  const numbers = `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ${count})`;
+  if (blobs)
+    await h.db
+      .prepare(`${numbers} INSERT INTO blobs (scope_id, name, object, size, stored_at)
+      SELECT 'test', 'blob-' || i, 'v2_/test/fill-' || i || '/blob', 100, unixepoch() FROM n`)
+      .run();
+  await h.db
+    .prepare(`${numbers} INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
+    SELECT 'test', CAST(printf('key-%06d', i) AS BLOB), 1, 'v2_/test/fill-' || i || '/value', 10,
+      ${blobs ? `'blob-' || i` : 'NULL'}, unixepoch() - i FROM n`)
+    .run();
+}
+
+async function count(h: Harness, table: string): Promise<number> {
+  return (await h.db.prepare(`SELECT count(*) AS n FROM ${table}`).first<{ n: number }>())!.n;
+}
+
+// One store of a new key, as the Worker runs it: read the namespace, reserve, publish.
+async function store(h: Harness, key: string, size = 100): Promise<Observations> {
+  const stats = new Observations();
+  const scope = await getScope(h.db, 'test', stats);
+  const upload = await reserve(h.db, scope, { exp }, size, stats);
+  await publish(
+    h.db,
+    upload,
+    { key: bytes(key), valueSize: 10, blob: null, blobSize: null },
+    stats,
+  );
+  return stats;
+}
+
+const cron = async (h: Harness) => {
+  const stats = new Observations();
+  // Miniflare's bucket is the binding the Worker gets, under Node's types.
+  const bucket = h.bucket as unknown as R2Bucket;
+  await cleanup({ INDEX: h.db, ARTIFACTS: bucket, GC_BATCH_SIZE: '16' }, stats);
+  return stats;
+};
+
+function within(stats: Observations, read: number, written: number, what: string): void {
+  const cost = `${what}: ${stats.d1_rows_read} rows read, ${stats.d1_rows_written} written`;
+  assert.ok(stats.d1_rows_read <= read, `${cost}, over ${read} read`);
+  assert.ok(stats.d1_rows_written <= written, `${cost}, over ${written} written`);
+}
+
+test('a store reads and writes a fixed number of rows in a namespace of thousands of entries', async () => {
+  const h = await harness();
+  try {
+    await fill(h);
+    within(await store(h, 'new'), 60, 10, 'a store with room');
+    // A second entry for a key, which the per-key limit looks at.
+    within(await store(h, 'new'), 60, 10, 'a store for a key that holds an entry');
+    assert.equal(await count(h, 'entries'), ENTRIES + 2);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a store in a full namespace drops what it must for a fixed number of rows', async () => {
+  const h = await harness();
+  try {
+    await fill(h, ENTRIES, true);
+    // At the entry limit: the store adds an entry, and the least recently used one leaves with its
+    // blob.
+    await h.db.prepare(`UPDATE scopes SET entry_limit = entry_count WHERE scope_id = 'test'`).run();
+    within(await store(h, 'at-entry-limit'), 150, 20, 'a store at the entry limit');
+    assert.equal(await count(h, 'entries'), ENTRIES);
+    assert.equal(await count(h, 'blobs'), ENTRIES - 1);
+    // At the byte limit: the reservation needs 50 bytes more than the namespace has left.
+    await h.db
+      .prepare(
+        `UPDATE scopes SET entry_limit = 1000000, byte_limit = charged_bytes + 50 WHERE scope_id = 'test'`,
+      )
+      .run();
+    within(await store(h, 'at-byte-limit'), 400, 20, 'a store at the byte limit');
+    assert.equal(await count(h, 'entries'), ENTRIES);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a Cron run with nothing to remove reads a few rows and writes none', async () => {
+  const h = await harness();
+  try {
+    await fill(h);
+    within(await cron(h), 30, 0, 'an idle Cron run');
+    assert.equal(await count(h, 'entries'), ENTRIES);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a Cron run removes expired entries for two written rows each, and their value objects at once', async () => {
+  const h = await harness();
+  try {
+    await fill(h);
+    // The 16 least recently used entries expired long ago.
+    const expired = await h.db
+      .prepare(
+        `UPDATE entries SET used_at = 0 WHERE scope_id = 'test' AND key > CAST(?1 AS BLOB)
+        RETURNING value_object`,
+      )
+      .bind(`key-${String(ENTRIES - 16).padStart(6, '0')}`)
+      .all<{ value_object: string }>();
+    assert.equal(expired.results.length, 16);
+    for (const { value_object } of expired.results) await h.bucket.put(value_object, 'value');
+    // Two rows per entry, the entry and its namespace's count, and two for the run.
+    within(await cron(h), 400, 16 * 2 + 2, 'a Cron run that removes 16 entries');
+    assert.equal(await count(h, 'entries'), ENTRIES - 16);
+    assert.equal((await h.bucket.list()).objects.length, 0);
+    assert.equal(await count(h, 'garbage'), 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('dropping an entry with a blob of its own reads a fixed number of rows', async () => {
+  const h = await harness();
+  try {
+    await fill(h, ENTRIES, true);
+    const dropped = await h.db
+      .prepare(`DELETE FROM entries WHERE scope_id = 'test' AND key = CAST('key-000042' AS BLOB)`)
+      .run();
+    assert.ok(dropped.meta.rows_read <= 20, `${dropped.meta.rows_read} rows read`);
+    assert.equal(await count(h, 'blobs'), ENTRIES - 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a fetch reads rows for the entries it returns, and recording their use writes two rows each', async () => {
+  const h = await harness();
+  try {
+    await fill(h);
+    const keys = Array.from({ length: 64 }, (_, i) =>
+      bytes(`key-${String(i + 1).padStart(6, '0')}`),
+    );
+    const stats = new Observations();
+    const entries = await selectEntries(h.db, 'test', keys, stats);
+    assert.equal(entries.length, 64);
+    within(stats, 64 * 6, 0, 'a fetch of 64 keys');
+    await h.db.prepare(`UPDATE entries SET used_at = unixepoch() - 2 * 86400`).run();
+    await recordUse(
+      h.db,
+      'test',
+      keys,
+      entries.map((entry) => `${entry.key}:${entry.seq}`),
+    );
+    const fresh = await h.db
+      .prepare(`SELECT count(*) AS n FROM entries WHERE used_at > unixepoch() - 60`)
+      .first<{ n: number }>();
+    assert.equal(fresh!.n, 64);
+  } finally {
+    await h.close();
+  }
+});

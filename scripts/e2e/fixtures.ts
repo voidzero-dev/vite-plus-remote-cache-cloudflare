@@ -51,8 +51,9 @@ export async function seed(
     await admin.put(blobObject, blob);
     // New bytes for a name the namespace holds move the name to the new object.
     await admin.sql(
-      `INSERT INTO blobs (scope_id, name, object, size) VALUES (?, ?, ?, ?)
-    ON CONFLICT (scope_id, name) DO UPDATE SET object = excluded.object, size = excluded.size`,
+      `INSERT INTO blobs (scope_id, name, object, size, stored_at) VALUES (?, ?, ?, ?, unixepoch())
+    ON CONFLICT (scope_id, name) DO UPDATE
+      SET object = excluded.object, size = excluded.size, stored_at = excluded.stored_at`,
       [scope, name, blobObject, blob.length],
     );
   }
@@ -66,11 +67,15 @@ export async function seed(
   return { scope, key, value, blob, blobName: name, valueObject, blobObject };
 }
 
-// An entry whose last use is older than its namespace's retention is gone for a fetch, and Cron
-// deletes it, its blob with the last entry that names it. A store in flight loses its lease, and
-// Cron removes it after the grace period.
+// An entry whose last use is older than its namespace's retention is gone for a fetch. Cron
+// deletes it once it has been gone for the grace period, which a last use of 0 has: the next runs
+// delete its row with its value object, and its blob with the last entry that names it. A store in
+// flight loses its lease, and Cron removes it after the grace period.
+// Rows that an earlier run retired are left alone, so a run writes only its own.
 export async function retireTestData(admin: Admin): Promise<void> {
-  await admin.sql(`UPDATE entries SET used_at = 0 WHERE scope_id IN ('e2e', 'other')`);
+  await admin.sql(
+    `UPDATE entries SET used_at = 0 WHERE scope_id IN ('e2e', 'other') AND used_at > 0`,
+  );
   await admin.sql(`UPDATE uploads SET lease_until = min(lease_until, unixepoch())
     WHERE scope_id IN ('e2e', 'other') AND state = 'uploading'`);
 }

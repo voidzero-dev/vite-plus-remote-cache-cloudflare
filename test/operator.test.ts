@@ -8,43 +8,74 @@ import {
   ApiError,
   type OperatorIO,
 } from '../scripts/operator.ts';
-import { bytes, harness } from './helpers.ts';
+import { blobName, bytes, decodeResponse, harness } from './helpers.ts';
 
 type Harness = Awaited<ReturnType<typeof harness>>;
 
-// An operator of a deployed cache. Its D1 queries run against the harness database, and `api`
-// answers its other Cloudflare API requests. It records what it prints and the `cf` commands it
-// runs.
-async function deployedOperator(h: Harness, api: (path: string) => unknown = () => ({})) {
+// An operator of a deployed cache. Its D1 queries run against the harness database. `api` answers
+// its other Cloudflare API requests, and sees each query first, so it can refuse one. The operator
+// records what it prints and the lifecycle rules it installs. `steps` lists every statement that
+// writes, every lifecycle installation and every `cf` command, in the order it issued them.
+// `written` lists the table of each statement that writes and the rows D1 counts as written.
+async function deployedOperator(
+  h: Harness,
+  cloudflare: {
+    api?: (path: string) => unknown;
+    cf?: (args: string[]) => void | Promise<void>;
+  } = {},
+) {
   const config = await readTemplate();
   const printed: string[] = [];
-  const commands: string[] = [];
+  const steps: string[] = [];
+  const written: { table: string; rows: number }[] = [];
+  const rules: unknown[] = [];
   const unexpected = async () => {
     throw new Error('Unexpected operator call');
   };
   const io: OperatorIO = {
     async api(path, _method, body) {
-      if (!path.endsWith('/query')) return api(path);
+      const answer = await cloudflare.api?.(path);
+      if (!path.endsWith('/query')) return answer ?? {};
       const { sql, params } = body as { sql: string; params: unknown[] };
-      return [
-        await h.db
-          .prepare(sql)
-          .bind(...params)
-          .all(),
-      ];
+      const result = await h.db
+        .prepare(sql)
+        .bind(...params)
+        .all();
+      if (!sql.startsWith('SELECT')) {
+        steps.push(sql);
+        written.push({
+          table: /^(?:UPDATE|INSERT INTO|DELETE FROM) (\w+)/.exec(sql)![1]!,
+          rows: result.meta.rows_written,
+        });
+      }
+      return [result];
     },
     github: unexpected,
     async readConfig() {
       return config;
     },
     writeConfig: unexpected,
-    lifecycle: unexpected,
+    async lifecycle(bucket, installed) {
+      steps.push(`lifecycle ${bucket}`);
+      rules.push(installed);
+    },
     async cf(args) {
-      commands.push(args.slice(0, 2).join(' '));
+      steps.push(args.join(' '));
+      await cloudflare.cf?.(args);
     },
     print: (message) => printed.push(message),
   };
-  return { config, io, printed, commands };
+  return { config, io, printed, steps, written, rules };
+}
+
+// The status of a response, with its body read: Miniflare wants each body read before the next
+// request.
+async function status(
+  response: Promise<{ status: number; arrayBuffer(): Promise<ArrayBuffer> }>,
+): Promise<number> {
+  const answered = await response;
+  await answered.arrayBuffer();
+  return answered.status;
 }
 
 // A store in flight: it reserved 100 bytes and wrote its value object, and its lease still runs.
@@ -57,9 +88,12 @@ async function uploadInFlight(h: Harness, scope: string, id: string) {
   await h.bucket.put(`v2_/${scope}/${id}/value`, 'value');
 }
 
-// The upload grace period passes: ended leases and dropped objects become due for Cron.
+// The grace period passes: every time the database recorded is ten minutes older.
 const passGracePeriod = (h: Harness) =>
   h.db.batch([
+    h.db.prepare('UPDATE scopes SET purged_at = purged_at - 600 WHERE purged_at > 0'),
+    h.db.prepare('UPDATE entries SET used_at = used_at - 600'),
+    h.db.prepare('UPDATE blobs SET stored_at = stored_at - 600'),
     h.db.prepare('UPDATE uploads SET lease_until = lease_until - 600'),
     h.db.prepare('UPDATE garbage SET delete_after = delete_after - 600'),
   ]);
@@ -258,6 +292,39 @@ test('operator upgrade applies migrations before deploying', async () => {
   assert.deepEqual(installed, lifecycleRules(['docs']));
 });
 
+test('operator help names every command and says what the entry limit counts', async () => {
+  const printed: string[] = [];
+  const unexpected = async () => {
+    throw new Error('Unexpected operator call');
+  };
+  const io: OperatorIO = {
+    api: unexpected,
+    github: unexpected,
+    cf: unexpected,
+    readConfig: unexpected,
+    writeConfig: unexpected,
+    lifecycle: unexpected,
+    print: (message) => printed.push(message),
+  };
+  await runOperator(['--help'], io);
+  await runOperator([], io);
+  assert.equal(printed.length, 2);
+  assert.equal(printed[0], printed[1]);
+  for (const command of [
+    'setup',
+    'bind',
+    'policy',
+    'deployment',
+    'status',
+    'upgrade',
+    'purge',
+    'teardown',
+  ])
+    assert.ok(printed[0]!.includes(command), command);
+  assert.match(printed[0]!, /--entry-limit counts entries/);
+  await assert.rejects(runOperator(['destroy'], io), /Unknown command/);
+});
+
 test('lifecycle rules delete the objects of earlier versions and none of this version', async () => {
   const rules = lifecycleRules(['test', 'other']);
   assert.deepEqual(rules, {
@@ -291,7 +358,7 @@ test('lifecycle rules delete the objects of earlier versions and none of this ve
   assert.ok(deleted('other/5f0c0a4e-6d0b-4c53-9a39-3f6f5b8e1c2d/blob'));
   const h = await harness();
   try {
-    assert.equal((await h.store(bytes('key'), bytes('value'), bytes('archive'))).status, 200);
+    assert.equal(await status(h.store(bytes('key'), bytes('value'), bytes('archive'))), 200);
     const objects = (await h.bucket.list()).objects.map((object) => object.key);
     assert.equal(objects.length, 2);
     for (const object of objects) assert.ok(!deleted(object), object);
@@ -384,19 +451,19 @@ test('operator setup creates resources and initializes an empty database', async
   }
 });
 
-test('teardown resumes after partial resource deletion', async () => {
+test('teardown resumes after a step failed', async () => {
   const config = await readTemplate();
-  let database = true,
-    bucket = true,
-    failDatabase = true,
-    failWorker = true;
-  const deleted: string[] = [];
+  // The resources that are gone, and the ones whose next deletion fails, by the first word of
+  // their `cf` command, which is the first segment of their API path too.
+  const gone = new Set<string>();
+  const failing = new Set(['workers', 'd1']);
+  const steps: string[] = [];
   const io: OperatorIO = {
     async api(path) {
-      if (path.endsWith('/query')) return [{ success: true, results: [{ count: 0 }] }];
-      if ((path.startsWith('/d1/') && !database) || (path.startsWith('/r2/') && !bucket))
-        throw new ApiError(404);
-      return {};
+      if (gone.has(path.split('/')[1]!)) throw new ApiError(404);
+      if (!path.endsWith('/query')) return {};
+      steps.push('disable');
+      return [{ success: true, results: [] }];
     },
     async github() {
       throw new Error('Unexpected GitHub request');
@@ -408,92 +475,108 @@ test('teardown resumes after partial resource deletion', async () => {
       throw new Error('Unexpected config write');
     },
     async lifecycle() {
-      throw new Error('Unexpected lifecycle write');
+      steps.push('rule');
     },
     print() {},
     async cf(args) {
-      if (args[0] === 'r2') {
-        bucket = false;
-        deleted.push('bucket');
-      } else if (args[0] === 'd1') {
-        if (failDatabase) {
-          failDatabase = false;
-          throw new Error('D1 deletion failed');
-        }
-        database = false;
-        deleted.push('database');
-      } else {
-        if (failWorker) {
-          failWorker = false;
-          throw new Error('Worker deletion failed');
-        }
-        deleted.push('worker');
-      }
+      const resource = args[0]!;
+      if (failing.delete(resource)) throw new Error(`${resource} deletion failed`);
+      gone.add(resource);
+      steps.push(`delete ${resource}`);
     },
   };
   const args = ['teardown', '--confirm', config.name];
-  await assert.rejects(runOperator(args, io), /D1 deletion failed/);
-  await assert.rejects(runOperator(args, io), /Worker deletion failed/);
+  await assert.rejects(runOperator(args, io), /workers deletion failed/);
+  assert.deepEqual(steps.splice(0), ['disable']);
+  // The Worker is gone. The rule is installed before the database goes.
+  await assert.rejects(runOperator(args, io), /d1 deletion failed/);
+  assert.deepEqual(steps.splice(0), ['disable', 'delete workers', 'rule']);
   await runOperator(args, io);
-  assert.deepEqual(deleted, ['bucket', 'database', 'worker']);
+  assert.deepEqual(steps.splice(0), ['disable', 'rule', 'delete d1', 'delete r2']);
 });
 
-test('purge withdraws one namespace, and Cron removes its entries, blobs and uploads', async () => {
+test('purge withdraws one namespace by one written row, and Cron removes its entries, blobs and uploads', async () => {
   const h = await harness();
-  const { io, printed } = await deployedOperator(h);
+  const { io, printed, written } = await deployedOperator(h);
   const rows = async (table: string, scope: string) =>
     (await h.db
       .prepare(`SELECT count(*) AS n FROM ${table} WHERE scope_id = ?`)
       .bind(scope)
       .first())!.n;
+  const held = async (scope: string) => [
+    await rows('entries', scope),
+    await rows('blobs', scope),
+    await rows('uploads', scope),
+  ];
   const objects = async (scope: string) =>
     (await h.bucket.list({ prefix: `v2_/${scope}/` })).objects.length;
+  const uses = async () =>
+    (
+      await h.db
+        .prepare(
+          'SELECT scope_id, hex(key) AS key, seq, used_at FROM entries ORDER BY scope_id, key, seq',
+        )
+        .all()
+    ).results;
   try {
     const other = {
       scope: 'other',
       token: await h.token({ aud: 'https://cache.example.com/projects/other' }),
     };
-    assert.equal((await h.store(bytes('key'), bytes('value'), bytes('archive'))).status, 200);
+    const archive = bytes('archive');
+    const name = await blobName(archive);
+    // Three entries of two keys. Two of them name one blob.
+    assert.equal(await status(h.store(bytes('key'), bytes('older'))), 200);
+    assert.equal(await status(h.store(bytes('key'), bytes('value'), archive)), 200);
     assert.equal(
-      (await h.store(bytes('key'), bytes('value'), bytes('archive'), other)).status,
+      await status(h.store(bytes('shared'), bytes('value'), undefined, { blobName: name })),
       200,
     );
+    assert.equal(await status(h.store(bytes('key'), bytes('value'), archive, other)), 200);
     await uploadInFlight(h, 'test', 'purged');
     await uploadInFlight(h, 'other', 'running');
+    const stored = await uses();
     await assert.rejects(
       runOperator(['purge', '--namespace', 'test', '--confirm', 'other'], io),
       /confirm/,
     );
+    assert.deepEqual(written, []);
     await runOperator(['purge', '--namespace', 'test', '--confirm', 'test'], io);
     assert.deepEqual(printed, [
-      'Namespace withdrawn. Cron will remove its data after the upload grace period.',
+      'Namespace withdrawn. Its data is gone for readers and stays gone when the namespace is enabled again. Cron removes the rows and objects in its batches.',
     ]);
 
-    // The namespace serves nothing from now on. Its entries are expired and its upload's lease
-    // has ended. The other namespace keeps its policy, its entry and its upload.
-    assert.equal((await h.fetch(bytes('key'))).status, 404);
+    // The purge wrote the namespace's row and its upload's lease. It wrote no entry: each one
+    // keeps its time of use.
+    assert.deepEqual(written, [
+      { table: 'scopes', rows: 1 },
+      { table: 'uploads', rows: 1 },
+    ]);
+    assert.deepEqual(await uses(), stored);
     assert.deepEqual(
       (
         await h.db
-          .prepare(
-            'SELECT scope_id, enabled, writes_enabled, policy_version FROM scopes ORDER BY scope_id',
-          )
+          .prepare(`SELECT scope_id, enabled, writes_enabled, policy_version,
+            purged_at > 0 AS purged, entry_count FROM scopes ORDER BY scope_id`)
           .all()
       ).results,
       [
-        { scope_id: 'other', enabled: 1, writes_enabled: 1, policy_version: 1 },
-        { scope_id: 'test', enabled: 0, writes_enabled: 0, policy_version: 2 },
-      ],
-    );
-    assert.deepEqual(
-      (
-        await h.db
-          .prepare('SELECT scope_id, used_at > 0 AS live FROM entries ORDER BY scope_id')
-          .all()
-      ).results,
-      [
-        { scope_id: 'other', live: 1 },
-        { scope_id: 'test', live: 0 },
+        {
+          scope_id: 'other',
+          enabled: 1,
+          writes_enabled: 1,
+          policy_version: 1,
+          purged: 0,
+          entry_count: 1,
+        },
+        {
+          scope_id: 'test',
+          enabled: 0,
+          writes_enabled: 0,
+          policy_version: 2,
+          purged: 1,
+          entry_count: 3,
+        },
       ],
     );
     assert.deepEqual(
@@ -509,100 +592,158 @@ test('purge withdraws one namespace, and Cron removes its entries, blobs and upl
         { upload_id: 'running', leased: 1 },
       ],
     );
+    assert.equal(await status(h.fetch(bytes('key'))), 404);
+    assert.equal(await status(h.blob(name)), 404);
 
-    // Cron drops the entries and their blob at once. The upload and the three objects, the
-    // entry's value and blob and the upload's value, wait out the grace period.
-    await h.cron();
-    assert.deepEqual(
-      [await rows('entries', 'test'), await rows('blobs', 'test'), await rows('uploads', 'test')],
-      [0, 0, 1],
+    // The operator enables the namespace again. What it held stays gone: for a fetch, for a
+    // download, and for a store that names the blob without bytes.
+    await runOperator(['policy', '--namespace', 'test', '--enabled', 'on', '--writes', 'on'], io);
+    assert.equal(await status(h.fetch([bytes('key'), bytes('shared')])), 404);
+    assert.equal(await status(h.blob(name)), 404);
+    assert.equal(
+      await status(h.store(bytes('shared'), bytes('value'), undefined, { blobName: name })),
+      404,
     );
-    assert.equal(await objects('test'), 3);
+    // A store after the purge is served, also within the second of the purge. Its key answers
+    // with the new entry alone.
+    const fresh = bytes('fresh archive');
+    assert.equal(await status(h.store(bytes('key'), bytes('fresh'), fresh)), 200);
+    assert.deepEqual(await decodeResponse(await h.fetch(bytes('key'))), {
+      results: [
+        { key: bytes('key'), entries: [{ value: bytes('fresh'), blob: await blobName(fresh) }] },
+      ],
+    });
+    assert.equal(await status(h.blob(await blobName(fresh))), 200);
+
+    // Cron leaves the purged rows until they have been gone for the grace period.
+    await h.cron();
+    assert.deepEqual(await held('test'), [4, 2, 1]);
+    assert.equal(await objects('test'), 7);
+    // Then one run deletes the three entries with their value objects, and the upload with its
+    // object. The blob went with the last entry that named it, and its object waits out a grace
+    // period of its own.
     await passGracePeriod(h);
     await h.cron();
-    assert.equal(await rows('uploads', 'test'), 0);
-    assert.equal(await objects('test'), 0);
+    assert.deepEqual(await held('test'), [1, 1, 0]);
+    assert.equal(await objects('test'), 3);
+    assert.equal((await h.db.prepare('SELECT count(*) AS n FROM garbage').first())!.n, 1);
+    await passGracePeriod(h);
+    await h.cron();
+    assert.equal(await objects('test'), 2);
     assert.equal((await h.db.prepare('SELECT count(*) AS n FROM garbage').first())!.n, 0);
+    // The namespace is charged for the entry stored after the purge and its blob.
     assert.deepEqual(
       await h.db
         .prepare("SELECT charged_bytes, entry_count FROM scopes WHERE scope_id = 'test'")
         .first(),
-      { charged_bytes: 0, entry_count: 0 },
+      { charged_bytes: bytes('fresh').length + fresh.length, entry_count: 1 },
     );
+    assert.equal(await status(h.fetch(bytes('key'))), 200);
 
-    assert.deepEqual(
-      [
-        await rows('entries', 'other'),
-        await rows('blobs', 'other'),
-        await rows('uploads', 'other'),
-      ],
-      [1, 1, 1],
-    );
+    // The other namespace keeps its entry, its blob and its upload.
+    assert.deepEqual(await held('other'), [1, 1, 1]);
     assert.equal(await objects('other'), 3);
-    assert.equal((await h.fetch(bytes('key'), 'other')).status, 200);
+    assert.equal(await status(h.fetch(bytes('key'), 'other')), 200);
   } finally {
     await h.close();
   }
 });
 
-test('teardown withdraws every namespace and keeps the bucket until Cron removed the data', async () => {
+test('teardown disables the deployment, deletes the Worker and the database, and leaves the objects to a lifecycle rule', async () => {
   const h = await harness();
-  const { config, io, commands } = await deployedOperator(h);
+  // The resources that are gone, by the first word of their `cf` command. R2 refuses to delete a
+  // bucket that holds objects.
+  const gone = new Set<string>();
+  const { config, io, printed, steps, written, rules } = await deployedOperator(h, {
+    api(path) {
+      const resource = resources[path.replace(/\/query$/, '')];
+      if (!resource) throw new Error(`Unexpected API request: ${path}`);
+      if (gone.has(resource)) throw new ApiError(404);
+    },
+    async cf(args) {
+      if (args[0] === 'r2' && (await h.bucket.list()).objects.length)
+        throw new Error('cf failed (exit 1)');
+      gone.add(args[0]!);
+    },
+  });
+  const database = config.d1_databases[0]!.database_id;
+  const bucket = config.r2_buckets[0]!.bucket_name;
+  // The API paths that tell the operator what exists.
+  const resources: Record<string, string> = {
+    [`/workers/workers/${config.name}`]: 'workers',
+    [`/d1/database/${database}`]: 'd1',
+    [`/r2/buckets/${bucket}`]: 'r2',
+  };
+  // One rule covers the whole bucket: R2 deletes each object and aborts each multipart upload
+  // after a day.
+  const rule = {
+    rules: [
+      {
+        id: 'remote-cache-teardown',
+        enabled: true,
+        conditions: { prefix: '' },
+        deleteObjectsTransition: { condition: { type: 'Age', maxAge: 86400 } },
+        abortMultipartUploadsTransition: { condition: { type: 'Age', maxAge: 86400 } },
+      },
+    ],
+  };
   const args = ['teardown', '--confirm', config.name];
-  const remaining = () =>
-    h.db
-      .prepare(`SELECT (SELECT count(*) FROM entries) AS entries, (SELECT count(*) FROM uploads) AS uploads,
-      (SELECT count(*) FROM garbage) AS garbage`)
-      .first();
+  const refused =
+    /The Worker and the database are gone\. R2 did not delete the bucket .* within about two days\. Repeat teardown then\./;
+  const entries = async () => (await h.db.prepare('SELECT * FROM entries').all()).results;
   try {
     const other = {
       scope: 'other',
       token: await h.token({ aud: 'https://cache.example.com/projects/other' }),
     };
-    assert.equal((await h.store(bytes('key'), bytes('value'), bytes('archive'))).status, 200);
-    assert.equal(
-      (await h.store(bytes('key'), bytes('value'), bytes('archive'), other)).status,
-      200,
-    );
+    assert.equal(await status(h.store(bytes('key'), bytes('value'), bytes('archive'))), 200);
+    assert.equal(await status(h.store(bytes('key'), bytes('value'), bytes('archive'), other)), 200);
     await uploadInFlight(h, 'other', 'running');
+    const stored = await entries();
+    assert.equal(stored.length, 2);
 
-    // The first run withdraws the data of every namespace and deletes no resource.
-    await assert.rejects(runOperator(args, io), /entries, uploads and garbage reach zero/);
-    assert.deepEqual(commands, []);
-    assert.deepEqual(await h.db.prepare('SELECT enabled, writes_enabled FROM deployment').first(), {
-      enabled: 0,
-      writes_enabled: 0,
-    });
-    assert.equal((await h.fetch(bytes('key'))).status, 404);
-    assert.equal((await h.fetch(bytes('key'), 'other')).status, 404);
-    assert.equal(
-      (await h.db.prepare('SELECT count(*) AS n FROM entries WHERE used_at > 0').first())!.n,
-      0,
-    );
-    assert.equal(
-      (await h.db
-        .prepare('SELECT count(*) AS n FROM uploads WHERE lease_until > unixepoch()')
-        .first())!.n,
-      0,
-    );
+    // One run takes every step. R2 refuses the last one while the bucket holds objects.
+    await assert.rejects(runOperator(args, io), refused);
+    assert.deepEqual(steps.splice(0), [
+      'UPDATE deployment SET enabled = 0, writes_enabled = 0',
+      `workers delete ${config.name} --force`,
+      `lifecycle ${bucket}`,
+      `d1 delete ${database} --force`,
+      `r2 buckets delete ${bucket} --force`,
+    ]);
+    assert.deepEqual(rules, [rule]);
+    // The run wrote one row, the deployment's. No Cron run came before the database went: it
+    // still holds every entry, as stored, and the upload.
+    assert.deepEqual(written, [{ table: 'deployment', rows: 1 }]);
+    assert.deepEqual(await entries(), stored);
+    assert.equal((await h.db.prepare('SELECT count(*) AS n FROM uploads').first())!.n, 1);
+    // The harness Worker outlives its deletion here, and shows what the first step did.
+    assert.equal(await status(h.fetch(bytes('key'))), 404);
+    assert.equal(await status(h.fetch(bytes('key'), 'other')), 404);
 
-    // Cron drops the entries. Their objects wait out the grace period, and so does the upload.
-    await h.cron();
-    assert.deepEqual(await remaining(), { entries: 0, uploads: 1, garbage: 4 });
-    await assert.rejects(runOperator(args, io), /reach zero/);
-    // Objects that Cron has yet to delete keep the bucket, with no entry or upload left.
-    await h.db.prepare('UPDATE uploads SET lease_until = lease_until - 600').run();
-    await h.cron();
-    assert.deepEqual(await remaining(), { entries: 0, uploads: 0, garbage: 4 });
-    await assert.rejects(runOperator(args, io), /reach zero/);
-    assert.deepEqual(commands, []);
+    // A repeat finds the Worker and the database gone. It installs the rule again and tries the
+    // bucket, which R2 still refuses.
+    await assert.rejects(runOperator(args, io), refused);
+    assert.deepEqual(steps.splice(0), [
+      `lifecycle ${bucket}`,
+      `r2 buckets delete ${bucket} --force`,
+    ]);
+    assert.deepEqual(printed, []);
 
-    await passGracePeriod(h);
-    await h.cron();
-    assert.deepEqual(await remaining(), { entries: 0, uploads: 0, garbage: 0 });
-    assert.equal((await h.bucket.list()).objects.length, 0);
+    // The rule emptied the bucket: the repeat deletes it.
+    for (const object of (await h.bucket.list()).objects) await h.bucket.delete(object.key);
     await runOperator(args, io);
-    assert.deepEqual(commands, ['r2 buckets', 'd1 delete', 'workers delete']);
+    assert.deepEqual(steps.splice(0), [
+      `lifecycle ${bucket}`,
+      `r2 buckets delete ${bucket} --force`,
+    ]);
+    assert.deepEqual(rules, [rule, rule, rule]);
+    assert.deepEqual(printed, ['Removed cache storage and Worker.']);
+
+    // A run that finds nothing left takes no step.
+    await runOperator(args, io);
+    assert.deepEqual(steps, []);
+    assert.deepEqual(written, [{ table: 'deployment', rows: 1 }]);
   } finally {
     await h.close();
   }
@@ -611,25 +752,26 @@ test('teardown withdraws every namespace and keeps the bucket until Cron removed
 test('status reports the policies and what the cache tables hold', async () => {
   const h = await harness();
   let databaseBytes = 123;
-  const { io, printed } = await deployedOperator(h, () => ({ file_size: databaseBytes }));
+  const { io, printed } = await deployedOperator(h, {
+    api: () => ({ file_size: databaseBytes }),
+  });
   try {
-    // Three entries of one key, the last two with one blob name: the second bytes for the name
-    // replace the first, whose object waits for Cron.
+    // Three entries of one key, which the namespace counts as three. The last two give one blob
+    // name: the second bytes for the name replace the first, whose object waits for Cron.
     const other = {
       scope: 'other',
       token: await h.token({ aud: 'https://cache.example.com/projects/other' }),
     };
-    assert.equal((await h.store(bytes('key'), bytes('aa'))).status, 200);
+    assert.equal(await status(h.store(bytes('key'), bytes('aa'))), 200);
     assert.equal(
-      (await h.store(bytes('key'), bytes('bbb'), bytes('first'), { blobName: 'archive' })).status,
+      await status(h.store(bytes('key'), bytes('bbb'), bytes('first'), { blobName: 'archive' })),
       200,
     );
     assert.equal(
-      (await h.store(bytes('key'), bytes('cccc'), bytes('second!'), { blobName: 'archive' }))
-        .status,
+      await status(h.store(bytes('key'), bytes('cccc'), bytes('second!'), { blobName: 'archive' })),
       200,
     );
-    assert.equal((await h.store(bytes('key'), bytes('d'), undefined, other)).status, 200);
+    assert.equal(await status(h.store(bytes('key'), bytes('d'), undefined, other)), 200);
     await uploadInFlight(h, 'test', 'running');
     await runOperator(['deployment', '--writes', 'off', '--entry-limit', '5000'], io);
 
@@ -647,7 +789,7 @@ test('status reports the policies and what the cache tables hold', async () => {
           [scope['charged_bytes'], scope['entry_count']],
         ]),
       ),
-      { test: [2 + 3 + 4 + 7 + 100, 1], other: [1, 1] },
+      { test: [2 + 3 + 4 + 7 + 100, 3], other: [1, 1] },
     );
     // The deployment's usage is the sum over its namespaces.
     assert.deepEqual(report.usage, {
@@ -656,7 +798,7 @@ test('status reports the policies and what the cache tables hold', async () => {
       uploads: 1,
       garbage: 1,
       charged_bytes: 117,
-      entry_count: 2,
+      entry_count: 4,
     });
     assert.equal(report.database_bytes, 123);
     assert.equal(report.warning, undefined);
