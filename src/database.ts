@@ -58,7 +58,7 @@ const OBJECT_PREFIX = 'v2_/';
 // many as it drops. Each entry a round looks at costs about six rows read.
 const EVICTION_SCAN = [16, 64, 256, 512];
 // How many times a store drops entries to make room before it gives up: once per window. With
-// these rounds, one store runs 38 statements at most, before and after publication together.
+// these rounds, one store runs 37 statements at most, before and after publication together.
 // D1 Free allows 50 an invocation.
 const ROOM_ROUNDS = EVICTION_SCAN.length;
 // What `e` must be to exist for readers: used within its namespace `s`'s retention, and since the
@@ -400,7 +400,7 @@ export async function recordMultipart(
   const result = await measured(
     db
       .prepare(
-        `UPDATE uploads SET multipart_id = ? WHERE upload_id = ? AND state = 'uploading' AND lease_until > unixepoch()`,
+        `UPDATE uploads SET multipart_id = ? WHERE upload_id = ? AND lease_until > unixepoch()`,
       )
       .bind(multipartId, upload.upload_id)
       .run(),
@@ -409,7 +409,10 @@ export async function recordMultipart(
   if (result.meta.changes !== 1) unavailable();
 }
 
-// Add the upload's entry to its key, in one transaction: a zero-row guard changes nothing.
+// Add the upload's entry to its key, in one transaction. The first statement inserts the entry if
+// the upload may still publish: its lease and token are valid, and the policy is the one it
+// reserved under. Every later statement acts only if that entry exists, so a guard that fails
+// changes nothing. No statement marks the upload first: that would be a written row per store.
 // - `blobSize` is the size of the bytes the store sent for `blob`. They take the name, and the
 //   `replace_blob` trigger queues the object the name held before.
 // - Without bytes, the entry names a blob the namespace holds. The check and the entry share the
@@ -427,50 +430,48 @@ export async function publish(
   stats?: Observations,
 ): Promise<void> {
   const key = binary(entry.key);
-  const published = `EXISTS (SELECT 1 FROM uploads WHERE upload_id = ?1 AND state = 'published')`;
+  // The entry this publication added: the one of the key that holds the upload's value object.
+  const published = `EXISTS (SELECT 1 FROM uploads own JOIN entries e
+    ON e.scope_id = own.scope_id AND e.key = ?2 AND e.value_object = own.value_object
+    WHERE own.upload_id = ?1)`;
   const statements = [
-    db
-      .prepare(`UPDATE uploads SET state = 'published'
-      WHERE upload_id = ?1 AND state = 'uploading' AND lease_until > unixepoch() AND token_exp > unixepoch()
-        AND EXISTS (
-          SELECT 1 FROM scopes s, deployment d WHERE s.scope_id = uploads.scope_id
-            AND s.policy_version = uploads.policy_version AND s.enabled = 1 AND s.writes_enabled = 1
-            AND d.enabled = 1 AND d.writes_enabled = 1)
-        AND (?2 IS NULL OR ?3 IS NOT NULL OR EXISTS (
-          SELECT 1 FROM blobs b JOIN scopes s ON s.scope_id = b.scope_id
-          WHERE b.scope_id = uploads.scope_id AND b.name = ?2 AND b.stored_at > s.purged_at))
-      RETURNING upload_id`)
-      .bind(upload.upload_id, entry.blob, entry.blobSize),
-    ...(entry.blobSize === null
-      ? []
-      : [
-          db
-            .prepare(`INSERT INTO blobs (scope_id, name, object, size, stored_at)
-        SELECT u.scope_id, ?2, u.blob_object, ?3, ${NOW}
-        FROM uploads u JOIN scopes s ON s.scope_id = u.scope_id
-        WHERE u.upload_id = ?1 AND u.state = 'published'
-        ON CONFLICT (scope_id, name) DO UPDATE
-          SET object = excluded.object, size = excluded.size, stored_at = excluded.stored_at`)
-            .bind(upload.upload_id, entry.blob, entry.blobSize),
-        ]),
     db
       .prepare(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
       SELECT u.scope_id, ?2,
         (SELECT coalesce(max(seq), 0) + 1 FROM entries e WHERE e.scope_id = u.scope_id AND e.key = ?2),
         u.value_object, ?3, ?4, ${NOW}
-      FROM uploads u JOIN scopes s ON s.scope_id = u.scope_id
-      WHERE u.upload_id = ?1 AND u.state = 'published' RETURNING seq`)
-      .bind(upload.upload_id, key, entry.valueSize, entry.blob),
+      FROM uploads u JOIN scopes s ON s.scope_id = u.scope_id CROSS JOIN deployment d
+      WHERE u.upload_id = ?1 AND u.lease_until > unixepoch() AND u.token_exp > unixepoch()
+        AND s.policy_version = u.policy_version AND s.enabled = 1 AND s.writes_enabled = 1
+        AND d.enabled = 1 AND d.writes_enabled = 1
+        AND (?4 IS NULL OR ?5 IS NOT NULL OR EXISTS (
+          SELECT 1 FROM blobs b
+          WHERE b.scope_id = u.scope_id AND b.name = ?4 AND b.stored_at > s.purged_at))
+      RETURNING seq`)
+      .bind(upload.upload_id, key, entry.valueSize, entry.blob, entry.blobSize),
+    ...(entry.blobSize === null
+      ? []
+      : [
+          db
+            .prepare(`INSERT INTO blobs (scope_id, name, object, size, stored_at)
+        SELECT u.scope_id, ?3, u.blob_object, ?4, ${NOW}
+        FROM uploads u JOIN scopes s ON s.scope_id = u.scope_id
+        WHERE u.upload_id = ?1 AND ${published}
+        ON CONFLICT (scope_id, name) DO UPDATE
+          SET object = excluded.object, size = excluded.size, stored_at = excluded.stored_at`)
+            .bind(upload.upload_id, key, entry.blob, entry.blobSize),
+        ]),
     db
-      .prepare(`DELETE FROM entries WHERE scope_id = ?2 AND key = ?3 AND ${published} AND seq IN (
-        SELECT seq FROM entries WHERE scope_id = ?2 AND key = ?3
-          AND seq < (SELECT max(seq) FROM entries WHERE scope_id = ?2 AND key = ?3)
+      .prepare(`DELETE FROM entries WHERE scope_id = ?3 AND key = ?2 AND ${published} AND seq IN (
+        SELECT seq FROM entries WHERE scope_id = ?3 AND key = ?2
+          AND seq < (SELECT max(seq) FROM entries WHERE scope_id = ?3 AND key = ?2)
         ORDER BY +used_at DESC, seq DESC
-        LIMIT -1 OFFSET (SELECT entries_per_key - 1 FROM scopes WHERE scope_id = ?2))`)
-      .bind(upload.upload_id, upload.scope_id, key),
+        LIMIT -1 OFFSET (SELECT entries_per_key - 1 FROM scopes WHERE scope_id = ?3))`)
+      .bind(upload.upload_id, key, upload.scope_id),
     db
-      .prepare(`DELETE FROM uploads WHERE upload_id = ?1 AND state = 'published'`)
-      .bind(upload.upload_id),
+      .prepare(`DELETE FROM uploads WHERE upload_id = ?1 AND EXISTS (SELECT 1 FROM entries e
+        WHERE e.scope_id = uploads.scope_id AND e.key = ?2 AND e.value_object = uploads.value_object)`)
+      .bind(upload.upload_id, key),
     db.prepare(USAGE).bind(upload.scope_id, entry.blob),
   ];
   let results: D1Result[];
@@ -487,7 +488,7 @@ export async function publish(
   }
   // The entry is stored. Making room for it is best effort: the next store tries again. The new
   // entry stays whatever the others' recorded times are.
-  const added = results[entry.blobSize === null ? 1 : 2]!.results[0] as { seq: number };
+  const added = results[0]!.results[0] as { seq: number };
   const keep = { scope: upload.scope_id, key: entry.key, seq: added.seq };
   try {
     for (let round = 0; usage && round < ROOM_ROUNDS; round++) {
@@ -507,9 +508,7 @@ export async function publish(
 export async function abandon(db: D1Database, id: string): Promise<void> {
   // The upload keeps its charge during the grace period, for R2 operations that finish late.
   await db
-    .prepare(
-      `UPDATE uploads SET lease_until = min(lease_until, unixepoch()) WHERE upload_id = ? AND state = 'uploading'`,
-    )
+    .prepare(`UPDATE uploads SET lease_until = min(lease_until, unixepoch()) WHERE upload_id = ?`)
     .bind(id)
     .run();
 }
@@ -586,7 +585,7 @@ export async function cleanup(
   try {
     const abandoned = await measured(
       env.INDEX.prepare(`SELECT upload_id, value_object, blob_object, multipart_id FROM uploads
-      WHERE state = 'uploading' AND lease_until <= unixepoch() - ?1 LIMIT ?2`)
+      WHERE lease_until <= unixepoch() - ?1 LIMIT ?2`)
         .bind(GRACE_SECONDS, limit)
         .all<Upload & { multipart_id: string | null }>(),
       stats,
@@ -610,7 +609,7 @@ export async function cleanup(
         removable.flatMap((upload) => [upload.value_object, upload.blob_object]),
       );
       await measured(
-        env.INDEX.prepare(`DELETE FROM uploads WHERE state = 'uploading' AND lease_until <= unixepoch() - ?1
+        env.INDEX.prepare(`DELETE FROM uploads WHERE lease_until <= unixepoch() - ?1
         AND upload_id IN (SELECT value FROM json_each(?2))`)
           .bind(GRACE_SECONDS, JSON.stringify(removable.map((upload) => upload.upload_id)))
           .run(),

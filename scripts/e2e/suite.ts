@@ -221,9 +221,9 @@ export async function runSuite(options: Options): Promise<Report> {
   function storeToken(): Promise<string> {
     return options.token(`${origin}/projects/e2e`);
   }
-  // A namespace is charged for its uploads in flight, its entries' values and its blobs, and
-  // counts its entries. Real Cron can delete older runs during a check, so the checks compare
-  // these invariants rather than totals.
+  // A namespace is charged for what its uploads in flight reserve, its entries' values and its
+  // blobs, and counts its entries. Real Cron can delete older runs during a check, so the checks
+  // compare these invariants rather than totals.
   const accounting = `SELECT
     (SELECT coalesce(sum(charged_bytes), 0) FROM scopes)
       - (SELECT coalesce(sum(charged_bytes), 0) FROM uploads)
@@ -231,7 +231,8 @@ export async function runSuite(options: Options): Promise<Report> {
       - (SELECT coalesce(sum(size), 0) FROM blobs) AS bytes_delta,
     (SELECT coalesce(sum(entry_count), 0) FROM scopes)
       - (SELECT count(*) FROM entries) AS entries_delta`;
-  // The stores in flight. A refused store that reserved nothing adds none.
+  // The stores in flight, and the failed ones that wait for Cron. A store that the server refuses
+  // before it reserves adds none.
   const uploads = async () =>
     (await admin.sql('SELECT upload_id FROM uploads')).map((row) => row['upload_id']);
   const fixture = await check('deployed revision and D1/R2 readiness', async () => {
@@ -602,35 +603,58 @@ export async function runSuite(options: Options): Promise<Report> {
         'byte_limit'
       ];
       assert.equal(typeof limit, 'number');
-      // An entry used less recently than this run's others, and larger than the store that needs
-      // room: making room never reaches the entries used since.
-      const idle = await seed(admin, 'e2e', `${prefix}-idle`, new Uint8Array(8192));
-      await admin.sql(
-        `UPDATE entries SET used_at = unixepoch() - 3600 WHERE scope_id = 'e2e' AND key = ${sqlBytes(idle.key)}`,
+      // A store whose request is longer than `unreserved` reserves its length before it writes. A
+      // shorter one reserves nothing, and its bytes count once it has published.
+      const reserving = new Uint8Array(defaults.unreserved + 1).fill(83);
+      // Two entries used less recently than this run's others, each larger than the store that
+      // takes its room: making room never reaches the entries used since.
+      const idle = await Promise.all(
+        [2 * defaults.unreserved, 8192].map((size, i) =>
+          seed(admin, 'e2e', `${prefix}-idle-${i}`, new Uint8Array(size)),
+        ),
       );
-      try {
-        // A store larger than the namespace's limit is refused, and drops nothing.
-        await admin.sql("UPDATE scopes SET byte_limit = 1 WHERE scope_id = 'e2e'");
-        await body(await store(fixture.key, bytes('rejected'), undefined, { status: 413 }));
-        assert.deepEqual(newest(await envelope(await lookup([idle.key]))).value, idle.value);
-        // A full namespace refuses no store: its least recently used entries go to make room.
-        await admin.sql("UPDATE scopes SET byte_limit = charged_bytes WHERE scope_id = 'e2e'");
-        assert.deepEqual(await envelope(await store(bytes(`${prefix}-room`), bytes('room'))), {});
+      await admin.sql(
+        `UPDATE entries SET used_at = unixepoch() - 3600 WHERE scope_id = 'e2e'
+          AND key IN (${idle.map((entry) => sqlBytes(entry.key)).join(', ')})`,
+      );
+      const fits = async () =>
         assert.deepEqual(
           await admin.sql(
             "SELECT charged_bytes <= byte_limit AS fits FROM scopes WHERE scope_id = 'e2e'",
           ),
           [{ fits: 1 }],
         );
+      try {
+        // A store that reserves more than the namespace's limit is refused, and drops nothing.
+        await admin.sql("UPDATE scopes SET byte_limit = 1 WHERE scope_id = 'e2e'");
+        await body(await store(fixture.key, reserving, undefined, { status: 413 }));
+        assert.deepEqual(await envelope(await lookup(idle.map((entry) => entry.key))), {
+          results: idle.map((entry) => item(entry.key, [entry.value])),
+        });
+        // A full namespace refuses no store: its least recently used entries go to make room.
+        // They go before the upload of a store that reserves.
+        await admin.sql("UPDATE scopes SET byte_limit = charged_bytes WHERE scope_id = 'e2e'");
+        assert.deepEqual(await envelope(await store(bytes(`${prefix}-reserved`), reserving)), {});
+        await fits();
+        // They go after the publication of a store that reserves nothing.
+        await admin.sql("UPDATE scopes SET byte_limit = charged_bytes WHERE scope_id = 'e2e'");
+        assert.deepEqual(await envelope(await store(bytes(`${prefix}-room`), bytes('room'))), {});
+        await fits();
       } finally {
         await admin.sql("UPDATE scopes SET byte_limit = ? WHERE scope_id = 'e2e'", [Number(limit)]);
       }
-      assert.deepEqual(await envelope(await lookup([bytes(`${prefix}-room`), fixture.key])), {
-        results: [
-          item(bytes(`${prefix}-room`), [bytes('room')]),
-          item(fixture.key, [fixture.value, fixture.blobName]),
-        ],
-      });
+      assert.deepEqual(
+        await envelope(
+          await lookup([bytes(`${prefix}-reserved`), bytes(`${prefix}-room`), fixture.key]),
+        ),
+        {
+          results: [
+            item(bytes(`${prefix}-reserved`), [reserving]),
+            item(bytes(`${prefix}-room`), [bytes('room')]),
+            item(fixture.key, [fixture.value, fixture.blobName]),
+          ],
+        },
+      );
       assert.deepEqual(await admin.sql(accounting), [{ bytes_delta: 0, entries_delta: 0 }]);
     });
     if (options.full)

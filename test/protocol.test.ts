@@ -391,6 +391,25 @@ test('limits default to the tested values, and a deployment can only lower them'
     );
 });
 
+test('a deployment can lower the length a store sends without a reservation, and neither raise it nor set it to 0', () => {
+  // A store whose request is at most 64 KiB reserves nothing.
+  assert.equal(defaults.unreserved, 64 * 1024);
+  assert.equal(limitsFrom('{}').unreserved, 64 * 1024);
+  // At 1 every store reserves: no request is that short.
+  for (const unreserved of [1, 512, defaults.unreserved])
+    assert.deepEqual(limitsFrom(JSON.stringify({ unreserved })), { ...defaults, unreserved });
+  const refused = /Limits must be positive integers no larger than the tested defaults/;
+  for (const unreserved of [0, -1, 1.5, '1024', null, defaults.unreserved + 1, defaults.store])
+    assert.throws(
+      () => limitsFrom(JSON.stringify({ unreserved })),
+      refused,
+      JSON.stringify(unreserved),
+    );
+  // It depends on no other limit. Under a store limit below it, no store reserves.
+  const short = { key: 16, value: 64, metadata: 208, blob: 1024, store: 2256 };
+  assert.equal(limitsFrom(JSON.stringify(short)).unreserved, defaults.unreserved);
+});
+
 test('a limit named like a property that every object inherits is refused as an unknown name', () => {
   const unknown = /Limits must be positive integers no larger than the tested defaults/;
   for (const name of ['toString', 'constructor', 'hasOwnProperty', 'valueOf', '__proto__'])

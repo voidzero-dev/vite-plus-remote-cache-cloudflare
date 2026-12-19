@@ -34,11 +34,11 @@ END;
 
 -- A store in flight. The row exists before the store writes an object, so cleanup can find every
 -- object a failed store left. `charged_bytes` reserves the request's length until publication.
--- Publication marks the row `published`, adds the entry and deletes the row in one transaction.
+-- Publication adds the entry and deletes the row in one transaction. A small store reserves
+-- nothing, so its row holds 0 and the triggers below write no row for it.
 CREATE TABLE uploads (
   upload_id TEXT PRIMARY KEY,
   scope_id TEXT NOT NULL REFERENCES scopes(scope_id),
-  state TEXT NOT NULL DEFAULT 'uploading' CHECK (state IN ('uploading', 'published')),
   policy_version INTEGER NOT NULL,
   token_exp INTEGER NOT NULL,
   lease_until INTEGER NOT NULL,
@@ -94,10 +94,10 @@ INSERT INTO cleanup (id) VALUES (1);
 
 -- `charged_bytes` of a namespace covers its uploads in flight, its entries' values and its blobs.
 -- `entry_count` counts its entries, which is what its rows in D1 and its value objects follow.
-CREATE TRIGGER charge_upload AFTER INSERT ON uploads BEGIN
+CREATE TRIGGER charge_upload AFTER INSERT ON uploads WHEN NEW.charged_bytes > 0 BEGIN
   UPDATE scopes SET charged_bytes = charged_bytes + NEW.charged_bytes WHERE scope_id = NEW.scope_id;
 END;
-CREATE TRIGGER release_upload AFTER DELETE ON uploads BEGIN
+CREATE TRIGGER release_upload AFTER DELETE ON uploads WHEN OLD.charged_bytes > 0 BEGIN
   UPDATE scopes SET charged_bytes = charged_bytes - OLD.charged_bytes WHERE scope_id = OLD.scope_id;
 END;
 CREATE TRIGGER charge_blob AFTER INSERT ON blobs BEGIN

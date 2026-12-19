@@ -14,6 +14,36 @@ const modes = [
   { mode: 'push full', event: 'push', full: true, checks: 18, runs: 1 },
 ];
 
+type Harness = Awaited<ReturnType<typeof harness>>;
+
+// The administrator of a deployment, as the suite uses it, and the rows that D1 counts as written
+// by its statements.
+function administrator(h: Harness): { admin: Admin; written: () => number } {
+  let written = 0;
+  const admin: Admin = {
+    async sql(sql, params = []) {
+      // The suite polls with these statements while it waits for Cron.
+      if (/^SELECT (seq FROM entries|object FROM garbage) WHERE /.test(sql)) await h.cron();
+      const result = await h.db
+        .prepare(sql)
+        .bind(...params)
+        .all();
+      written += result.meta.rows_written;
+      return result.results;
+    },
+    async put(key, value) {
+      await h.bucket.put(key, value);
+    },
+    async delete(key) {
+      await h.bucket.delete(key);
+    },
+    async exists(key) {
+      return (await h.bucket.head(key)) !== null;
+    },
+  };
+  return { admin, written: () => written };
+}
+
 for (const { mode, event, full, checks, runs } of modes)
   test(`deployed HTTP suite runs against workerd: ${mode}`, async () => {
     const writes = event === 'push';
@@ -31,29 +61,7 @@ for (const { mode, event, full, checks, runs } of modes)
       VALUES (?, ?, 'owner/repo', '123', '456', 1)`)
           .bind(scope, `https://cache.example.com/projects/${scope}`)
           .run();
-      // The rows that D1 counts as written by the administrator's statements.
-      let written = 0;
-      const admin: Admin = {
-        async sql(sql, params = []) {
-          // The suite polls with these statements while it waits for Cron.
-          if (/^SELECT (seq FROM entries|object FROM garbage) WHERE /.test(sql)) await h.cron();
-          const result = await h.db
-            .prepare(sql)
-            .bind(...params)
-            .all();
-          written += result.meta.rows_written;
-          return result.results;
-        },
-        async put(key, value) {
-          await h.bucket.put(key, value);
-        },
-        async delete(key) {
-          await h.bucket.delete(key);
-        },
-        async exists(key) {
-          return (await h.bucket.head(key)) !== null;
-        },
-      };
+      const { admin, written } = administrator(h);
       // Reuse storage for consecutive smoke runs, including previous test entries.
       for (let attempt = 0; attempt < runs; attempt++) {
         const manual = await seedManual(admin, 'suite-local');
@@ -120,9 +128,9 @@ for (const { mode, event, full, checks, runs } of modes)
           [{ live: 1 }],
         );
         // A repeated retirement leaves the retired rows alone: it writes no row.
-        const retired = written;
+        const retired = written();
         await retireTestData(admin);
-        assert.equal(written, retired);
+        assert.equal(written(), retired);
       }
       // No store that the server refused left an upload behind.
       assert.deepEqual(await admin.sql('SELECT count(*) AS left FROM uploads'), [{ left: 0 }]);
@@ -142,6 +150,42 @@ for (const { mode, event, full, checks, runs } of modes)
       await h.close();
     }
   });
+
+test('retirement ends the lease of an upload in flight in the namespaces of the suite, and a repeat writes no row', async () => {
+  const h = await harness();
+  try {
+    const { admin, written } = administrator(h);
+    // An upload in flight and one whose lease ended long ago in a namespace of the suite, and an
+    // upload in flight in a namespace that the suite leaves alone.
+    for (const [id, scope, lease] of [
+      ['running', 'other', 'unixepoch() + 900'],
+      ['ended', 'other', '100'],
+      ['kept', 'test', 'unixepoch() + 900'],
+    ] as const)
+      await h.db
+        .prepare(`INSERT INTO uploads (upload_id, scope_id, policy_version, token_exp, lease_until, value_object, blob_object, charged_bytes)
+        SELECT ?1, scope_id, policy_version, unixepoch() + 300, ${lease}, ?1 || '/value', ?1 || '/blob', 0
+        FROM scopes WHERE scope_id = ?2`)
+        .bind(id, scope)
+        .run();
+    const leases = () =>
+      admin.sql(`SELECT upload_id, CASE WHEN lease_until > unixepoch() THEN 'runs'
+        WHEN lease_until > unixepoch() - 60 THEN 'ended now' ELSE 'ended long ago' END AS lease
+        FROM uploads ORDER BY upload_id`);
+    await retireTestData(admin);
+    assert.deepEqual(await leases(), [
+      { upload_id: 'ended', lease: 'ended long ago' },
+      { upload_id: 'kept', lease: 'runs' },
+      { upload_id: 'running', lease: 'ended now' },
+    ]);
+    // The one upload whose lease ran is the one row written.
+    assert.equal(written(), 1);
+    await retireTestData(admin);
+    assert.equal(written(), 1);
+  } finally {
+    await h.close();
+  }
+});
 
 test('CI shares persistent staging across events and only permits writes on default-branch pushes', () => {
   const env = {

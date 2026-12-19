@@ -33,11 +33,13 @@ async function count(h: Harness, table: string): Promise<number> {
   return (await h.db.prepare(`SELECT count(*) AS n FROM ${table}`).first<{ n: number }>())!.n;
 }
 
-// One store of a new key, as the Worker runs it: read the namespace, reserve, publish.
-async function store(h: Harness, key: string, size = 100): Promise<Observations> {
+// One store of a key, as the Worker runs it: read the namespace, reserve, publish. `reserved` is
+// what the Worker reserves for the store: the length of a request longer than `unreserved`, and 0
+// for a shorter one.
+async function store(h: Harness, key: string, reserved: number): Promise<Observations> {
   const stats = new Observations();
   const scope = await getScope(h.db, 'test', stats);
-  const upload = await reserve(h.db, scope, { exp }, size, stats);
+  const upload = await reserve(h.db, scope, { exp }, reserved, stats);
   await publish(
     h.db,
     upload,
@@ -65,10 +67,21 @@ test('a store reads and writes a fixed number of rows in a namespace of thousand
   const h = await harness();
   try {
     await fill(h);
-    within(await store(h, 'new'), 60, 8, 'a store with room');
+    // A small store reserves nothing, so its upload comes and goes without a write to the
+    // namespace's counters. It writes five rows: the upload twice, the entry, the entry's row in
+    // the index by use, and the namespace's counters once, for the entry.
+    const small = await store(h, 'small', 0);
+    within(small, 60, 5, 'a small store with room');
+    // A store that reserves its length writes the namespace's counters twice more: to charge the
+    // reservation, and to release it.
+    const reserving = await store(h, 'reserving', 100);
+    within(reserving, 60, 7, 'a store that reserves, with room');
+    assert.equal(reserving.d1_rows_written - small.d1_rows_written, 2);
     // A second entry for a key, which the per-key limit looks at.
-    within(await store(h, 'new'), 60, 8, 'a store for a key that holds an entry');
-    assert.equal(await count(h, 'entries'), ENTRIES + 2);
+    within(await store(h, 'small', 0), 60, 5, 'a small store for a key that holds an entry');
+    within(await store(h, 'reserving', 100), 60, 7, 'a store that reserves, for such a key');
+    assert.equal(await count(h, 'entries'), ENTRIES + 4);
+    assert.equal(await count(h, 'uploads'), 0);
   } finally {
     await h.close();
   }
@@ -81,17 +94,31 @@ test('a store in a full namespace drops what it must for a fixed number of rows'
     // At the entry limit: the store adds an entry, and the least recently used one leaves with its
     // blob.
     await h.db.prepare(`UPDATE scopes SET entry_limit = entry_count WHERE scope_id = 'test'`).run();
-    within(await store(h, 'at-entry-limit'), 150, 14, 'a store at the entry limit');
+    // The entry that leaves takes six written rows with it, its blob's among them.
+    within(await store(h, 'at-entry-limit', 100), 150, 13, 'a store at the entry limit');
     assert.equal(await count(h, 'entries'), ENTRIES);
     assert.equal(await count(h, 'blobs'), ENTRIES - 1);
-    // At the byte limit: the reservation needs 50 bytes more than the namespace has left.
-    await h.db
-      .prepare(
-        `UPDATE scopes SET entry_limit = 1000000, byte_limit = charged_bytes + 50 WHERE scope_id = 'test'`,
-      )
-      .run();
-    within(await store(h, 'at-byte-limit'), 400, 14, 'a store at the byte limit');
+    within(await store(h, 'small-at-entry-limit', 0), 150, 11, 'a small store at the entry limit');
     assert.equal(await count(h, 'entries'), ENTRIES);
+    assert.equal(await count(h, 'blobs'), ENTRIES - 2);
+    // At the byte limit: the reservation needs 50 bytes more than the namespace has left, and an
+    // entry leaves before the store writes.
+    const tighten = (room: number) =>
+      h.db
+        .prepare(
+          `UPDATE scopes SET entry_limit = 1000000, byte_limit = charged_bytes + ?1 WHERE scope_id = 'test'`,
+        )
+        .bind(room)
+        .run();
+    await tighten(50);
+    within(await store(h, 'at-byte-limit', 100), 400, 13, 'a store at the byte limit');
+    assert.equal(await count(h, 'entries'), ENTRIES);
+    // A small store reserves nothing, and its value is 5 bytes more than the namespace has left:
+    // an entry leaves after its publication.
+    await tighten(5);
+    within(await store(h, 'small-at-byte-limit', 0), 400, 11, 'a small store at the byte limit');
+    assert.equal(await count(h, 'entries'), ENTRIES);
+    assert.equal(await count(h, 'uploads'), 0);
   } finally {
     await h.close();
   }

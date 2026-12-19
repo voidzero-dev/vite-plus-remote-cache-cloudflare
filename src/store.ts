@@ -91,12 +91,15 @@ export async function store(
   stats: Observations,
 ): Promise<Response> {
   const boundary = boundaryFrom(request.headers.get('Content-Type'));
-  // The reservation is the request's length, so a request must state one.
+  // The request's length decides what the store reserves, so a request must state one.
   const length = contentLength(request, limits.store);
   if (length === null) throw new HttpError(411, 'length_required');
   let upload: Upload | undefined;
+  // A small store reserves nothing, which saves two written rows. Its bytes count once it has
+  // published, and the eviction after publication makes the namespace fit again.
+  const charge = length > limits.unreserved ? length : 0;
   const reserved = async (shares: string | null) =>
-    (upload ??= await deadline.run(reserve(env.INDEX, scope, identity, length, stats, shares)));
+    (upload ??= await deadline.run(reserve(env.INDEX, scope, identity, charge, stats, shares)));
   let input: Input | undefined;
   try {
     input = new Input(request.body, length, deadline);

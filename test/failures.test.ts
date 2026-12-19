@@ -121,7 +121,12 @@ const fetchRequest = (...keys: Uint8Array[]) =>
 
 // Run a store against `env` as the Worker does once it verified the token, and wait for the work
 // it left for after the response.
-async function runStore(h: Harness, env: Env, request: Request): Promise<Response> {
+async function runStore(
+  h: Harness,
+  env: Env,
+  request: Request,
+  limits = defaults,
+): Promise<Response> {
   const pending: Promise<unknown>[] = [];
   const deadline = new Deadline(30000);
   try {
@@ -131,7 +136,7 @@ async function runStore(h: Harness, env: Env, request: Request): Promise<Respons
       { waitUntil: (promise) => pending.push(promise) },
       await getScope(h.db, 'test'),
       writer(),
-      defaults,
+      limits,
       deadline,
       new Observations(),
     );
@@ -527,12 +532,15 @@ test('R2 PUT, multipart creation, part, completion, and multipart-ID recording f
       assert.deepEqual(await blobs(), held);
       assert.deepEqual(await download(h, 'archive'), archive);
       assert.equal((await h.blob('large')).status, 404);
-      // The upload stays charged with the request's length until Cron removes it. Its lease has
-      // ended, and it keeps the ID of a multipart upload that it recorded.
-      charged += length;
+      // The upload stays until Cron removes it, and published nothing: no entry names its value
+      // object. A store with a multipart upload reserved its request's length, which stays charged.
+      // The request of a store with one PUT is a few hundred bytes, which reserves nothing. The
+      // lease has ended, and the upload keeps the ID of a multipart upload that it recorded.
+      const reserved = multipart ? length : 0;
+      charged += reserved;
       uploads.push({
-        state: 'uploading',
-        charged_bytes: length,
+        published: 0,
+        charged_bytes: reserved,
         ended: 1,
         multipart: Number(failure === 'part' || failure === 'complete'),
       });
@@ -542,7 +550,8 @@ test('R2 PUT, multipart creation, part, completion, and multipart-ID recording f
         rows(
           (
             await h.db
-              .prepare(`SELECT state, charged_bytes, lease_until <= unixepoch() AS ended,
+              .prepare(`SELECT (SELECT count(*) FROM entries e WHERE e.value_object = uploads.value_object) AS published,
+              charged_bytes, lease_until <= unixepoch() AS ended,
               multipart_id IS NOT NULL AS multipart FROM uploads`)
               .all()
           ).results,
@@ -1248,10 +1257,14 @@ test('a request whose body is shorter or longer than the length it states is ref
     assert.deepEqual(await objects(h), []);
 
     // With a blob, the store has reserved the stated length and written its objects when the body
-    // ends early. The upload waits for Cron.
+    // ends early. The upload waits for Cron. The limits make a request this short reserve: by
+    // default it reserves nothing.
     const request = await misstated(1, bytes('bytes'));
     const stated = Number(request.headers.get('Content-Length'));
-    await assert.rejects(runStore(h, env, request), { status: 400, code: 'invalid_request' });
+    await assert.rejects(runStore(h, env, request, { ...defaults, unreserved: 1 }), {
+      status: 400,
+      code: 'invalid_request',
+    });
     assert.equal(await state(h), `entries=0 blobs=0 uploads=1 garbage=0 charged=${stated}`);
     assert.equal((await objects(h)).length, 2);
     await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
@@ -1262,6 +1275,10 @@ test('a request whose body is shorter or longer than the length it states is ref
     await h.close();
   }
 });
+
+// A stated length one byte over what a store sends without a reservation: a store that states it
+// reserves it.
+const STATED = defaults.unreserved + 1;
 
 test('a request cancelled before its first part arrives reserves nothing', async () => {
   const h = await harness();
@@ -1277,7 +1294,7 @@ test('a request cancelled before its first part arrives reserves nothing', async
           cancelled = true;
         },
       },
-      4096,
+      STATED,
     );
     assert.equal(await cancelledStore(h, request, controller.signal), 0);
     assert.equal(cancelled, true);
@@ -1309,7 +1326,7 @@ test('a request cancelled while its blob arrives publishes nothing, and its uplo
           cancelled = true;
         },
       },
-      4096,
+      STATED,
     );
     assert.equal(await cancelledStore(h, request, controller.signal), 1);
     assert.equal(cancelled, true);
@@ -1317,12 +1334,12 @@ test('a request cancelled while its blob arrives publishes nothing, and its uplo
     assert.deepEqual(
       await h.db
         .prepare(
-          'SELECT charged_bytes, state, lease_until <= unixepoch() AS ended, multipart_id FROM uploads',
+          'SELECT charged_bytes, lease_until <= unixepoch() AS ended, multipart_id FROM uploads',
         )
         .first(),
-      { charged_bytes: 4096, state: 'uploading', ended: 1, multipart_id: null },
+      { charged_bytes: STATED, ended: 1, multipart_id: null },
     );
-    assert.equal(await state(h), 'entries=0 blobs=0 uploads=1 garbage=0 charged=4096');
+    assert.equal(await state(h), `entries=0 blobs=0 uploads=1 garbage=0 charged=${STATED}`);
     assert.deepEqual(await objects(h), []);
 
     await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
@@ -1355,19 +1372,21 @@ test('a disabled namespace or deployment, a policy change, or an expired token o
     for (const sql of changes) {
       const upload = await reserve(h.db, await getScope(h.db, 'test'), writer(), 100);
       await h.db.prepare(sql).run();
+      const row = () =>
+        h.db.prepare('SELECT * FROM uploads WHERE upload_id = ?').bind(upload.upload_id).first();
+      const before = await row();
+      assert.ok(before, sql);
       await assert.rejects(
         publish(h.db, upload, entry),
         { status: 503, code: 'publication_guard' },
         sql,
       );
+      // A refused publication changes nothing: the upload stays as it was.
+      assert.deepEqual(await row(), before, sql);
       await h.db.prepare('UPDATE scopes SET enabled = 1, writes_enabled = 1').run();
       await h.db.prepare('UPDATE deployment SET enabled = 1, writes_enabled = 1').run();
     }
-    // A refused publication changes nothing: every upload stays as it was, still charged.
-    assert.deepEqual(
-      (await h.db.prepare('SELECT state, count(*) AS n FROM uploads GROUP BY state').all()).results,
-      [{ state: 'uploading', n: changes.length }],
-    );
+    // Every upload is still there and still charged, and none added an entry.
     assert.equal(
       await state(h),
       `entries=0 blobs=0 uploads=${changes.length} garbage=0 charged=${100 * changes.length}`,

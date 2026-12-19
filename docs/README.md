@@ -129,6 +129,7 @@ Fork PR workflows run in the base repository, so their tokens carry its reposito
 | Blob                                | 64 MiB                   |
 | Blob name                           | 128 characters           |
 | Entire store request                | 72 MiB                   |
+| Store request that reserves nothing | 64 KiB                   |
 | Multipart headers per part          | 8 KiB                    |
 | Multipart parts                     | 2                        |
 | R2 upload part                      | 5 MiB, sequential        |
@@ -140,7 +141,7 @@ Fork PR workflows run in the base repository, so their tokens carry its reposito
 | Concurrent stores/reads per isolate | 2 / 32                   |
 | Wait for a store/read slot          | 30 / 10 seconds          |
 
-The `LIMITS` variable is a JSON object with optional keys `key`, `value`, `metadata`, `fetch`, `answer`, `blob`, `store`, `headers`, and `deadlineMs`. `answer` is the bytes of values in a fetch response. It can lower the tested ceilings. Envelope limits must accommodate their field limits and framing. Raising ceilings requires code changes and new memory, CPU, and account-limit measurements. An HTTP request without `Content-Length` reserves the full store limit. Actual bytes replace that reservation only at publication; a failed upload stays charged until cleanup removes it.
+The `LIMITS` variable is a JSON object with optional keys `key`, `value`, `metadata`, `fetch`, `answer`, `blob`, `store`, `unreserved`, `headers`, and `deadlineMs`. `answer` is the bytes of values in a fetch response. `unreserved` is the longest store request that reserves no bytes. It can lower the tested ceilings. Envelope limits must accommodate their field limits and framing. Raising ceilings requires code changes and new memory, CPU, and account-limit measurements. An HTTP request without `Content-Length` reserves the full store limit. Actual bytes replace that reservation only at publication; a failed upload stays charged until cleanup removes it.
 
 GitHub authorization uses `jose`, `RS256`, the fixed issuer `https://token.actions.githubusercontent.com`, and its fixed HTTPS JWKS endpoint. The server checks exact string types for audience, repository/owner IDs, visibility, `ref`, ref type, and event. It requires integer `exp`, `nbf`, and `iat`, permits 30 seconds of skew for not-before/issued-at checks, accepts at most a 15-minute token lifetime, and never publishes after expiry. Token headers cannot supply signing-key URLs or embedded keys.
 
@@ -172,6 +173,7 @@ pnpm operator upgrade
 
 - **The entry limit counts entries,** each key's several included. Version 1 counted keys.
 - **No store is refused for volume.** A namespace at a limit drops its least recently used entries to admit it. Lowering a limit below current use drops entries at the next store.
+- **A store request longer than 64 KiB reserves its length before it writes.** A namespace at its byte limit drops entries first to fit it. A shorter request reserves nothing: its bytes count once its entry exists, and the namespace then drops entries until it fits. R2 can hold 64 KiB more than the byte limit for each such store in flight, and for each failed one until Cron removes it. `LIMITS.unreserved` lowers the 64 KiB.
 - **"Least recently used" goes by the recorded time,** which lags the last use by up to a day. A namespace whose limits hold more than a day of new entries never drops an entry that was read or stored within the day. Size `--entry-limit` and `--byte-limit` above what a day of stores adds.
 - **The deployment has limits of its own,** by default the same 8 GB and 20,000 entries as one namespace. When the namespaces together reach one, the namespace that holds the most gives up entries, whichever namespace the store came from. A deployment of several namespaces at their defaults fills as a whole first. To bound each repository on its own, lower the namespaces' limits or raise the deployment's until the namespaces' limits add up to less.
 

@@ -14,6 +14,7 @@ import {
 } from './helpers.ts';
 import { getScope, publish, recordUse, reserve } from '../src/database.ts';
 import { CLIENT_VERSION_MESSAGE } from '../src/errors.ts';
+import { defaults } from '../src/limits.ts';
 
 type Harness = Awaited<ReturnType<typeof harness>>;
 type Reply = Awaited<ReturnType<Harness['fetch']>>;
@@ -24,6 +25,11 @@ interface Answer {
 
 const DAY = 86400;
 const HOUR = 3600;
+// Limits under which every store reserves its request's length, however short. By default a
+// request of at most 64 KiB reserves nothing, and the tests that use these limits are about the
+// reservation: the room made before an upload, a request larger than a limit, and the bytes a
+// failed store holds.
+const reserving = { limits: { unreserved: 1 } };
 const otherEndpoint = 'https://cache.example.com/projects/other';
 const text = (value: Uint8Array) => Buffer.from(value).toString();
 
@@ -84,8 +90,8 @@ async function counters(h: Harness, scope = 'test') {
   )[0]!;
 }
 
-// Each namespace's counters equal what its rows hold: `charged_bytes` covers its uploads, its
-// entries' values and its blobs, and `entry_count` its entries, live or not.
+// Each namespace's counters equal what its rows hold: `charged_bytes` covers what its uploads
+// reserve, its entries' values and its blobs, and `entry_count` its entries, live or not.
 async function audit(h: Harness, step = ''): Promise<void> {
   const scopes = await rows<{
     scope_id: string;
@@ -214,6 +220,66 @@ async function traces(h: Harness) {
     counters: await counters(h),
     objects: await objects(h),
   };
+}
+
+// The body of a store whose blob part comes first, framed by hand so that the request is exactly
+// `length` bytes: the blob is filler of that size. `name` names the blob. Null sends the bytes
+// without a name, which fails the store after it has its upload and has written its objects.
+function framed(length: number, key: string, name: string | null): Uint8Array {
+  const part = (field: string, type: string) =>
+    `--x\r\nContent-Disposition: form-data; name="${field}"\r\nContent-Type: ${type}\r\n\r\n`;
+  const head = Buffer.from(part('blob', 'application/octet-stream'));
+  const tail = Buffer.concat([
+    Buffer.from(`\r\n${part('metadata', 'application/cbor')}`),
+    encode({ key: bytes(key), value: bytes('value'), ...(name === null ? {} : { blob: name }) }),
+    Buffer.from('\r\n--x--\r\n'),
+  ]);
+  const filler = length - head.length - tail.length;
+  assert.ok(filler >= 0, `a framed store takes ${head.length + tail.length} bytes at least`);
+  return new Uint8Array(Buffer.concat([head, Buffer.alloc(filler, 7), tail]));
+}
+
+// Send a framed store. With `pause`, the body stops after its first 1024 bytes, inside the blob,
+// until `pause` has run: the store is in flight meanwhile.
+async function send(h: Harness, body: Uint8Array, pause?: () => Promise<void>): Promise<Reply> {
+  const headers = {
+    Authorization: `Bearer ${await h.token()}`,
+    'Content-Type': 'multipart/form-data; boundary=x',
+    ...protocol,
+  };
+  const url = `${endpoint}/store`;
+  if (!pause) return h.mf.dispatchFetch(url, { method: 'POST', headers, body });
+  let resume!: () => void;
+  const paused = new Promise<void>((resolve) => (resume = resolve));
+  const stream = new ReadableStream<Uint8Array>({
+    start(controller) {
+      controller.enqueue(body.subarray(0, 1024));
+    },
+    async pull(controller) {
+      await paused;
+      controller.enqueue(body.subarray(1024));
+      controller.close();
+    },
+  });
+  const response = h.mf.dispatchFetch(url, {
+    method: 'POST',
+    // A streamed body states its length here, as a client's request does.
+    headers: { ...headers, 'Content-Length': String(body.length) },
+    body: stream,
+    duplex: 'half',
+  });
+  // Whatever `pause` finds, the body goes on and the response is read before the next request.
+  const found = await pause().then(
+    () => null,
+    (error: unknown) => ({ error }),
+  );
+  resume();
+  const answered = await response;
+  if (found) {
+    await answered.arrayBuffer();
+    throw found.error;
+  }
+  return answered;
 }
 
 test('a store, a fetch and a blob download return the value and the blob bytes unchanged', async () => {
@@ -1288,8 +1354,8 @@ test('a store whose metadata comes first is refused before it reserves, for a bl
     assert.deepEqual(await traces(h), before);
     assert.equal(await read(h, 'A'), null);
 
-    // The same bytes before the metadata: the store has reserved and written them when it learns
-    // that they have no name. It leaves an upload, which Cron removes.
+    // The same bytes before the metadata: the store has its upload and has written them when it
+    // learns that they have no name. It leaves the upload, which Cron removes.
     assert.equal(
       await statusOf(
         h.store(bytes('A'), bytes('value'), bytes('upload'), { blobName: null, blobFirst: true }),
@@ -1299,7 +1365,9 @@ test('a store whose metadata comes first is refused before it reserves, for a bl
     const left = await traces(h);
     assert.equal(left.uploads, 1);
     assert.equal(left.objects.length, before.objects.length + 2);
-    assert.ok(left.counters.charged_bytes > before.counters.charged_bytes);
+    // A request this short reserves no bytes, so its upload charges the namespace nothing.
+    assert.deepEqual(await rows(h, 'SELECT charged_bytes FROM uploads'), [{ charged_bytes: 0 }]);
+    assert.deepEqual(left.counters, before.counters);
     await sweep(h);
     assert.deepEqual(await traces(h), before);
     assert.deepEqual(await read(h, ['K', 'A']), ['K=kept']);
@@ -1948,8 +2016,8 @@ test('a store at the entry limit never drops the entry it just added, whatever i
   }
 });
 
-test('a namespace at its byte limit drops its least recently used entries to fit a store', async () => {
-  const h = await harness();
+test('a namespace at its byte limit drops its least recently used entries to fit a store that reserves', async () => {
+  const h = await harness(reserving);
   const fill = (byte: number) => new Uint8Array(3000).fill(byte);
   const tighten = () =>
     h.db
@@ -1988,8 +2056,8 @@ test('a namespace at its byte limit drops its least recently used entries to fit
   }
 });
 
-test('a store larger than a byte limit is 413 and drops nothing', async () => {
-  const h = await harness();
+test('a store that reserves more than a byte limit is 413 and drops nothing', async () => {
+  const h = await harness(reserving);
   try {
     const otherToken = await h.token({ aud: otherEndpoint });
     const store = (scope = 'test') =>
@@ -2023,7 +2091,7 @@ test('a store larger than a byte limit is 413 and drops nothing', async () => {
 });
 
 test("the deployment's limits make the namespace that holds the most give up its least recently used entries", async () => {
-  const h = await harness();
+  const h = await harness(reserving);
   try {
     const otherToken = await h.token({ aud: otherEndpoint });
     const other = (key: string, blob?: Uint8Array, value = key.toLowerCase()) =>
@@ -2111,11 +2179,12 @@ test('the counters equal what the rows hold after stores, replacements, eviction
         () => ok(h.store(bytes('K2'), bytes('w2'), bytes('replacement'), { blobName: 'named' })),
       ],
       [
-        'a store that fails after it wrote its objects',
+        // Its request is longer than `unreserved`, so its upload holds a reservation.
+        'a store that fails after it reserved and wrote its objects',
         async () =>
           assert.equal(
             await statusOf(
-              h.store(bytes('K3'), bytes('x'), bytes('unnamed'), {
+              h.store(bytes('K3'), bytes('x'), new Uint8Array(defaults.unreserved + 1), {
                 blobName: null,
                 blobFirst: true,
               }),
@@ -2220,6 +2289,7 @@ test('the counters equal what the rows hold after stores, replacements, eviction
     // The store that sent its bytes first still holds its reservation, and dropped objects wait in
     // `garbage`.
     assert.equal(await count(h, 'uploads'), 1);
+    assert.equal(await count(h, 'uploads', `charged_bytes > ${defaults.unreserved}`), 1);
     assert.ok((await count(h, 'garbage')) > 0);
     assert.ok((await objects(h)).length > (await named(h)).length);
 
@@ -2251,7 +2321,7 @@ test('the counters equal what the rows hold after stores, replacements, eviction
 });
 
 test('a failed store keeps its reservation and its objects until Cron removes them after the lease and the grace period', async () => {
-  const h = await harness();
+  const h = await harness(reserving);
   const exp = Math.floor(Date.now() / 1000) + 300;
   try {
     await ok(h.store(bytes('K'), bytes('kept')));
@@ -2266,13 +2336,13 @@ test('a failed store keeps its reservation and its objects until Cron removes th
     );
     const [upload] = await rows<{
       upload_id: string;
-      state: string;
       charged_bytes: number;
       value_object: string;
       blob_object: string;
     }>(h, 'SELECT * FROM uploads');
     assert.equal(await count(h, 'uploads'), 1);
-    assert.equal(upload!.state, 'uploading');
+    // The upload published nothing: no entry names its value object.
+    assert.equal(await count(h, 'entries', `value_object = '${upload!.value_object}'`), 0);
     assert.deepEqual(await objects(h), [kept!, upload!.blob_object, upload!.value_object].sort());
     // The reservation is the request's length, far more than the 12 bytes of the two objects.
     assert.ok(upload!.charged_bytes > 100);
@@ -2323,6 +2393,295 @@ test('a failed store keeps its reservation and its objects until Cron removes th
     await sweep(h);
     assert.deepEqual(await objects(h), await named(h));
     assert.deepEqual(await counters(h), { charged_bytes: 4 + 5, entry_count: 2 });
+  } finally {
+    await h.close();
+  }
+});
+
+test('a small store reserves no bytes: its upload charges nothing in flight or after it failed, and Cron removes it after the lease and the grace period', async () => {
+  const h = await harness();
+  try {
+    await ok(h.store(bytes('K'), bytes('kept')));
+    const [kept] = await objects(h);
+    const before = await counters(h);
+    // Bytes without a name, sent before the metadata: the store has its upload when the blob part
+    // starts, and fails when the metadata shows that the bytes have no name.
+    const failed = await send(h, framed(4096, 'A', null), async () => {
+      await eventually(async () => (await count(h, 'uploads')) === 1, 'the upload of the store');
+      // In flight, the upload charges nothing, and the namespace's counters are as they were.
+      assert.deepEqual(
+        await rows(h, 'SELECT charged_bytes, lease_until > unixepoch() AS leased FROM uploads'),
+        [{ charged_bytes: 0, leased: 1 }],
+      );
+      assert.deepEqual(await counters(h), before);
+      assert.deepEqual(await objects(h), [kept]);
+    });
+    assert.equal(failed.status, 400);
+    assert.equal(await failed.text(), 'Invalid request');
+
+    // The failed store wrote its value and its blob. Its upload stays, and still charges nothing.
+    const [upload] = await rows<{
+      charged_bytes: number;
+      value_object: string;
+      blob_object: string;
+    }>(h, 'SELECT * FROM uploads');
+    assert.equal(await count(h, 'uploads'), 1);
+    assert.equal(upload!.charged_bytes, 0);
+    assert.deepEqual(await objects(h), [kept!, upload!.blob_object, upload!.value_object].sort());
+    assert.deepEqual(await counters(h), before);
+    assert.equal(await read(h, 'A'), null);
+
+    // The failed store ends its lease. Cron waits for the grace period after it.
+    await eventually(
+      async () => (await count(h, 'uploads', 'lease_until <= unixepoch()')) === 1,
+      'the end of the lease',
+    );
+    await h.cron();
+    await h.db.prepare('UPDATE uploads SET lease_until = unixepoch() - 300').run();
+    await h.cron();
+    assert.equal(await count(h, 'uploads'), 1);
+    assert.equal((await objects(h)).length, 3);
+    assert.deepEqual(await counters(h), before);
+
+    await h.db.prepare('UPDATE uploads SET lease_until = unixepoch() - 601').run();
+    await h.cron();
+    assert.equal(await count(h, 'uploads'), 0);
+    assert.deepEqual(await objects(h), [kept]);
+    assert.deepEqual(await counters(h), before);
+    assert.deepEqual(await read(h, ['K', 'A']), ['K=kept']);
+    await audit(h);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a store as long as `unreserved` reserves nothing, and a store one byte longer reserves its whole length', async () => {
+  // The default, 64 KiB, and a limit that a deployment lowered.
+  for (const unreserved of [defaults.unreserved, 512]) {
+    const h = await harness({ limits: { unreserved } });
+    try {
+      for (const [length, charged] of [
+        [unreserved, 0],
+        [unreserved + 1, unreserved + 1],
+      ] as const) {
+        // Bytes without a name fail the store after it reserved, and its upload stays to show what
+        // it reserved.
+        assert.equal(await statusOf(send(h, framed(length, 'A', null))), 400, `${length} bytes`);
+        assert.deepEqual(
+          await rows(h, 'SELECT charged_bytes FROM uploads'),
+          [{ charged_bytes: charged }],
+          `${length} bytes`,
+        );
+        assert.deepEqual(await counters(h), { charged_bytes: charged, entry_count: 0 });
+        await sweep(h);
+        assert.deepEqual(await counters(h), { charged_bytes: 0, entry_count: 0 });
+      }
+      // With a name for its bytes, a store of either length is taken, and its upload leaves.
+      await ok(send(h, framed(unreserved, 'A', 'short')));
+      await ok(send(h, framed(unreserved + 1, 'B', 'long')));
+      assert.deepEqual(await read(h, ['A', 'B']), ['A=value', 'B=value']);
+      assert.equal(await count(h, 'uploads'), 0);
+      assert.deepEqual(await rows(h, 'SELECT name FROM blobs ORDER BY name'), [
+        { name: 'long' },
+        { name: 'short' },
+      ]);
+      await audit(h, `unreserved ${unreserved}`);
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+test('a small store into a namespace at its byte limit is taken, and the namespace then drops its least recently used entries until it fits, never the new entry', async () => {
+  const h = await harness();
+  // The namespace holds exactly what its limit allows.
+  const fill = () =>
+    h.db.prepare("UPDATE scopes SET byte_limit = charged_bytes WHERE scope_id = 'test'").run();
+  const fits = async () =>
+    assert.deepEqual(
+      await rows(
+        h,
+        "SELECT charged_bytes <= byte_limit AS fits FROM scopes WHERE scope_id = 'test'",
+      ),
+      [{ fits: 1 }],
+    );
+  try {
+    // Five entries of one byte each. A was used the longest ago.
+    const keys = ['A', 'B', 'C', 'D', 'E'];
+    for (const key of keys) await ok(h.store(bytes(key), bytes(key.toLowerCase())));
+    for (const [i, key] of keys.entries()) await used(h, key, (keys.length - i) * HOUR);
+    await fill();
+    // The store reserves nothing, so the full namespace takes it. Its value is three bytes over
+    // the limit once it is published, and the three entries used least recently leave: as many as
+    // the namespace needs, and no more.
+    await ok(h.store(bytes('F'), bytes('fff')));
+    assert.deepEqual(await read(h, [...keys, 'F']), ['D=d', 'E=e', 'F=fff']);
+    assert.deepEqual(await counters(h), { charged_bytes: 5, entry_count: 3 });
+    assert.equal(await count(h, 'uploads'), 0);
+    assert.equal(await count(h, 'garbage'), 3);
+    await fits();
+
+    // A new blob is charged with its entry. The entry used least recently leaves with its own
+    // blob, which frees enough.
+    await h.db.prepare("UPDATE scopes SET byte_limit = 1000000 WHERE scope_id = 'test'").run();
+    await ok(h.store(bytes('G'), bytes('g'), new Uint8Array(3000), { blobName: 'old' }));
+    await used(h, 'G', 9 * HOUR);
+    await fill();
+    await ok(h.store(bytes('H'), bytes('h'), new Uint8Array(100), { blobName: 'new' }));
+    assert.deepEqual(await read(h, ['D', 'E', 'F', 'G', 'H']), ['D=d', 'E=e', 'F=fff', 'H=h']);
+    assert.equal(await statusOf(h.blob('old')), 404);
+    assert.equal(await statusOf(h.blob('new')), 200);
+    assert.deepEqual(await counters(h), { charged_bytes: 5 + 1 + 100, entry_count: 4 });
+    await fits();
+
+    // Every other entry carries a later time than the new one, which stands for a tie that goes
+    // against the new entry. The new entry stays, and another leaves.
+    await h.db.prepare('UPDATE entries SET used_at = unixepoch() + 5').run();
+    await fill();
+    await ok(h.store(bytes('I'), bytes('i')));
+    assert.deepEqual(await read(h, ['D', 'E', 'F', 'H', 'I']), ['E=e', 'F=fff', 'H=h', 'I=i']);
+    await fits();
+    assert.equal(await count(h, 'uploads'), 0);
+    await audit(h);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a small store into a deployment at its byte limit is taken, and the namespace that holds the most then gives up its least recently used entries, never the new one', async () => {
+  const h = await harness();
+  const fill = () =>
+    h.db
+      .prepare('UPDATE deployment SET byte_limit = (SELECT sum(charged_bytes) FROM scopes)')
+      .run();
+  try {
+    const otherToken = await h.token({ aud: otherEndpoint });
+    const other = (key: string, value: string) =>
+      ok(h.store(bytes(key), bytes(value), undefined, { scope: 'other', token: otherToken }));
+    await other('O1', 'eight by');
+    await other('O2', 'te value');
+    await ok(h.store(bytes('T1'), bytes('t1')));
+    // The storing namespace holds the entry used least recently of all, and fewer bytes.
+    await used(h, 'T1', 3 * HOUR);
+    await used(h, 'O1', 2 * HOUR, 'other');
+    await used(h, 'O2', HOUR, 'other');
+    await fill();
+    await ok(h.store(bytes('T2'), bytes('t2')));
+    assert.deepEqual(await read(h, ['O1', 'O2'], 'other'), ['O2=te value']);
+    assert.deepEqual(await read(h, ['T1', 'T2']), ['T1=t1', 'T2=t2']);
+
+    // Now the storing namespace holds the most, and every other entry carries a later time than
+    // its new one. The new entry stays, and another of its entries leaves.
+    await h.db.prepare('UPDATE deployment SET byte_limit = 1000000').run();
+    await ok(h.store(bytes('T3'), bytes('a value of 19 bytes')));
+    await h.db.prepare('UPDATE entries SET used_at = unixepoch() + 5').run();
+    await fill();
+    await ok(h.store(bytes('T4'), bytes('t4')));
+    assert.deepEqual(await read(h, ['T1', 'T2', 'T3', 'T4']), [
+      'T2=t2',
+      'T3=a value of 19 bytes',
+      'T4=t4',
+    ]);
+    assert.deepEqual(await read(h, 'O2', 'other'), ['O2=te value']);
+    assert.deepEqual(
+      await rows(
+        h,
+        'SELECT (SELECT sum(charged_bytes) FROM scopes) <= byte_limit AS fits FROM deployment',
+      ),
+      [{ fits: 1 }],
+    );
+    await audit(h);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a small store into a namespace over a lowered byte limit drops entries before its upload, and a value larger than the limit is taken as the only entry', async () => {
+  const h = await harness();
+  try {
+    for (const key of ['A', 'B', 'C']) await ok(h.store(bytes(key), bytes(key.toLowerCase())));
+    await used(h, 'A', 3 * HOUR);
+    await used(h, 'B', 2 * HOUR);
+    await used(h, 'C', HOUR);
+    // The limit goes below what the namespace holds. Lowering it drops nothing by itself.
+    await h.db.prepare("UPDATE scopes SET byte_limit = 2 WHERE scope_id = 'test'").run();
+    assert.deepEqual(await read(h, ['A', 'B', 'C']), ['A=a', 'B=b', 'C=c']);
+    // A store that fails after its upload began. The entry used least recently left when the
+    // store reserved, though it reserved no bytes: the namespace was over its limit.
+    assert.equal(
+      await statusOf(
+        h.store(bytes('D'), bytes('d'), bytes('upload'), { blobName: null, blobFirst: true }),
+      ),
+      400,
+    );
+    assert.deepEqual(await read(h, ['A', 'B', 'C', 'D']), ['B=b', 'C=c']);
+    assert.deepEqual(await counters(h), { charged_bytes: 2, entry_count: 2 });
+    assert.deepEqual(await rows(h, 'SELECT charged_bytes FROM uploads'), [{ charged_bytes: 0 }]);
+    // A store that succeeds puts the namespace a byte over, and the next entry leaves after its
+    // publication.
+    await ok(h.store(bytes('D'), bytes('d')));
+    assert.deepEqual(await read(h, ['B', 'C', 'D']), ['C=c', 'D=d']);
+    assert.deepEqual(await counters(h), { charged_bytes: 2, entry_count: 2 });
+
+    // No small store is 413. A value larger than the whole limit is taken: every other entry
+    // leaves, and the new one stays, over the limit.
+    await ok(h.store(bytes('E'), bytes('large')));
+    assert.deepEqual(await read(h, ['C', 'D', 'E']), ['E=large']);
+    assert.deepEqual(await counters(h), { charged_bytes: 5, entry_count: 1 });
+    // The next store finds the namespace over its limit, and drops that entry before its upload.
+    await ok(h.store(bytes('F'), bytes('f')));
+    assert.deepEqual(await read(h, ['E', 'F']), ['F=f']);
+    assert.deepEqual(await counters(h), { charged_bytes: 1, entry_count: 1 });
+    await audit(h);
+  } finally {
+    await h.close();
+  }
+});
+
+test('an upload in flight that holds the room refuses a store that reserves with 503 (capacity), and a small store is taken', async () => {
+  const h = await harness();
+  const exp = Math.floor(Date.now() / 1000) + 300;
+  // A store whose request is longer than `unreserved`, so it reserves its length.
+  const long = (key: string) => h.store(bytes(key), new Uint8Array(defaults.unreserved + 1));
+  try {
+    await ok(h.store(bytes('K'), bytes('kept')));
+    // A large store in flight reserves all but 10 bytes of what the namespace has left.
+    await reserve(h.db, await getScope(h.db, 'test'), { exp }, 200_000);
+    await h.db
+      .prepare("UPDATE scopes SET byte_limit = charged_bytes + 10 WHERE scope_id = 'test'")
+      .run();
+    // No entry that leaves makes room for the reservation, so the store is refused and drops none.
+    const refused = await long('A');
+    assert.equal(refused.status, 503);
+    assert.equal(refused.headers.get('Retry-After'), '60');
+    assert.equal(await refused.text(), 'Service unavailable (capacity)');
+    assert.deepEqual(await read(h, ['K', 'A']), ['K=kept']);
+    assert.equal(await count(h, 'uploads'), 1);
+
+    // A small store reserves nothing, so the upload in flight refuses it nothing. Its 5 bytes fit
+    // the 10 that are left.
+    await ok(h.store(bytes('B'), bytes('value')));
+    assert.deepEqual(await read(h, ['K', 'B']), ['K=kept', 'B=value']);
+    assert.deepEqual(await counters(h), { charged_bytes: 4 + 5 + 200_000, entry_count: 2 });
+    // A small store that is larger than what is left is taken too. After its publication the
+    // entry used least recently leaves.
+    await used(h, 'K', HOUR);
+    await ok(h.store(bytes('C'), bytes('8 bytes.')));
+    assert.deepEqual(await read(h, ['K', 'B', 'C']), ['B=value', 'C=8 bytes.']);
+    assert.deepEqual(await counters(h), { charged_bytes: 5 + 8 + 200_000, entry_count: 2 });
+
+    // The same for the deployment's limit, which the upload in flight fills but for 10 bytes.
+    await h.db.prepare("UPDATE scopes SET byte_limit = 1000000 WHERE scope_id = 'test'").run();
+    await h.db
+      .prepare('UPDATE deployment SET byte_limit = (SELECT sum(charged_bytes) FROM scopes) + 10')
+      .run();
+    const full = await long('A');
+    assert.equal(full.status, 503);
+    assert.equal(await full.text(), 'Service unavailable (capacity)');
+    await ok(h.store(bytes('D'), bytes('d')));
+    assert.deepEqual(await read(h, ['A', 'B', 'C', 'D']), ['B=value', 'C=8 bytes.', 'D=d']);
+    assert.equal(await count(h, 'uploads'), 1);
+    await audit(h);
   } finally {
     await h.close();
   }
@@ -2423,6 +2782,9 @@ test('the publication guard refuses an upload whose lease, token or policy ended
       const upload = await reserve(h.db, await getScope(h.db, 'test'), { exp }, 100);
       await h.bucket.put(upload.value_object, 'new');
       await mutate(upload.upload_id);
+      const row = () => rows(h, 'SELECT * FROM uploads WHERE upload_id = ?', upload.upload_id);
+      const before = await row();
+      assert.equal(before.length, 1, what);
       await assert.rejects(
         publish(h.db, upload, entry),
         { status: 503, code: 'publication_guard' },
@@ -2430,11 +2792,8 @@ test('the publication guard refuses an upload whose lease, token or policy ended
       );
       if (restore) await run(restore);
       // The refused upload stays as it was, for Cron, and the key keeps its entry.
-      assert.deepEqual(
-        await rows(h, 'SELECT state FROM uploads WHERE upload_id = ?', upload.upload_id),
-        [{ state: 'uploading' }],
-        what,
-      );
+      assert.deepEqual(await row(), before, what);
+      assert.deepEqual(await held(h), ['A#1'], what);
       assert.deepEqual(await read(h, 'A'), ['A=old'], what);
     }
     // Every reservation is still charged.
@@ -2448,15 +2807,110 @@ test('the publication guard refuses an upload whose lease, token or policy ended
     });
     assert.equal(await count(h, 'uploads'), mutations.length);
 
-    // An upload publishes once.
+    // An upload publishes once: its row leaves with the publication.
     const upload = await reserve(h.db, await getScope(h.db, 'test'), { exp }, 100);
     await h.bucket.put(upload.value_object, 'new');
     await publish(h.db, upload, entry);
+    assert.equal(await count(h, 'uploads', `upload_id = '${upload.upload_id}'`), 0);
     await assert.rejects(publish(h.db, upload, entry), { status: 503 });
     assert.deepEqual(await read(h, 'A'), ['A=new,old']);
     await audit(h);
     await sweep(h);
     assert.deepEqual(await counters(h), { charged_bytes: 6, entry_count: 2 });
+    assert.deepEqual(await objects(h), await named(h));
+  } finally {
+    await h.close();
+  }
+});
+
+test('a publication that its guard refuses adds no entry, moves no blob name, drops no entry of its key and keeps its upload', async () => {
+  const h = await harness();
+  const exp = Math.floor(Date.now() / 1000) + 300;
+  try {
+    // The key holds two entries, and the first of them names a blob. Its namespace then keeps one
+    // entry of a key, so the key's next publication drops both.
+    await ok(h.store(bytes('A'), bytes('first'), bytes('archive'), { blobName: 'named' }));
+    await ok(h.store(bytes('A'), bytes('second')));
+    await h.db.prepare("UPDATE scopes SET entries_per_key = 1 WHERE scope_id = 'test'").run();
+    const run = (sql: string, ...values: unknown[]) =>
+      h.db
+        .prepare(sql)
+        .bind(...values)
+        .run();
+    // Every row a publication can change.
+    const snapshot = async () => ({
+      entries: await rows(h, 'SELECT * FROM entries ORDER BY scope_id, key, seq'),
+      blobs: await rows(h, 'SELECT * FROM blobs ORDER BY scope_id, name'),
+      uploads: await rows(h, 'SELECT * FROM uploads ORDER BY upload_id'),
+      garbage: await rows(h, 'SELECT * FROM garbage ORDER BY object'),
+      counters: await counters(h),
+    });
+    // A store of a third entry for the key, with new bytes for the name. Published, it adds the
+    // entry, moves the name to its blob object and drops the key's other entries.
+    const entry = { key: bytes('A'), valueSize: 5, blob: 'named', blobSize: 11 };
+    // An upload as a small store has it, which reserved no bytes and wrote both objects.
+    const uploaded = async () => {
+      const upload = await reserve(h.db, await getScope(h.db, 'test'), { exp }, 0);
+      await h.bucket.put(upload.value_object, 'third');
+      await h.bucket.put(upload.blob_object, 'new archive');
+      return upload;
+    };
+    // What ends an upload's right to publish, and what puts the namespace back for the next case.
+    const refusals: [string, (upload: string) => Promise<unknown>, string?][] = [
+      [
+        'an ended lease',
+        (upload) => run('UPDATE uploads SET lease_until = unixepoch() WHERE upload_id = ?', upload),
+      ],
+      [
+        'an expired token',
+        (upload) => run('UPDATE uploads SET token_exp = unixepoch() WHERE upload_id = ?', upload),
+      ],
+      [
+        'a changed policy',
+        () => run("UPDATE scopes SET policy_version = policy_version + 1 WHERE scope_id = 'test'"),
+      ],
+      [
+        'a disabled namespace',
+        () => run("UPDATE scopes SET enabled = 0 WHERE scope_id = 'test'"),
+        "UPDATE scopes SET enabled = 1 WHERE scope_id = 'test'",
+      ],
+    ];
+    for (const [what, refuse, restore] of refusals) {
+      const upload = await uploaded();
+      await refuse(upload.upload_id);
+      const before = await snapshot();
+      assert.equal(before.uploads.filter((row) => row.upload_id === upload.upload_id).length, 1);
+      await assert.rejects(
+        publish(h.db, upload, entry),
+        { status: 503, code: 'publication_guard' },
+        what,
+      );
+      assert.deepEqual(await snapshot(), before, what);
+      if (restore) await run(restore);
+    }
+    assert.deepEqual(await held(h), ['A#1', 'A#2']);
+    assert.equal(await (await h.blob('named')).text(), 'archive');
+
+    // The same publication, when nothing refuses it. The upload's row leaves with it.
+    const [old] = await rows<{ object: string }>(h, 'SELECT object FROM blobs');
+    const upload = await uploaded();
+    await publish(h.db, upload, entry);
+    assert.equal(await count(h, 'uploads', `upload_id = '${upload.upload_id}'`), 0);
+    assert.deepEqual(await held(h), ['A#3']);
+    assert.deepEqual(await read(h, 'A'), ['A=third']);
+    assert.deepEqual(await rows(h, 'SELECT name, object, size FROM blobs'), [
+      { name: 'named', object: upload.blob_object, size: 11 },
+    ]);
+    assert.equal(await (await h.blob('named')).text(), 'new archive');
+    assert.deepEqual(await counters(h), { charged_bytes: 5 + 11, entry_count: 1 });
+    // The values of the two entries and the name's old bytes wait in `garbage`.
+    assert.equal(await count(h, 'garbage'), 3);
+    assert.equal(await count(h, 'garbage', `object = '${old!.object}'`), 1);
+    // The refused uploads wait for Cron, which removes them with their objects.
+    assert.equal(await count(h, 'uploads'), refusals.length);
+    await audit(h);
+    await sweep(h);
+    assert.equal(await count(h, 'uploads'), 0);
     assert.deepEqual(await objects(h), await named(h));
   } finally {
     await h.close();
@@ -2737,7 +3191,7 @@ test('configured field and request limits return 413 without publication', async
       (await h.fetch(Array.from({ length: 40 }, (_, i) => bytes(`key-${i}`)))).status,
       413,
     );
-    // The store whose blob was too large had reserved when the server counted the bytes. The
+    // The store whose blob was too large had its upload when the server counted the bytes. The
     // others were refused by their metadata, before that.
     assert.equal(await count(h, 'uploads'), 1);
     const token = await h.token();
@@ -2867,6 +3321,22 @@ test('migration 0004 upgrades a populated version 1 database, keeps its policy a
       assert.ok(!tables.includes(name), name);
     for (const table of ['uploads', 'entries', 'blobs', 'garbage'])
       assert.equal(await count(h, table), 0, table);
+    // An upload records no state: its row is a store in flight, or a failed one that waits for
+    // Cron.
+    assert.deepEqual(
+      (await rows<{ name: string }>(h, 'PRAGMA table_info(uploads)')).map((column) => column.name),
+      [
+        'upload_id',
+        'scope_id',
+        'policy_version',
+        'token_exp',
+        'lease_until',
+        'value_object',
+        'blob_object',
+        'multipart_id',
+        'charged_bytes',
+      ],
+    );
     // Cleanup's switch starts off: an entry that leaves queues its value object.
     assert.deepEqual(await rows(h, 'SELECT * FROM cleanup'), [{ id: 1, objects_deleted: 0 }]);
     // An entry names its blob without a foreign key, which would make every blob deletion search

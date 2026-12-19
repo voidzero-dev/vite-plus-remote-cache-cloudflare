@@ -71,13 +71,14 @@ export async function seed(
 // deletes it once it has been gone for the grace period, which a last use of 0 has: the next runs
 // delete its row with its value object, and its blob with the last entry that names it. A store in
 // flight loses its lease, and Cron removes it after the grace period.
-// Rows that an earlier run retired are left alone, so a run writes only its own.
+// Rows that an earlier run retired are left alone, so a run writes only its own: an entry whose
+// last use is 0, and an upload whose lease has ended.
 export async function retireTestData(admin: Admin): Promise<void> {
   await admin.sql(
     `UPDATE entries SET used_at = 0 WHERE scope_id IN ('e2e', 'other') AND used_at > 0`,
   );
-  await admin.sql(`UPDATE uploads SET lease_until = min(lease_until, unixepoch())
-    WHERE scope_id IN ('e2e', 'other') AND state = 'uploading'`);
+  await admin.sql(`UPDATE uploads SET lease_until = unixepoch()
+    WHERE scope_id IN ('e2e', 'other') AND lease_until > unixepoch()`);
 }
 
 export function seedManual(admin: Admin, deployment: string): Promise<Fixture> {
