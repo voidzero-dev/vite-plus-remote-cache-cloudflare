@@ -105,9 +105,15 @@ export async function getScope(db: D1Database, id: string, stats?: Observations)
   return scope;
 }
 
-// The live entries of `keys`, newest first within a key. One statement reads every key in one
-// SQLite snapshot. An entry past its retention or stored before a purge is gone, whether or not
-// cleanup removed its row.
+// The live entries of `keys`, by key, newest first within a key. One statement reads every key in
+// one SQLite snapshot. An entry past its retention or stored before a purge is gone, whether or
+// not cleanup removed its row.
+// The statement reads one row per entry it returns:
+// - `deployment` comes first in the join. Joined last, SQLite scans it once for every entry.
+// - `+used_at` keeps SQLite on the primary key. With the bare column it walks the namespace's whole
+//   index by use.
+// - The rows are sorted here. `ORDER BY key, seq DESC` costs a temporary index, one more row read
+//   per entry.
 export async function selectEntries(
   db: D1Database,
   scope: string,
@@ -119,15 +125,15 @@ export async function selectEntries(
       db
         .prepare(`SELECT lower(hex(e.key)) AS key, e.seq, e.value_object, e.value_size, e.blob,
         (e.used_at <= unixepoch() - min(?2, s.retention_seconds / 7)) AS stale, s.entries_per_key
-      FROM entries e JOIN scopes s ON s.scope_id = e.scope_id CROSS JOIN deployment d
-      WHERE e.scope_id = ?1 AND e.key IN (${placeholders(keys.length, 3)})
-        AND s.enabled = 1 AND d.enabled = 1 AND ${LIVE}
-      ORDER BY e.key, e.seq DESC`)
+      FROM deployment d CROSS JOIN scopes s CROSS JOIN entries e
+      WHERE s.scope_id = ?1 AND e.scope_id = s.scope_id AND e.key IN (${placeholders(keys.length, 3)})
+        AND s.enabled = 1 AND d.enabled = 1
+        AND +e.used_at > max(unixepoch() - s.retention_seconds, s.purged_at)`)
         .bind(scope, USE_SECONDS, ...keys.map(binary))
         .all<Entry>(),
       stats,
     );
-    return results;
+    return results.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : b.seq - a.seq));
   } catch {
     unavailable();
   }

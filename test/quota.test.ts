@@ -183,7 +183,8 @@ test('a fetch reads rows for the entries it returns, and recording their use wri
     const stats = new Observations();
     const entries = await selectEntries(h.db, 'test', keys, stats);
     assert.equal(entries.length, 64);
-    within(stats, 64 * 6, 0, 'a fetch of 64 keys');
+    // Two rows for the deployment and the namespace, two to find each key, one per entry.
+    within(stats, 64 * 3 + 8, 0, 'a fetch of 64 keys');
     await h.db.prepare(`UPDATE entries SET used_at = unixepoch() - 2 * 86400`).run();
     await recordUse(
       h.db,
@@ -195,6 +196,43 @@ test('a fetch reads rows for the entries it returns, and recording their use wri
       .prepare(`SELECT count(*) AS n FROM entries WHERE used_at > unixepoch() - 60`)
       .first<{ n: number }>();
     assert.equal(fresh!.n, 64);
+  } finally {
+    await h.close();
+  }
+});
+
+test("a fetch reads one row for each entry its keys hold, and returns a key's newest entry first", async () => {
+  const h = await harness();
+  try {
+    await fill(h);
+    // Seven more entries for each of the first 64 keys: 512 entries in all.
+    await h.db
+      .prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 64),
+        m(j) AS (SELECT 2 UNION ALL SELECT j + 1 FROM m WHERE j < 8)
+      INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
+      SELECT 'test', CAST(printf('key-%06d', i) AS BLOB), j, 'v2_/test/more-' || i || '-' || j || '/value', 10, NULL, unixepoch() - i
+      FROM n, m`)
+      .run();
+    // The request names the keys in another order than the index holds them.
+    const keys = Array.from({ length: 64 }, (_, i) =>
+      bytes(`key-${String(64 - i).padStart(6, '0')}`),
+    );
+    const stats = new Observations();
+    const entries = await selectEntries(h.db, 'test', keys, stats);
+    assert.equal(entries.length, 512);
+    // A statement that sorts in SQLite, or that joins the deployment last, reads a row more per
+    // entry for each: 1,665 rows where this reads 642.
+    within(stats, 64 * 2 + 512 + 8, 0, 'a fetch of 64 keys that hold 8 entries each');
+    assert.deepEqual(
+      entries.map((entry) => `${entry.key}:${entry.seq}`),
+      Array.from({ length: 64 }, (_, i) =>
+        Array.from(
+          { length: 8 },
+          (_, j) =>
+            `${Buffer.from(`key-${String(i + 1).padStart(6, '0')}`).toString('hex')}:${8 - j}`,
+        ),
+      ).flat(),
+    );
   } finally {
     await h.close();
   }
