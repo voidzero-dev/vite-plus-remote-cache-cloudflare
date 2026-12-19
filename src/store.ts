@@ -1,5 +1,13 @@
 import { cborResponse, decodeStore, type StoreMetadata } from './cbor.ts';
-import { abandon, publish, recordMultipart, reserve, type Scope, type Upload } from './database.ts';
+import {
+  abandon,
+  publish,
+  recordMultipart,
+  reserve,
+  unreserved,
+  type Scope,
+  type Upload,
+} from './database.ts';
 import { badRequest, HttpError, tooLarge, unavailable } from './errors.ts';
 import { PART_SIZE, type Limits } from './limits.ts';
 import { boundaryFrom, multipart } from './multipart.ts';
@@ -76,10 +84,13 @@ async function uploadBlob(
 // - `blob` without bytes names a blob the namespace holds: the entry shares it, and the store gets
 //   `404` when the namespace holds none.
 // - Without `blob`, the entry has no blob. Bytes without a name are refused.
-// The store reserves room and writes its first object once it knows which of these it is. A
-// client sends the metadata first, so a store that can't succeed ends before it costs a row or an
-// object: `404` for a blob the namespace lacks, `400` for bytes without a name. When the bytes come
-// first, the store reserves before it reads them, and those refusals come after the upload.
+// A request longer than `unreserved` reserves room before it writes its first object, once it
+// knows which of these it is. A client sends the metadata first, so such a store that can't
+// succeed ends before it costs a row or an object: `404` for a blob the namespace lacks, `400` for
+// bytes without a name. When the bytes come first, the store reserves before it reads them, and
+// those refusals come after the upload.
+// A shorter request reserves nothing and writes no row before its entry. Its publication is what
+// finds that the namespace lacks the blob, after the store wrote its value, which it then deletes.
 export async function store(
   request: Request,
   env: Env,
@@ -95,11 +106,16 @@ export async function store(
   const length = contentLength(request, limits.store);
   if (length === null) throw new HttpError(411, 'length_required');
   let upload: Upload | undefined;
-  // A small store reserves nothing, which saves two written rows. Its bytes count once it has
-  // published, and the eviction after publication makes the namespace fit again.
-  const charge = length > limits.unreserved ? length : 0;
+  // A small store reserves nothing and has no row in `uploads`: its first write to D1 is its
+  // entry. A longer one reserves its length before it writes an object.
+  const small = length <= limits.unreserved;
   const reserved = async (shares: string | null) =>
-    (upload ??= await deadline.run(reserve(env.INDEX, scope, identity, charge, stats, shares)));
+    (upload ??= small
+      ? unreserved(scope, identity)
+      : await deadline.run(reserve(env.INDEX, scope, identity, length, stats, shares)));
+  // False once a small store has asked D1 to publish and doesn't know the outcome. Its objects
+  // may belong to an entry then, so they stay.
+  let unpublished = true;
   let input: Input | undefined;
   try {
     input = new Input(request.body, length, deadline);
@@ -128,21 +144,40 @@ export async function store(
     const target = await reserved(blobSize === null ? metadata.blob : null);
     if (!valueWritten) await writeValue(target, metadata.value);
     deadline.check();
-    await deadline.run(
-      publish(
-        env.INDEX,
-        target,
-        { key: metadata.key, valueSize: metadata.value.length, blob: metadata.blob, blobSize },
-        stats,
-      ),
-    );
+    unpublished = false;
+    try {
+      await deadline.run(
+        publish(
+          env.INDEX,
+          target,
+          { key: metadata.key, valueSize: metadata.value.length, blob: metadata.blob, blobSize },
+          stats,
+        ),
+      );
+    } catch (error) {
+      // A guard that failed is an answer from D1: nothing was published.
+      unpublished =
+        error instanceof HttpError &&
+        (error.code === 'publication_guard' || error.code === 'blob_missing');
+      throw error;
+    }
     // An empty map: a later version can add a field, which this version's clients ignore.
     return cborResponse({});
   } catch (error) {
     // Publication is never deferred. Only cleanup can continue after the response. A store that
     // failed before it reserved left nothing behind.
     const failed = upload;
-    if (failed)
+    if (failed?.unreserved) {
+      // No row names a small store's objects, so no Cron run finds them. The store deletes them
+      // here when it knows that no entry holds them. A delete that fails, or a Worker that stops
+      // first, leaves them to the bucket's lifecycle rule.
+      if (unpublished)
+        ctx.waitUntil(
+          env.ARTIFACTS.delete([failed.value_object, failed.blob_object]).catch(() => {
+            console.warn(JSON.stringify({ operation: 'cleanup', error: 'delete_failed' }));
+          }),
+        );
+    } else if (failed)
       ctx.waitUntil(
         abandon(env.INDEX, failed.upload_id).catch(() => {
           console.warn(

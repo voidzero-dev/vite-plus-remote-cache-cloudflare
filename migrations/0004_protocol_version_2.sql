@@ -33,10 +33,10 @@ BEGIN
   UPDATE scopes SET policy_version = OLD.policy_version + 1 WHERE scope_id = NEW.scope_id;
 END;
 
--- A store in flight. The row exists before the store writes an object, so cleanup can find every
--- object a failed store left. `charged_bytes` reserves the request's length until publication.
--- Publication adds the entry and deletes the row in one transaction. A small store reserves
--- nothing, so its row holds 0 and the triggers below write no row for it.
+-- A store in flight that reserves room. The row exists before the store writes an object, so
+-- cleanup can find every object a failed store left. `charged_bytes` reserves the request's length
+-- until publication. Publication adds the entry and deletes the row in one transaction. A small
+-- store reserves nothing and has no row here: the first row it writes is its entry.
 CREATE TABLE uploads (
   upload_id TEXT PRIMARY KEY,
   scope_id TEXT NOT NULL REFERENCES scopes(scope_id),

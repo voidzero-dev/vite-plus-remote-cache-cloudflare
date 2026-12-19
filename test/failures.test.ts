@@ -566,7 +566,7 @@ test('a store shares a blob by name until two days before R2 deletes its object'
   }
 });
 
-test('R2 PUT, multipart creation, part, completion, and multipart-ID recording failures leave no entry and no blob, and Cron removes what they wrote', async () => {
+test('R2 PUT, multipart creation, part, completion, and multipart-ID recording failures leave no entry and no blob: a small store deletes what it wrote, and Cron removes what a store that reserved wrote', async () => {
   const h = await harness();
   try {
     const archive = bytes('old archive');
@@ -647,18 +647,23 @@ test('R2 PUT, multipart creation, part, completion, and multipart-ID recording f
       assert.deepEqual(await blobs(), held);
       assert.deepEqual(await download(h, 'archive'), archive);
       assert.equal((await h.blob('large')).status, 404);
-      // The upload stays until Cron removes it, and published nothing: no entry names its value
-      // object. A store with a multipart upload reserved its request's length, which stays charged.
-      // The request of a store with one PUT is a few hundred bytes, which reserves nothing. The
-      // lease has ended, and the upload keeps the ID of a multipart upload that it recorded.
-      const reserved = multipart ? length : 0;
-      charged += reserved;
-      uploads.push({
-        published: 0,
-        charged_bytes: reserved,
-        ended: 1,
-        multipart: Number(failure === 'part' || failure === 'complete'),
-      });
+      // A store with a multipart upload reserved its request's length, which stays charged. Its
+      // upload stays until Cron removes it, and published nothing: no entry names its value
+      // object. The lease has ended, and the upload keeps the ID of a multipart upload that it
+      // recorded.
+      // The request of a store with one PUT is a few hundred bytes. It has no upload, and deleted
+      // the objects it wrote.
+      if (multipart) {
+        charged += length;
+        uploads.push({
+          published: 0,
+          charged_bytes: length,
+          ended: 1,
+          multipart: Number(failure === 'part' || failure === 'complete'),
+        });
+      }
+      // The old value and blob, and the value of each store that reserved.
+      assert.equal((await objects(h)).length, 2 + uploads.length, failure);
       // The table keeps no order of insertion, so the rows are compared as a set.
       const rows = (list: unknown[]) => list.map((row) => JSON.stringify(row)).sort();
       assert.deepEqual(
@@ -679,14 +684,13 @@ test('R2 PUT, multipart creation, part, completion, and multipart-ID recording f
         `entries=1 blobs=1 uploads=${uploads.length} garbage=0 charged=${charged}`,
       );
     }
-    // The old value and blob, and the value of every store but the one whose value PUT failed.
-    assert.equal((await objects(h)).length, 2 + 6);
+    assert.equal(uploads.length, 4);
     assert.equal(multipartUploads.length, 3);
 
     // Inside the grace period Cron leaves the uploads. After it, Cron removes them with their
     // objects, and aborts the multipart uploads.
     await h.cron();
-    assert.equal((await counts(h)).uploads, 7);
+    assert.equal((await counts(h)).uploads, 4);
     await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
     await h.cron();
     assert.equal(
@@ -1867,8 +1871,7 @@ test('a store that names a blob gets 404 when the last entry that named it was d
       (await h.store(bytes('B'), bytes('second'), undefined, { blobName: name })).status,
       200,
     );
-    // A store that names the blob without bytes. Entries leave after its reservation, while it
-    // writes its value.
+    // A store that names the blob without bytes. Entries leave while it writes its value.
     const sharing = async (key: string, drop: string) =>
       runStore(
         h,
@@ -1891,7 +1894,9 @@ test('a store that names a blob gets 404 when the last entry that named it was d
     assert.deepEqual(await entriesOf(h, bytes('C')), [{ value: bytes('new'), blob: name }]);
     assert.equal((await counts(h)).blobs, 1);
 
-    // The last entries that name the blob leave, and the blob with them.
+    // The last entries that name the blob leave, and the blob with them. The store learns it at
+    // its publication, and deletes the value it wrote.
+    const before = await objects(h);
     await assert.rejects(sharing('D', 'DELETE FROM entries'), {
       status: 404,
       code: 'blob_missing',
@@ -1900,7 +1905,8 @@ test('a store that names a blob gets 404 when the last entry that named it was d
     assert.equal(await entriesOf(h, bytes('D')), null);
     assert.equal((await h.blob(name)).status, 404);
     const { entries, blobs, uploads } = await counts(h);
-    assert.deepEqual([entries, blobs, uploads], [0, 0, 1]);
+    assert.deepEqual([entries, blobs, uploads], [0, 0, 0]);
+    assert.deepEqual(await objects(h), before);
   } finally {
     await h.close();
   }
@@ -1954,60 +1960,153 @@ test('a store that names a blob its full namespace lacks gets 404, and no entry 
 });
 
 test('a store with new bytes for a blob name leaves the old blob in place when its publication fails', async () => {
+  // A small store, whose publication a policy change refuses, and a store that reserves, whose
+  // token expires.
+  for (const small of [true, false]) {
+    const h = await harness();
+    try {
+      const original = await h.mf.getBindings<Env>();
+      const archive = bytes('old archive'),
+        replacement = bytes('a new archive');
+      assert.equal(
+        (await h.store(bytes('A'), bytes('old'), archive, { blobName: 'archive' })).status,
+        200,
+      );
+      const blobs = async () =>
+        (await h.db.prepare('SELECT name, object, size FROM blobs').all()).results;
+      const held = await blobs();
+      const before = await objects(h);
+      // The store loses its right to publish after the new bytes are written.
+      const written: string[] = [];
+      const bucket = replaced(original.ARTIFACTS, {
+        put: async (key: string, value: ArrayBufferView) => {
+          const result = await original.ARTIFACTS.put(key, value);
+          written.push(key);
+          if (key.endsWith('/blob'))
+            await h.db
+              .prepare(
+                small
+                  ? "UPDATE scopes SET policy_version = policy_version + 1 WHERE scope_id = 'test'"
+                  : 'UPDATE uploads SET token_exp = unixepoch()',
+              )
+              .run();
+          return result;
+        },
+      });
+      await assert.rejects(
+        runStore(
+          h,
+          { ...original, ARTIFACTS: bucket },
+          await storeRequest(
+            { key: bytes('B'), value: bytes('new'), blob: 'archive' },
+            replacement,
+          ),
+          { ...defaults, unreserved: small ? defaults.unreserved : 1 },
+        ),
+        { status: 503, code: 'publication_guard' },
+      );
+      assert.equal(written.length, 2);
+      const unchanged = async () => {
+        assert.deepEqual(await blobs(), held);
+        assert.deepEqual(await download(h, 'archive'), archive);
+        assert.deepEqual(await entriesOf(h, bytes('A')), [
+          { value: bytes('old'), blob: 'archive' },
+        ]);
+        assert.equal(await entriesOf(h, bytes('B')), null);
+      };
+      await unchanged();
+      if (small) {
+        // The store has no upload, and deleted the two objects it wrote.
+        assert.equal((await counts(h)).uploads, 0);
+      } else {
+        // The new bytes sit in an object of their own, which Cron removes with the upload.
+        assert.deepEqual(await objects(h), [...before, ...written].sort());
+        await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
+        await h.cron();
+      }
+      assert.deepEqual(await objects(h), before);
+      await unchanged();
+      assert.equal(
+        await state(h),
+        `entries=1 blobs=1 uploads=0 garbage=0 charged=${3 + archive.length}`,
+      );
+
+      // The same store moves the name once its publication succeeds.
+      assert.equal(
+        (await h.store(bytes('B'), bytes('new'), replacement, { blobName: 'archive' })).status,
+        200,
+      );
+      assert.deepEqual(await download(h, 'archive'), replacement);
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+test('a small store keeps its objects when it cannot know whether it published, and when their deletion fails', async () => {
   const h = await harness();
   try {
     const original = await h.mf.getBindings<Env>();
-    const archive = bytes('old archive'),
-      replacement = bytes('a new archive');
-    assert.equal(
-      (await h.store(bytes('A'), bytes('old'), archive, { blobName: 'archive' })).status,
-      200,
-    );
-    const blobs = async () =>
-      (await h.db.prepare('SELECT name, object, size FROM blobs').all()).results;
-    const held = await blobs();
-    const before = await objects(h);
-    // The token expires after the new bytes are written, before publication.
-    const bucket = replaced(original.ARTIFACTS, {
-      put: async (key: string, value: ArrayBufferView) => {
-        const result = await original.ARTIFACTS.put(key, value);
-        if (key.endsWith('/blob'))
-          await h.db.prepare('UPDATE uploads SET token_exp = unixepoch()').run();
-        return result;
+    const request = (key: string) =>
+      storeRequest({ key: bytes(key), value: bytes('value'), blob: 'archive' }, bytes('archive'));
+    // D1 commits the publication, and its answer is lost.
+    const lost = new Proxy(original.INDEX, {
+      get(target, prop) {
+        if (prop === 'batch')
+          return async (statements: D1PreparedStatement[]) => {
+            await target.batch(statements);
+            throw new Error('Injected lost answer');
+          };
+        const value = Reflect.get(target, prop);
+        return typeof value === 'function' ? value.bind(target) : value;
       },
     });
-    await assert.rejects(
-      runStore(
-        h,
-        { ...original, ARTIFACTS: bucket },
-        await storeRequest({ key: bytes('B'), value: bytes('new'), blob: 'archive' }, replacement),
-      ),
-      { status: 503, code: 'publication_guard' },
-    );
-    const unchanged = async () => {
-      assert.deepEqual(await blobs(), held);
-      assert.deepEqual(await download(h, 'archive'), archive);
-      assert.deepEqual(await entriesOf(h, bytes('A')), [{ value: bytes('old'), blob: 'archive' }]);
-      assert.equal(await entriesOf(h, bytes('B')), null);
-    };
-    await unchanged();
-    // The new bytes sit in an object of their own, which Cron removes with the upload.
-    assert.equal((await objects(h)).length, 4);
-    await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
-    await h.cron();
-    assert.deepEqual(await objects(h), before);
-    await unchanged();
-    assert.equal(
-      await state(h),
-      `entries=1 blobs=1 uploads=0 garbage=0 charged=${3 + archive.length}`,
-    );
+    await assert.rejects(runStore(h, { ...original, INDEX: lost }, await request('A')), {
+      status: 503,
+      code: 'unavailable',
+    });
+    // The entry exists, and names the objects the store wrote: deleting them would break it.
+    assert.deepEqual(await entriesOf(h, bytes('A')), [{ value: bytes('value'), blob: 'archive' }]);
+    assert.deepEqual(await download(h, 'archive'), bytes('archive'));
+    assert.equal(await state(h), 'entries=1 blobs=1 uploads=0 garbage=0 charged=12');
+    assert.equal((await objects(h)).length, 2);
 
-    // The same store moves the name once its publication succeeds.
-    assert.equal(
-      (await h.store(bytes('B'), bytes('new'), replacement, { blobName: 'archive' })).status,
-      200,
+    // D1 fails the publication. The store can't tell this from the lost answer, so the two
+    // objects stay until the bucket's lifecycle rule deletes them.
+    const failing = failingStatements(original.INDEX, (sql) =>
+      sql.startsWith('INSERT INTO entries'),
     );
-    assert.deepEqual(await download(h, 'archive'), replacement);
+    await assert.rejects(runStore(h, { ...original, INDEX: failing }, await request('B')), {
+      status: 503,
+      code: 'unavailable',
+    });
+    assert.equal(await entriesOf(h, bytes('B')), null);
+    assert.equal(await state(h), 'entries=1 blobs=1 uploads=0 garbage=0 charged=12');
+    assert.equal((await objects(h)).length, 4);
+
+    // A store that knows it published nothing deletes its objects. When R2 fails the deletion, the
+    // store still answers with its own error, and the objects stay.
+    const deletions: string[][] = [];
+    const bucket = replaced(original.ARTIFACTS, {
+      delete: async (keys: string[]) => {
+        deletions.push(keys);
+        throw new Error('Injected deletion failure');
+      },
+    });
+    const lacking = await storeRequest({ key: bytes('C'), value: bytes('value'), blob: 'unknown' });
+    await assert.rejects(runStore(h, { ...original, ARTIFACTS: bucket }, lacking), {
+      status: 404,
+      code: 'blob_missing',
+    });
+    assert.equal(deletions.length, 1);
+    assert.deepEqual(
+      deletions[0]!.map((object) => object.split('/').at(-1)),
+      ['value', 'blob'],
+    );
+    // The value it wrote stays.
+    assert.equal((await objects(h)).length, 5);
+    assert.ok((await objects(h)).includes(deletions[0]![0]!));
+    assert.equal(await state(h), 'entries=1 blobs=1 uploads=0 garbage=0 charged=12');
   } finally {
     await h.close();
   }

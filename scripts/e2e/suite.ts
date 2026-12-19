@@ -619,8 +619,8 @@ export async function runSuite(options: Options): Promise<Report> {
       assert.deepEqual(await admin.sql(held, [name]), [
         { entries: 2, blobs: 1, bytes: blob.length },
       ]);
-      // A name the namespace doesn't hold is a miss, and bytes need a name. The metadata comes
-      // first, so the server refuses both stores before it reserves anything.
+      // A name the namespace doesn't hold is a miss, and bytes need a name. Neither store leaves
+      // an upload.
       const before = new Set(await uploads());
       await body(
         await store(sharer, bytes('rejected'), undefined, {

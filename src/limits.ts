@@ -42,9 +42,9 @@ export const defaults = {
   answer: 8 * MiB,
   blob: 64 * MiB,
   store: 72 * MiB,
-  // A store whose request is at most this long reserves no bytes before it writes: its upload
-  // charges the namespace nothing, which saves two written rows. Until it publishes, or until Cron
-  // removes what a failed one left, these bytes are outside the namespace's byte limit.
+  // A store whose request is at most this long reserves no bytes and writes no row before its
+  // entry, which saves two written rows and a round trip to D1. Until it publishes, its bytes are
+  // outside the namespace's byte limit.
   unreserved: 64 * 1024,
   headers: 8 * 1024,
   deadlineMs: 120_000,

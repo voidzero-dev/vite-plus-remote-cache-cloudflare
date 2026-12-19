@@ -25,6 +25,9 @@ export interface Upload {
   scope_id: string;
   value_object: string;
   blob_object: string;
+  // Set for a store that reserves nothing. It has no row in `uploads`, and publishes under the
+  // policy it read and the token it carries.
+  unreserved?: { policy_version: number; token_exp: number };
 }
 // An entry of a fetch response.
 export interface Entry {
@@ -349,6 +352,32 @@ async function evict(
   return results.length;
 }
 
+// The objects of a new store, under an ID of its own.
+function objects(scope: string): Upload {
+  const id = crypto.randomUUID();
+  return {
+    upload_id: id,
+    scope_id: scope,
+    value_object: `${OBJECT_PREFIX}${scope}/${id}/value`,
+    blob_object: `${OBJECT_PREFIX}${scope}/${id}/blob`,
+  };
+}
+
+// A store that reserves nothing: one whose request is at most `unreserved` bytes long. It writes no
+// row before it publishes, which saves the two rows that an `uploads` row costs and one round trip.
+// - Nothing records its objects until its entry exists. The store deletes them itself when it
+//   knows that it didn't publish. When it can't know, or when the Worker stops between the object
+//   and the entry, they stay until the bucket's lifecycle rule deletes them by age: at most
+//   `unreserved` bytes, which no limit counts meanwhile.
+// - Its bytes count once it has published, and the eviction after publication makes the namespace
+//   fit again.
+export function unreserved(scope: Scope, writer: { exp: number }): Upload {
+  return {
+    ...objects(scope.scope_id),
+    unreserved: { policy_version: scope.policy_version, token_exp: writer.exp },
+  };
+}
+
 // Reserve `bytes` for a store, the length of its request. No store is refused for volume: when the
 // namespace or the deployment is full, the least recently used entries go to make room. A store
 // can still fail here when it alone is larger than a limit, or when uploads in flight hold the
@@ -363,13 +392,8 @@ export async function reserve(
   stats?: Observations,
   shares: string | null = null,
 ): Promise<Upload> {
-  const id = crypto.randomUUID();
-  const upload = {
-    upload_id: id,
-    scope_id: scope.scope_id,
-    value_object: `${OBJECT_PREFIX}${scope.scope_id}/${id}/value`,
-    blob_object: `${OBJECT_PREFIX}${scope.scope_id}/${id}/blob`,
-  };
+  const upload = objects(scope.scope_id);
+  const id = upload.upload_id;
   for (let round = 0; ; round++) {
     let room: Room | null;
     try {
@@ -455,6 +479,8 @@ export async function recordMultipart(
 //   a clock that stepped back would otherwise rank it last.
 //   `+used_at` makes SQLite find the key's rows by the primary key: ordered by the bare column, it
 //   walks the namespace's whole index by use to find one key.
+// - An upload that reserved nothing has no row. Its guard is the policy version and the token's
+//   expiry that it carries, and the batch has no row to delete.
 // Afterwards the namespace's least recently used entries go until it fits its limits again.
 export async function publish(
   db: D1Database,
@@ -463,13 +489,72 @@ export async function publish(
   stats?: Observations,
 ): Promise<void> {
   const key = binary(entry.key);
+  const direct = upload.unreserved;
   // The entry this publication added: the one of the key that holds the upload's value object.
-  const published = `EXISTS (SELECT 1 FROM uploads own JOIN entries e
+  const published = direct
+    ? `EXISTS (SELECT 1 FROM entries e
+    WHERE e.scope_id = ?1 AND e.key = ?2 AND e.value_object = ?3)`
+    : `EXISTS (SELECT 1 FROM uploads own JOIN entries e
     ON e.scope_id = own.scope_id AND e.key = ?2 AND e.value_object = own.value_object
     WHERE own.upload_id = ?1)`;
-  const statements = [
-    db
-      .prepare(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
+  // The entries of the key past its limit, with the namespace as parameter `scope`.
+  const extra = (scope: string) => `seq IN (
+        SELECT seq FROM entries WHERE scope_id = ${scope} AND key = ?2
+          AND seq < (SELECT max(seq) FROM entries WHERE scope_id = ${scope} AND key = ?2)
+        ORDER BY +used_at DESC, seq DESC
+        LIMIT -1 OFFSET (SELECT entries_per_key - 1 FROM scopes WHERE scope_id = ${scope}))`;
+  const statements = direct
+    ? [
+        db
+          .prepare(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
+      SELECT s.scope_id, ?2,
+        (SELECT coalesce(max(seq), 0) + 1 FROM entries e WHERE e.scope_id = s.scope_id AND e.key = ?2),
+        ?6, ?3, ?4, ${NOW}
+      FROM deployment d CROSS JOIN scopes s
+      WHERE s.scope_id = ?1 AND s.policy_version = ?7 AND ?8 > unixepoch()
+        AND s.enabled = 1 AND s.writes_enabled = 1 AND d.enabled = 1 AND d.writes_enabled = 1
+        AND (?4 IS NULL OR ?5 IS NOT NULL OR EXISTS (
+          SELECT 1 FROM blobs b
+          WHERE b.scope_id = s.scope_id AND b.name = ?4 AND ${SHAREABLE}))
+      RETURNING seq`)
+          .bind(
+            upload.scope_id,
+            key,
+            entry.valueSize,
+            entry.blob,
+            entry.blobSize,
+            upload.value_object,
+            direct.policy_version,
+            direct.token_exp,
+          ),
+        ...(entry.blobSize === null
+          ? []
+          : [
+              db
+                .prepare(`INSERT INTO blobs (scope_id, name, object, size, stored_at)
+        SELECT s.scope_id, ?4, ?5, ?6, ${NOW}
+        FROM scopes s WHERE s.scope_id = ?1 AND ${published}
+        ON CONFLICT (scope_id, name) DO UPDATE
+          SET object = excluded.object, size = excluded.size, stored_at = excluded.stored_at`)
+                .bind(
+                  upload.scope_id,
+                  key,
+                  upload.value_object,
+                  entry.blob,
+                  upload.blob_object,
+                  entry.blobSize,
+                ),
+            ]),
+        db
+          .prepare(
+            `DELETE FROM entries WHERE scope_id = ?1 AND key = ?2 AND ${published} AND ${extra('?1')}`,
+          )
+          .bind(upload.scope_id, key, upload.value_object),
+        db.prepare(USAGE).bind(upload.scope_id, entry.blob),
+      ]
+    : [
+        db
+          .prepare(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
       SELECT u.scope_id, ?2,
         (SELECT coalesce(max(seq), 0) + 1 FROM entries e WHERE e.scope_id = u.scope_id AND e.key = ?2),
         u.value_object, ?3, ?4, ${NOW}
@@ -481,32 +566,30 @@ export async function publish(
           SELECT 1 FROM blobs b
           WHERE b.scope_id = u.scope_id AND b.name = ?4 AND ${SHAREABLE}))
       RETURNING seq`)
-      .bind(upload.upload_id, key, entry.valueSize, entry.blob, entry.blobSize),
-    ...(entry.blobSize === null
-      ? []
-      : [
-          db
-            .prepare(`INSERT INTO blobs (scope_id, name, object, size, stored_at)
+          .bind(upload.upload_id, key, entry.valueSize, entry.blob, entry.blobSize),
+        ...(entry.blobSize === null
+          ? []
+          : [
+              db
+                .prepare(`INSERT INTO blobs (scope_id, name, object, size, stored_at)
         SELECT u.scope_id, ?3, u.blob_object, ?4, ${NOW}
         FROM uploads u JOIN scopes s ON s.scope_id = u.scope_id
         WHERE u.upload_id = ?1 AND ${published}
         ON CONFLICT (scope_id, name) DO UPDATE
           SET object = excluded.object, size = excluded.size, stored_at = excluded.stored_at`)
-            .bind(upload.upload_id, key, entry.blob, entry.blobSize),
-        ]),
-    db
-      .prepare(`DELETE FROM entries WHERE scope_id = ?3 AND key = ?2 AND ${published} AND seq IN (
-        SELECT seq FROM entries WHERE scope_id = ?3 AND key = ?2
-          AND seq < (SELECT max(seq) FROM entries WHERE scope_id = ?3 AND key = ?2)
-        ORDER BY +used_at DESC, seq DESC
-        LIMIT -1 OFFSET (SELECT entries_per_key - 1 FROM scopes WHERE scope_id = ?3))`)
-      .bind(upload.upload_id, key, upload.scope_id),
-    db
-      .prepare(`DELETE FROM uploads WHERE upload_id = ?1 AND EXISTS (SELECT 1 FROM entries e
+                .bind(upload.upload_id, key, entry.blob, entry.blobSize),
+            ]),
+        db
+          .prepare(
+            `DELETE FROM entries WHERE scope_id = ?3 AND key = ?2 AND ${published} AND ${extra('?3')}`,
+          )
+          .bind(upload.upload_id, key, upload.scope_id),
+        db
+          .prepare(`DELETE FROM uploads WHERE upload_id = ?1 AND EXISTS (SELECT 1 FROM entries e
         WHERE e.scope_id = uploads.scope_id AND e.key = ?2 AND e.value_object = uploads.value_object)`)
-      .bind(upload.upload_id, key),
-    db.prepare(USAGE).bind(upload.scope_id, entry.blob),
-  ];
+          .bind(upload.upload_id, key),
+        db.prepare(USAGE).bind(upload.scope_id, entry.blob),
+      ];
   let results: D1Result[];
   try {
     results = await measured(db.batch(statements), stats);
