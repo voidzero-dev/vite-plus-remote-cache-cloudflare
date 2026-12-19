@@ -141,6 +141,8 @@ Choose another number, or no limit, with one more setup flag:
 
 Repeat the flag whenever you rerun setup: without it, setup deploys the default again. Developers who share one office or VPN address share one count. Cloudflare counts in each of its locations and approximately, so treat the number as a brake on one reader, and watch `d1_rows_read` in the request logs for the real use.
 
+The limit doesn't keep a Workers Free deployment available. Cloudflare stops an account's Workers after 100,000 requests a day, refused ones included, which one sender reaches in minutes, and D1 after 5 million rows read. If a flood of reads would hurt you, serve the Worker from a custom domain behind a Cloudflare rate limiting rule, which applies before the Worker, or use Workers Paid. Reads are billed there, and the limit bounds what one address adds to the bill.
+
 ### Select Paid when needed
 
 Measure your deployed workload before choosing higher allowances. Workers Free currently allows [10 ms of CPU per invocation](https://developers.cloudflare.com/workers/platform/limits/). The full 4 MiB value and 64 MiB blob limits have not been validated against that CPU allowance. Local benchmark results cannot establish Cloudflare's billed CPU usage. If your workload exceeds Free limits, lower payload limits or choose Workers Paid in Cloudflare.
