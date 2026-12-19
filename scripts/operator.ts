@@ -6,6 +6,7 @@ import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parse, type ParseError } from 'jsonc-parser';
 import { readJson } from './http.ts';
+import { objectAge } from '../src/limits.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const configPath = join(root, 'wrangler.operator.json');
@@ -167,12 +168,18 @@ async function exists(io: OperatorIO, path: string): Promise<boolean> {
   }
 }
 
-// No rule deletes this version's objects by age: an entry lives as long as fetches use it, and
-// Cron deletes its objects. They live under `v2_/`, which no namespace's name can equal.
+// The bucket's rules, from each namespace's retention in seconds. This version's objects live
+// under `v2_/<namespace>/`, and `v2_` is no namespace's name.
 // - The bucket's rule aborts multipart uploads that a store left unfinished a day ago.
-// - A namespace's rule deletes the day-old objects of earlier versions, whose keys were
+// - A namespace's first rule deletes its objects at `objectAge`: 30 days after their creation, or
+//   two days past a longer retention. Cron deletes the objects of entries that leave, and this
+//   rule is the backstop for an object that no row names. It also takes the objects of entries
+//   still in use: the Worker drops an entry or a blob whose object is gone, and the next store
+//   writes it again.
+// - A namespace's second rule deletes the day-old objects of earlier versions, whose keys were
 //   `<namespace>/<id>/...`. The migration emptied their records.
-export function lifecycleRules(namespaces: string[]) {
+export function lifecycleRules(retentions: Record<string, number>) {
+  const namespaces = Object.keys(retentions);
   return {
     rules: [
       {
@@ -181,6 +188,14 @@ export function lifecycleRules(namespaces: string[]) {
         conditions: { prefix: '' },
         abortMultipartUploadsTransition: { condition: { type: 'Age', maxAge: 86400 } },
       },
+      ...namespaces.map((namespace) => ({
+        id: `remote-cache-object-age-${namespace}`,
+        enabled: true,
+        conditions: { prefix: `v2_/${namespace}/` },
+        deleteObjectsTransition: {
+          condition: { type: 'Age', maxAge: objectAge(retentions[namespace]!) },
+        },
+      })),
       ...namespaces.map((namespace) => ({
         id: `remote-cache-earlier-versions-${namespace}`,
         enabled: true,
@@ -208,12 +223,28 @@ export function teardownRules() {
   };
 }
 
-async function updateLifecycle(io: OperatorIO, config: Config): Promise<void> {
-  const scopes = await query(io, config, 'SELECT scope_id FROM scopes');
-  await io.lifecycle(
-    config.r2_buckets[0]!.bucket_name,
-    lifecycleRules(scopes.map((row) => text(row['scope_id']))),
+// Install the rules for the namespaces' retentions. `atLeast` names a retention that a namespace
+// is about to get: its rule is written for the longer of the two.
+export async function updateLifecycle(
+  io: OperatorIO,
+  config: Config,
+  atLeast?: { namespace: string; retention: number },
+): Promise<void> {
+  const scopes = await query(
+    io,
+    config,
+    'SELECT scope_id, retention_seconds FROM scopes ORDER BY scope_id',
   );
+  const retentions: Record<string, number> = {};
+  for (const row of scopes) {
+    const retention = row['retention_seconds'];
+    if (typeof retention !== 'number' || !Number.isSafeInteger(retention) || retention <= 0)
+      throw new Error('Invalid retention');
+    retentions[text(row['scope_id'])] = retention;
+  }
+  if (atLeast && atLeast.namespace in retentions)
+    retentions[atLeast.namespace] = Math.max(retentions[atLeast.namespace]!, atLeast.retention);
+  await io.lifecycle(config.r2_buckets[0]!.bucket_name, lifecycleRules(retentions));
 }
 
 async function findDatabase(
@@ -523,6 +554,8 @@ export async function runOperator(
     const all = await query(io, config, 'SELECT scope_id FROM scopes');
     config.vars['NAMESPACES'] = JSON.stringify(all.map((row) => text(row['scope_id'])));
     await io.writeConfig(config);
+    // A new namespace gets its rule before it takes a store.
+    await updateLifecycle(io, config);
     await io.cf(deployCommand);
     const scopes = await query(io, config, 'SELECT endpoint FROM scopes WHERE scope_id = ?', [
       namespace,
@@ -559,6 +592,11 @@ export async function runOperator(
     );
     return;
   }
+  // R2 deletes a namespace's objects two days past its retention at the earliest. A longer
+  // retention needs the longer rule first: under the old rule R2 would take the objects of entries
+  // that the new retention keeps.
+  const retention = values['retention-days'] ? positive(values['retention-days'], 7) * 86400 : null;
+  if (retention !== null) await updateLifecycle(io, config, { namespace, retention });
   await query(
     io,
     config,
@@ -569,13 +607,15 @@ export async function runOperator(
       toggle(values.enabled),
       toggle(values.writes),
       toggle(values['pull-requests']),
-      values['retention-days'] ? positive(values['retention-days'], 7) * 86400 : null,
+      retention,
       optionalPositive(values['byte-limit']),
       optionalPositive(values['entry-limit']),
       entriesPerKey(values['entries-per-key']),
       namespace,
     ],
   );
+  // A shorter retention shortens the rule once the policy holds it.
+  if (retention !== null) await updateLifecycle(io, config);
 }
 
 export class ApiError extends Error {

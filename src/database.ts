@@ -1,5 +1,12 @@
 import { HttpError, tooLarge, unavailable } from './errors.ts';
-import { GARBAGE_BATCH, GRACE_SECONDS, LEASE_SECONDS, USE_SECONDS } from './limits.ts';
+import {
+  GARBAGE_BATCH,
+  GRACE_SECONDS,
+  LEASE_SECONDS,
+  OBJECT_AGE_MARGIN_SECONDS,
+  OBJECT_AGE_SECONDS,
+  USE_SECONDS,
+} from './limits.ts';
 import { measured, Observations } from './observations.ts';
 
 export interface Scope {
@@ -153,6 +160,21 @@ export async function recordUse(
 
 // Drop the entries of `keys` whose value objects are `objects`: the ones a fetch found no object
 // for. The `release_entry` trigger settles the namespace's count and the entries' blobs.
+// Remove the row of a blob whose object R2 no longer holds: R2 deletes objects by age. No store
+// can share the blob then, and the next store that carries its bytes writes it again. The row may
+// name newer bytes by now, which stay.
+export async function dropBlob(
+  db: D1Database,
+  scope: string,
+  name: string,
+  object: string,
+): Promise<void> {
+  await db
+    .prepare(`DELETE FROM blobs WHERE scope_id = ?1 AND name = ?2 AND object = ?3`)
+    .bind(scope, name, object)
+    .run();
+}
+
 export async function dropEntries(
   db: D1Database,
   scope: string,
@@ -188,9 +210,14 @@ export async function selectBlob(
   }
 }
 
-// 1 when namespace `s` holds a blob named `?2` that readers can see.
+// A blob `b` of namespace `s` that a store may name without sending its bytes: one that readers
+// can see, and that R2 keeps for two more days at least. R2 deletes an object at `objectAge`, and
+// an older blob gets its bytes again from the next store that carries them.
+const SHAREABLE = `b.stored_at > max(s.purged_at,
+  unixepoch() - max(${OBJECT_AGE_SECONDS - OBJECT_AGE_MARGIN_SECONDS}, s.retention_seconds))`;
+// 1 when namespace `s` holds a blob named `?2` that a store may share.
 const HELD = `EXISTS (SELECT 1 FROM blobs b
-  WHERE b.scope_id = s.scope_id AND b.name = ?2 AND b.stored_at > s.purged_at)`;
+  WHERE b.scope_id = s.scope_id AND b.name = ?2 AND ${SHAREABLE})`;
 const USAGE = `SELECT s.policy_version,
     (s.enabled AND s.writes_enabled AND d.enabled AND d.writes_enabled) AS writes,
     s.entry_count, s.entry_limit, s.charged_bytes, s.byte_limit,
@@ -350,7 +377,7 @@ export async function reserve(
             AND s.charged_bytes + ?7 <= s.byte_limit
             AND (SELECT sum(charged_bytes) FROM scopes) + ?7 <= d.byte_limit
             AND (?9 IS NULL OR EXISTS (SELECT 1 FROM blobs b
-              WHERE b.scope_id = s.scope_id AND b.name = ?9 AND b.stored_at > s.purged_at))
+              WHERE b.scope_id = s.scope_id AND b.name = ?9 AND ${SHAREABLE}))
           RETURNING upload_id`)
             .bind(
               id,
@@ -446,7 +473,7 @@ export async function publish(
         AND d.enabled = 1 AND d.writes_enabled = 1
         AND (?4 IS NULL OR ?5 IS NOT NULL OR EXISTS (
           SELECT 1 FROM blobs b
-          WHERE b.scope_id = u.scope_id AND b.name = ?4 AND b.stored_at > s.purged_at))
+          WHERE b.scope_id = u.scope_id AND b.name = ?4 AND ${SHAREABLE}))
       RETURNING seq`)
       .bind(upload.upload_id, key, entry.valueSize, entry.blob, entry.blobSize),
     ...(entry.blobSize === null

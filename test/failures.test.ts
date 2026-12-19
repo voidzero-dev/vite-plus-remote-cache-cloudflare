@@ -2,10 +2,10 @@ import assert from 'node:assert/strict';
 import { test } from 'vite-plus/test';
 import { encode } from 'cborg';
 import { harness, bytes, blobName, decodeResponse, eventually } from './helpers.ts';
-import { binary, cleanup, getScope, publish, reserve } from '../src/database.ts';
+import { binary, cleanup, dropBlob, getScope, publish, reserve } from '../src/database.ts';
 import { store } from '../src/store.ts';
 import { fetchEntries } from '../src/fetch.ts';
-import { defaults } from '../src/limits.ts';
+import { defaults, objectAge } from '../src/limits.ts';
 import { Deadline } from '../src/streams.ts';
 import { Observations } from '../src/observations.ts';
 import { Admission, storeBytes } from '../src/admission.ts';
@@ -446,6 +446,121 @@ test('a blob whose object changed size is a 503, and one whose object is gone is
     assert.equal((await h.blob(name)).status, 404);
     // The entry still names the blob. The client takes the 404 as a miss.
     assert.deepEqual(await entriesOf(h, bytes('A')), [{ value: bytes('value'), blob: name }]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a download that finds its object gone removes the blob row, so no store shares it and the next bytes write it again', async () => {
+  const h = await harness();
+  try {
+    const archive = bytes('archive');
+    const name = await blobName(archive);
+    assert.equal((await h.store(bytes('A'), bytes('value'), archive)).status, 200);
+    const row = () =>
+      h.db.prepare('SELECT object, size FROM blobs').first<{ object: string; size: number }>();
+    const { object } = (await row())!;
+    // The row stays while nothing reads the object: a store still shares the blob by name.
+    await h.bucket.delete(object);
+    const blind = await h.store(bytes('B'), bytes('value'), undefined, { blobName: name });
+    assert.equal(blind.status, 200, await blind.text());
+
+    // R2 deletes objects by age. The first download that finds the object gone is a 404, and the
+    // row goes after the response.
+    const missing = await h.blob(name);
+    assert.equal(missing.status, 404);
+    await missing.arrayBuffer();
+    await eventually(async () => (await row()) === null, 'the row of the blob to go');
+    const counted = await h.db
+      .prepare("SELECT charged_bytes FROM scopes WHERE scope_id = 'test'")
+      .first<{ charged_bytes: number }>();
+    // The namespace is charged for the two values and no longer for the blob.
+    assert.equal(counted!.charged_bytes, 2 * bytes('value').length);
+    // The entries keep the name, and a download stays a 404 without the row.
+    assert.deepEqual(await entriesOf(h, bytes('A')), [{ value: bytes('value'), blob: name }]);
+    assert.equal((await h.blob(name)).status, 404);
+
+    // A store can't share what the namespace no longer holds.
+    const shared = await h.store(bytes('C'), bytes('value'), undefined, { blobName: name });
+    assert.equal(shared.status, 404);
+    await shared.arrayBuffer();
+    // The next store that carries the bytes writes the blob again, for every entry that names it.
+    assert.equal((await h.store(bytes('D'), bytes('value'), archive)).status, 200);
+    assert.deepEqual(await download(h, name), archive);
+    assert.notEqual((await row())!.object, object);
+    assert.deepEqual(await entriesOf(h, bytes('A')), [{ value: bytes('value'), blob: name }]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a download that finds its object gone keeps a row that names newer bytes', async () => {
+  const h = await harness();
+  try {
+    const archive = bytes('archive');
+    const name = await blobName(archive);
+    assert.equal((await h.store(bytes('A'), bytes('value'), archive)).status, 200);
+    const { object } = (await h.db
+      .prepare('SELECT object FROM blobs')
+      .first<{ object: string }>())!;
+    // New bytes arrive for the name while the row of the old object is being removed.
+    assert.equal((await h.store(bytes('B'), bytes('value'), archive)).status, 200);
+    await dropBlob(h.db, 'test', name, object);
+    const kept = await h.db.prepare('SELECT object FROM blobs').first<{ object: string }>();
+    assert.ok(kept && kept.object !== object);
+    assert.deepEqual(await download(h, name), archive);
+    // The row of the object it was asked about goes.
+    await dropBlob(h.db, 'test', name, kept.object);
+    assert.equal(await h.db.prepare('SELECT object FROM blobs').first(), null);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a store shares a blob by name until two days before R2 deletes its object', async () => {
+  const h = await harness();
+  try {
+    const archive = bytes('archive');
+    const name = await blobName(archive);
+    const day = 86400;
+    assert.equal((await h.store(bytes('A'), bytes('value'), archive)).status, 200);
+    const aged = (days: number, seconds = 0) =>
+      h.db
+        .prepare('UPDATE blobs SET stored_at = unixepoch() - ?')
+        .bind(days * day + seconds)
+        .run();
+    let stores = 0;
+    const share = async () => {
+      const response = await h.store(bytes(`shared-${stores++}`), bytes('value'), undefined, {
+        blobName: name,
+      });
+      await response.arrayBuffer();
+      return response.status;
+    };
+    // R2 deletes a namespace's objects at 30 days. A blob of 28 days or more is no longer shared.
+    assert.equal(objectAge(7 * day), 30 * day);
+    await aged(27);
+    assert.equal(await share(), 200);
+    await aged(28, -60);
+    assert.equal(await share(), 200);
+    await aged(28, 60);
+    assert.equal(await share(), 404);
+    // Its download is served for as long as R2 holds the object.
+    assert.deepEqual(await download(h, name), archive);
+    // A store that carries the bytes makes the blob new.
+    assert.equal((await h.store(bytes('B'), bytes('value'), archive)).status, 200);
+    assert.equal(await share(), 200);
+
+    // A longer retention keeps the objects two days past it, and shares a blob for the retention.
+    await h.db
+      .prepare("UPDATE scopes SET retention_seconds = ? WHERE scope_id = 'test'")
+      .bind(40 * day)
+      .run();
+    assert.equal(objectAge(40 * day), 42 * day);
+    await aged(40, -60);
+    assert.equal(await share(), 200);
+    await aged(40, 60);
+    assert.equal(await share(), 404);
   } finally {
     await h.close();
   }

@@ -7,6 +7,7 @@ import {
   operatorIO,
   query,
   runOperator,
+  updateLifecycle,
   type Config,
   type OperatorIO,
 } from '../operator.ts';
@@ -116,6 +117,8 @@ export async function deployTarget(
   const config = await io.readConfig();
   await target.verify?.();
   await target.prepare?.(config, io);
+  // `prepare` may add namespaces that setup never saw. Each gets its lifecycle rule.
+  await updateLifecycle(io, config);
   const scopes = await query(io, config, 'SELECT scope_id FROM scopes');
   config.vars['NAMESPACES'] = JSON.stringify(scopes.map((scope) => String(scope['scope_id'])));
   await io.writeConfig(config);

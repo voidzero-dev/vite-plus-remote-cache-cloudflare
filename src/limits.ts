@@ -5,6 +5,15 @@ export const LEASE_SECONDS = 15 * 60;
 // download that selected the object can still read it. The triggers in the migration use the same
 // number.
 export const GRACE_SECONDS = 10 * 60;
+// R2 deletes an object this long after its creation, whatever names it: the bucket's lifecycle
+// rule for the object's namespace. The rule is the backstop for an object that no row names, which
+// Cron never finds. A namespace with a longer retention keeps its objects two days past it, so an
+// entry that nothing uses expires before R2 takes its objects.
+export const OBJECT_AGE_SECONDS = 30 * 24 * 60 * 60;
+export const OBJECT_AGE_MARGIN_SECONDS = 2 * 24 * 60 * 60;
+export function objectAge(retentionSeconds: number): number {
+  return Math.max(OBJECT_AGE_SECONDS, retentionSeconds + OBJECT_AGE_MARGIN_SECONDS);
+}
 // The version of the HTTP API in docs/README.md, stated in `VP-Remote-Cache-Protocol`.
 export const PROTOCOL_VERSION = 2;
 export const PROTOCOL_HEADER = 'VP-Remote-Cache-Protocol';

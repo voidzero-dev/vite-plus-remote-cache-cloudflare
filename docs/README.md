@@ -125,31 +125,33 @@ Fork PR workflows run in the base repository, so their tokens carry its reposito
 
 ## Limits and authorization
 
-| Resource                            | Default maximum           |
-| ----------------------------------- | ------------------------- |
-| Each key                            | 1 KiB                     |
-| Opaque value                        | 4 MiB                     |
-| Store metadata                      | 5 MiB                     |
-| Fetch request                       | 128 KiB                   |
-| Keys read by a fetch                | 64                        |
-| Values in a fetch response          | 8 MiB past the first key  |
-| Entries in a fetch response         | 128                       |
-| Blob                                | 64 MiB                    |
-| Blob name                           | 128 characters            |
-| Entire store request                | 72 MiB                    |
-| Store request that reserves nothing | 64 KiB                    |
-| Reads without a token, per address  | 6,000 keys a minute       |
-| Multipart headers per part          | 8 KiB                     |
-| Multipart parts                     | 2                         |
-| R2 upload part                      | 5 MiB, sequential         |
-| Store request deadline              | 2 minutes                 |
-| Metadata / blob lookup deadline     | 15 seconds                |
-| Upload lease                        | 15 minutes                |
-| Entries per key                     | 8, at most 16             |
-| Dropped-object/late-upload grace    | 10 minutes                |
-| Store buffers per isolate           | 40 MiB, at most 32 stores |
-| Concurrent reads per isolate        | 32                        |
-| Wait for a store/read slot          | 30 / 10 seconds           |
+| Resource                            | Default maximum                |
+| ----------------------------------- | ------------------------------ |
+| Each key                            | 1 KiB                          |
+| Opaque value                        | 4 MiB                          |
+| Store metadata                      | 5 MiB                          |
+| Fetch request                       | 128 KiB                        |
+| Keys read by a fetch                | 64                             |
+| Values in a fetch response          | 8 MiB past the first key       |
+| Entries in a fetch response         | 128                            |
+| Blob                                | 64 MiB                         |
+| Blob name                           | 128 characters                 |
+| Entire store request                | 72 MiB                         |
+| Store request that reserves nothing | 64 KiB                         |
+| Reads without a token, per address  | 6,000 keys a minute            |
+| Multipart headers per part          | 8 KiB                          |
+| Multipart parts                     | 2                              |
+| R2 upload part                      | 5 MiB, sequential              |
+| Store request deadline              | 2 minutes                      |
+| Metadata / blob lookup deadline     | 15 seconds                     |
+| Upload lease                        | 15 minutes                     |
+| Entries per key                     | 8, at most 16                  |
+| Dropped-object/late-upload grace    | 10 minutes                     |
+| Object age limit                    | 30 days, or retention + 2 days |
+| Sharing a blob by name              | 28 days, or the retention      |
+| Store buffers per isolate           | 40 MiB, at most 32 stores      |
+| Concurrent reads per isolate        | 32                             |
+| Wait for a store/read slot          | 30 / 10 seconds                |
 
 The `LIMITS` variable is a JSON object with optional keys `key`, `value`, `metadata`, `fetch`, `answer`, `blob`, `store`, `unreserved`, `headers`, and `deadlineMs`. `answer` is the bytes of values in a fetch response. `unreserved` is the longest store request that reserves no bytes. It can lower the tested ceilings. Envelope limits must accommodate their field limits and framing. Raising ceilings requires code changes and new memory, CPU, and account-limit measurements. A store longer than `unreserved` reserves its length in the namespace. Actual bytes replace that reservation at publication, and a failed upload stays charged until cleanup removes it.
 
@@ -184,6 +186,7 @@ pnpm operator upgrade
 ### Limits and eviction
 
 - **The entry limit counts entries,** each key's several included. Version 1 counted keys.
+- **R2 deletes an object at its age limit,** 30 days after its creation or two days past a longer retention, whether or not runs still read its entry. The next run that asks for the entry misses and stores it again.
 - **No store is refused for volume.** A namespace at a limit drops its least recently used entries to admit it. Lowering a limit below current use drops entries at the next store.
 - **A store request longer than 64 KiB reserves its length before it writes.** A namespace at its byte limit drops entries first to fit it. A shorter request reserves nothing: its bytes count once its entry exists, and the namespace then drops entries until it fits. R2 can hold 64 KiB more than the byte limit for each such store in flight, and for each failed one until Cron removes it. `LIMITS.unreserved` lowers the 64 KiB.
 - **"Least recently used" goes by the recorded time,** which lags the last use by up to a day. A namespace whose limits hold more than a day of new entries never drops an entry that was read or stored within the day. Size `--entry-limit` and `--byte-limit` above what a day of stores adds.
@@ -199,7 +202,9 @@ Every five minutes Cron does three bounded jobs. It removes entries that have be
 
 An entry leaves in one of three ways: it goes unused for the retention, seven days by default; its key gets more than `entries_per_key` entries; or its namespace needs room for a store. Each is one D1 transaction that releases the entry's charge, queues its value object for deletion, and drops its blob when no other entry names it. Object names are never reused, so a late delete can't remove a newer object.
 
-R2 lifecycle rules no longer delete cache objects by age, because an entry lives as long as runs read it. One rule aborts unfinished multipart uploads after one day, which covers the crash window between multipart creation and recording its ID. One rule per namespace deletes the objects under `<namespace>/` after one day: those are objects of earlier versions, whose records migration `0004` removed. Objects of this version live under `v2_/`.
+R2 lifecycle rules delete every cache object at an age limit: 30 days after its creation, or two days past the namespace's retention where that is longer. Cron deletes the objects of entries that leave. The rule is the backstop for an object that no row names, which Cron never finds: after a D1 database is restored or recreated, after a row is edited by hand, or after a defect. It also takes objects that are still in use. A fetch that finds a value object gone drops the entry, and a download that finds a blob's object gone answers `404` and drops the blob's row. The client takes both as a miss and stores the result again, so an entry in constant use is stored once every 30 days. A store shares a blob by name until two days before R2 deletes its object.
+
+The operator writes one such rule per namespace, with prefix `v2_/<namespace>/`, on `setup`, `bind`, `upgrade` and a change of `--retention-days`. One more rule aborts unfinished multipart uploads after one day, which covers the crash window between multipart creation and recording its ID. One rule per namespace deletes the objects under `<namespace>/` after one day: those are objects of earlier versions, whose records migration `0004` removed.
 
 To withdraw and delete one namespace:
 

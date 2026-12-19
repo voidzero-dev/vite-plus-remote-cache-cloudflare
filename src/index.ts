@@ -1,5 +1,5 @@
 import { authorize, githubKeys, type WriteIdentity } from './auth.ts';
-import { cleanup, getScope, selectBlob } from './database.ts';
+import { cleanup, dropBlob, getScope, selectBlob } from './database.ts';
 import { errorResponse, HttpError, unavailable } from './errors.ts';
 import { fetchEntries } from './fetch.ts';
 import { limitsFrom, PROTOCOL_HEADER, PROTOCOL_VERSION } from './limits.ts';
@@ -107,7 +107,18 @@ export default {
         const object = await deadline
           .run(env.ARTIFACTS.get(selected.object))
           .catch(() => unavailable());
-        if (!object) throw new HttpError(404, 'blob_missing');
+        if (!object) {
+          // R2 deleted the object by age. Its row goes too, after the response, so that the next
+          // store sends the bytes again. Left in place, it would let stores share a blob that no
+          // download can read.
+          const gone = selected.object;
+          ctx.waitUntil(
+            dropBlob(env.INDEX, scopeId, route[3]!, gone).catch(() => {
+              console.warn(JSON.stringify({ operation: 'blob', error: 'drop_missing_failed' }));
+            }),
+          );
+          throw new HttpError(404, 'blob_missing');
+        }
         if (object.size !== selected.size) unavailable();
         response = new Response(object.body, {
           headers: {

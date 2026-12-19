@@ -17,7 +17,8 @@ ALTER TABLE deployment DROP COLUMN association_count;
 -- The deployment's usage is the sum of its namespaces' usage, read when a store needs room.
 ALTER TABLE deployment DROP COLUMN charged_bytes;
 ALTER TABLE deployment DROP COLUMN entry_count;
--- Objects no longer leave by age, so no lifecycle rule follows the longest retention.
+-- Each namespace has a lifecycle rule of its own, and the Worker repairs an entry whose object the
+-- rule took, so nothing tracks the longest retention any more.
 ALTER TABLE deployment DROP COLUMN retention_high_water_seconds;
 UPDATE scopes SET charged_bytes = 0, entry_count = 0;
 -- A purge sets `purged_at`. What the namespace stored up to that second is gone, whether or not
