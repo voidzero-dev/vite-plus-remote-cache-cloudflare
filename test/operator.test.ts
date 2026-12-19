@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
-import { test } from 'vite-plus/test';
+import { test, vi } from 'vite-plus/test';
 import {
   runOperator,
+  operatorIO,
   resolveRepository,
   lifecycleRules,
   readTemplate,
@@ -343,4 +344,92 @@ test('operator rejects private repositories and injection-shaped names', async (
     resolveRepository(io, "owner/repo'; DROP TABLE scopes;"),
     /owner\/repository/,
   );
+});
+
+const publicRepository = {
+  id: 123,
+  full_name: 'owner/repo',
+  owner: { id: 456 },
+  private: false,
+  visibility: 'public',
+  default_branch: 'main',
+};
+
+test('a failed API request names the service that refused it', async () => {
+  const failure = (call: Promise<unknown>) =>
+    call.then(
+      () => assert.fail('Expected the request to fail'),
+      (error: unknown) => error,
+    );
+  const unexpected = async () => {
+    throw new Error('Unexpected operator call');
+  };
+  let status = 403;
+  vi.stubGlobal('fetch', async () => Response.json({ message: 'refused' }, { status }));
+  vi.stubEnv('CLOUDFLARE_ACCOUNT_ID', 'a'.repeat(32));
+  vi.stubEnv('CLOUDFLARE_API_TOKEN', 'test-token');
+  try {
+    // GitHub answers 403 to an unauthenticated client that exceeds its rate limit.
+    const github = await failure(operatorIO.github('owner/repo'));
+    assert.ok(github instanceof Error);
+    assert.equal(github.message, 'GitHub API failed (HTTP 403)');
+    // Setup looks the repository up first, so the same message reaches the deployment log.
+    await assert.rejects(
+      runOperator(
+        [
+          'setup',
+          '--name',
+          'cache',
+          '--namespace',
+          'test',
+          '--repo',
+          'owner/repo',
+          '--origin',
+          'https://cache.example.com',
+        ],
+        {
+          api: unexpected,
+          github: (repository) => operatorIO.github(repository),
+          cf: unexpected,
+          readConfig: unexpected,
+          writeConfig: unexpected,
+          lifecycle: unexpected,
+          print() {},
+        },
+      ),
+      { message: 'GitHub API failed (HTTP 403)' },
+    );
+    // A missing repository is not a missing Cloudflare resource, which the operator creates.
+    status = 404;
+    const missing = await failure(operatorIO.github('owner/repo'));
+    assert.ok(missing instanceof Error && !(missing instanceof ApiError));
+    assert.equal(missing.message, 'GitHub API failed (HTTP 404)');
+    const cloudflare = await failure(operatorIO.api('/r2/buckets/missing'));
+    assert.ok(cloudflare instanceof ApiError);
+    assert.equal(cloudflare.status, 404);
+    assert.equal(cloudflare.message, 'Cloudflare API failed (HTTP 404)');
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
+test('the GitHub lookup sends GITHUB_TOKEN only when the environment sets one', async () => {
+  const sent: (string | null)[] = [];
+  vi.stubGlobal('fetch', async (input: RequestInfo | URL, init?: RequestInit) => {
+    const request = new Request(input, init);
+    assert.equal(request.url, 'https://api.github.com/repos/owner/repo');
+    sent.push(request.headers.get('Authorization'));
+    return Response.json(publicRepository);
+  });
+  try {
+    for (const token of ['test-token', '', undefined]) {
+      vi.stubEnv('GITHUB_TOKEN', token);
+      assert.deepEqual(await operatorIO.github('owner/repo'), publicRepository);
+    }
+    assert.deepEqual(sent, ['Bearer test-token', null, null]);
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
 });

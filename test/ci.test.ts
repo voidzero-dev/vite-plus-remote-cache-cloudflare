@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { readdir, readFile } from 'node:fs/promises';
+import { URL } from 'node:url';
 import { test } from 'vite-plus/test';
 import { deployTarget, runContext, type Target } from '../scripts/ci/deploy.ts';
 import { parseRepositories, production, productionTarget } from '../scripts/ci/production.ts';
@@ -371,4 +373,19 @@ test('production deployments accept pull request uploads only for opted-in names
   } finally {
     await h.close();
   }
+});
+
+test('workflow steps that run operator setup pass the GitHub token for its repository lookup', async () => {
+  const workflows = new URL('../.github/workflows/', import.meta.url);
+  const deploying: string[] = [];
+  for (const file of await readdir(workflows)) {
+    const workflow = await readFile(new URL(file, workflows), 'utf8');
+    // Each step is a list item at this indent; a step's text ends where the next one starts.
+    for (const step of workflow.split(/^ {6}- /m).slice(1)) {
+      if (!/^ +run: vp run (ci:)?deploy\b/m.test(step)) continue;
+      deploying.push(file);
+      assert.match(step, /^ {10}GITHUB_TOKEN: \$\{\{ github\.token \}\}$/m, file);
+    }
+  }
+  assert.deepEqual(deploying.sort(), ['remote-cache-deploy.yml', 'remote-cache-production.yml']);
 });

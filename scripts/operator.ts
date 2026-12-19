@@ -537,10 +537,13 @@ export class ApiError extends Error {
   }
 }
 
-async function jsonResponse(response: Response): Promise<unknown> {
+async function jsonResponse(
+  response: Response,
+  failure: (status: number) => Error = (status) => new ApiError(status),
+): Promise<unknown> {
   if (!response.ok) {
     void response.body?.cancel();
-    throw new ApiError(response.status);
+    throw failure(response.status);
   }
   return readJson(response, 4 * 1024 * 1024, 'API response too large');
 }
@@ -568,16 +571,21 @@ export const operatorIO: OperatorIO = {
     return result['result'];
   },
   async github(repository) {
+    // GitHub limits unauthenticated requests by client address, which CI runners share.
+    const token = process.env['GITHUB_TOKEN'];
     return jsonResponse(
       await fetch(`https://api.github.com/repos/${repository}`, {
         headers: {
           Accept: 'application/vnd.github+json',
           'X-GitHub-Api-Version': '2022-11-28',
           'User-Agent': 'vp-remote-cache-operator',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         redirect: 'error',
         signal: AbortSignal.timeout(15_000),
       }),
+      // ApiError is for Cloudflare: its 404 tells the operator to create the missing resource.
+      (status) => new Error(`GitHub API failed (HTTP ${status})`),
     );
   },
   async cf(args) {
