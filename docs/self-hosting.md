@@ -94,6 +94,8 @@ Remove-Variable token
 
 The operator reads these environment variables directly. Putting them in `.dev.vars` or signing in with `cf auth login` alone does not configure the operator. Keep these credentials in the deployment terminal or deployment automation. Application build jobs use GitHub OIDC instead.
 
+`setup` and `bind` look up the repository on the GitHub API, which needs no credentials. GitHub limits unauthenticated requests by client address, so the lookup can fail with `GitHub API failed (HTTP 403)` from a shared address such as a CI runner. If `GITHUB_TOKEN` is set, the operator sends it with the lookup. In GitHub Actions, pass `GITHUB_TOKEN: ${{ github.token }}` to the step; the job needs no extra permission.
+
 ## 3. Deploy and bind your repository
 
 Choose the following values. This example uses the public repository `acme/web-app` and a Workers subdomain of `my-team`:
