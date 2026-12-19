@@ -5,8 +5,8 @@ import { fetchEntries } from './fetch.ts';
 import { limitsFrom, PROTOCOL_HEADER, PROTOCOL_VERSION } from './limits.ts';
 import { readGate } from './reads.ts';
 import { store } from './store.ts';
-import { Deadline } from './streams.ts';
-import { Admission } from './admission.ts';
+import { contentLength, Deadline } from './streams.ts';
+import { Admission, storeBytes } from './admission.ts';
 import { Observations } from './observations.ts';
 
 const keys = githubKeys();
@@ -32,6 +32,7 @@ export default {
     let outcome = 'error';
     let identity: WriteIdentity | undefined;
     let reader: 'token' | 'anonymous' | undefined;
+    let waited = 0;
     let deadline: Deadline | undefined;
     let release: (() => void) | undefined;
     let response: Response;
@@ -63,7 +64,20 @@ export default {
       const client = clientProtocol(request);
       if (client === 'invalid' || client < PROTOCOL_VERSION)
         throw new HttpError(400, 'client_version');
-      release = await admission.acquire(operation === 'store', deadline.abortSignal);
+      // A store is admitted by the bytes it can buffer, which its length bounds. One without a
+      // usable length is refused before it reads a byte of its body, so it weighs the least.
+      let length = 0;
+      if (operation === 'store')
+        try {
+          length = contentLength(request, limits.store) ?? 0;
+        } catch {}
+      const arrived = Date.now();
+      release = await admission.acquire(
+        operation === 'store',
+        deadline.abortSignal,
+        operation === 'store' ? storeBytes(length, limits) : 0,
+      );
+      waited = Date.now() - arrived;
       if (operation === 'store') {
         // Only a store needs the namespace's policy. A read checks the switches in its own query.
         const scope = await deadline.run(getScope(env.INDEX, scopeId, stats));
@@ -130,6 +144,8 @@ export default {
           ...(response.status >= 400 ? { error_class: outcome } : {}),
           response_bytes: Number(response.headers.get('Content-Length') ?? 0),
           duration_ms: Date.now() - started,
+          // How long the request waited for room in its isolate.
+          admission_ms: waited,
           ...stats.toJSON(),
           ...(stats.d1_storage_bytes >= 400000000 ? { warning: 'd1_storage_400mb' } : {}),
           // How a read passed the read limit: with a `token` of the repository, or `anonymous`.

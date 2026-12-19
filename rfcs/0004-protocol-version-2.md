@@ -433,6 +433,7 @@ Cron runs every five minutes, as before, and does three jobs. Each is safe to re
 - **An isolate's stores share 40 MiB,** and at most 32 run at once. Two stores at every limit fit, as before, so the largest case stays the one that was tested. 12 stores of 1 MiB fit, or 32 of 64 KiB. A store alone is always admitted.
 - **A store without room waits in line,** up to 30 seconds as before, and then gets `503 (concurrency_limit)`. It is admitted when there is room for it and for every store that waits ahead of it. Without the line, small stores that arrive later would take each byte that frees up, and a large store would wait out its 30 seconds. A waiting store that stops checking loses its place after 5 seconds.
 - **Reads are admitted by count,** 32 per isolate, as before. A read buffers its request body and streams its answer.
+- **The request log carries `admission_ms`,** the time a request waited for room. Stores that wait show that the budget binds.
 - **Value, metadata, blob and store limits, deadlines and the upload lease** are unchanged.
 - **The `FETCH_ENTRY_LIMIT` variable is not added.** An earlier draft capped a fetch at 40 entries on Workers Free, on the reading that a request gets 50 subrequests in all. Workers Free allows [50 subrequests to external services and 1,000 to Cloudflare services](https://developers.cloudflare.com/workers/platform/limits/#subrequests), and R2 reads are the second kind.
 

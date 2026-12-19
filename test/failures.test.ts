@@ -8,7 +8,7 @@ import { fetchEntries } from '../src/fetch.ts';
 import { defaults } from '../src/limits.ts';
 import { Deadline } from '../src/streams.ts';
 import { Observations } from '../src/observations.ts';
-import { Admission } from '../src/admission.ts';
+import { Admission, storeBytes } from '../src/admission.ts';
 import { errorResponse, HttpError } from '../src/errors.ts';
 
 type Harness = Awaited<ReturnType<typeof harness>>;
@@ -1898,24 +1898,95 @@ test('a store with new bytes for a blob name leaves the old blob in place when i
   }
 });
 
-test('isolate admission bounds memory and releases capacity', async () => {
-  const admission = new Admission({ reads: 4, storeWaitMs: 0, readWaitMs: 0 });
-  const first = await admission.acquire(true),
-    second = await admission.acquire(true);
-  await assert.rejects(admission.acquire(true), { status: 503, code: 'concurrency_limit' });
+const MiB = 1024 * 1024;
+const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
+test('isolate admission bounds the bytes its stores buffer, and releases them', async () => {
+  const admission = new Admission({ storeBytes: 100, reads: 4, storeWaitMs: 0, readWaitMs: 0 });
+  const first = await admission.acquire(true, undefined, 60),
+    second = await admission.acquire(true, undefined, 40);
+  await assert.rejects(admission.acquire(true, undefined, 1), {
+    status: 503,
+    code: 'concurrency_limit',
+  });
+  // A release counts once.
   first();
   first();
-  const third = await admission.acquire(true);
-  await assert.rejects(admission.acquire(true), { status: 503 });
+  const third = await admission.acquire(true, undefined, 60);
+  await assert.rejects(admission.acquire(true, undefined, 1), { status: 503 });
   second();
   third();
+  // Reads are admitted by count, whatever the stores hold.
+  const full = await admission.acquire(true, undefined, 100);
   const readers = await Promise.all(Array.from({ length: 4 }, () => admission.acquire(false)));
   await assert.rejects(admission.acquire(false), { status: 503 });
   for (const release of readers) release();
+  full();
+});
+
+test('isolate admission bounds the stores it serves at once, however small', async () => {
+  const admission = new Admission({ storeBytes: 1000, stores: 3, storeWaitMs: 0 });
+  const held = await Promise.all(
+    Array.from({ length: 3 }, () => admission.acquire(true, undefined, 1)),
+  );
+  await assert.rejects(admission.acquire(true, undefined, 1), {
+    status: 503,
+    code: 'concurrency_limit',
+  });
+  held[0]!();
+  const next = await admission.acquire(true, undefined, 1);
+  for (const release of [next, ...held]) release();
+});
+
+test('a store alone is admitted whatever it buffers', async () => {
+  const admission = new Admission({ storeBytes: 10, storeWaitMs: 0 });
+  const large = await admission.acquire(true, undefined, 50);
+  await assert.rejects(admission.acquire(true, undefined, 1), { status: 503 });
+  large();
+  const again = await admission.acquire(true, undefined, 50);
+  again();
+});
+
+test('a store weighs what its request can make it buffer', () => {
+  const KiB = 1024;
+  const request = 128 * KiB;
+  // No buffer is larger than the request: metadata, a copy of the value, and one blob part.
+  assert.equal(storeBytes(0, defaults), request);
+  assert.equal(storeBytes(64 * KiB, defaults), request + 3 * 64 * KiB);
+  assert.equal(storeBytes(MiB, defaults), request + 3 * MiB);
+  // Past the value and metadata limits, and past one part, each buffer stops at its bound.
+  assert.equal(storeBytes(4.5 * MiB, defaults), request + 4.5 * MiB + 4 * MiB + 4.5 * MiB);
+  assert.equal(storeBytes(5 * MiB, defaults), request + 5 * MiB + 4 * MiB + 5 * MiB);
+  // A blob longer than one part has a second part buffer.
+  assert.equal(storeBytes(5 * MiB + 1, defaults), request + 5 * MiB + 4 * MiB + 10 * MiB);
+  assert.equal(storeBytes(defaults.store, defaults), request + 19 * MiB);
+  // Lowered limits lower the weight.
+  const lowered = { ...defaults, metadata: MiB, value: 512 * KiB };
+  assert.equal(storeBytes(defaults.store, lowered), request + MiB + 512 * KiB + 10 * MiB);
+});
+
+test('an isolate admits two stores at every limit, 12 of 1 MiB, or 32 of 64 KiB', async () => {
+  const filled = async (length: number) => {
+    const admission = new Admission({ storeWaitMs: 0 });
+    const held: (() => void)[] = [];
+    for (;;) {
+      const release = await admission
+        .acquire(true, undefined, storeBytes(length, defaults))
+        .catch(() => null);
+      if (!release) break;
+      held.push(release);
+    }
+    for (const release of held) release();
+    return held.length;
+  };
+  assert.equal(await filled(defaults.store), 2);
+  assert.equal(await filled(MiB), 12);
+  assert.equal(await filled(64 * 1024), 32);
+  assert.equal(await filled(0), 32);
 });
 
 test('isolate admission makes a burst wait for capacity in turn', async () => {
-  const admission = new Admission({ storeWaitMs: 5000, pollMs: 1 });
+  const admission = new Admission({ stores: 2, storeWaitMs: 5000, pollMs: 1 });
   const held = [await admission.acquire(true), await admission.acquire(true)];
   let active = 2,
     peak = 2;
@@ -1923,11 +1994,11 @@ test('isolate admission makes a burst wait for capacity in turn', async () => {
     const release = await admission.acquire(true);
     active++;
     peak = Math.max(peak, active);
-    await new Promise((resolve) => setTimeout(resolve, 5));
+    await pause(5);
     active--;
     release();
   });
-  await new Promise((resolve) => setTimeout(resolve, 10));
+  await pause(10);
   for (const release of held) {
     active--;
     release();
@@ -1937,6 +2008,142 @@ test('isolate admission makes a burst wait for capacity in turn', async () => {
   assert.equal(active, 0);
   const again = await admission.acquire(true);
   again();
+});
+
+test('a store that waits is admitted before the stores that arrive after it', async () => {
+  const admission = new Admission({ storeBytes: 100, storeWaitMs: 5000, pollMs: 1 });
+  const order: string[] = [];
+  const held = await admission.acquire(true, undefined, 60);
+  // The large store has no room beside the held one.
+  let releaseLarge: (() => void) | undefined;
+  const large = admission.acquire(true, undefined, 80).then((release) => {
+    order.push('large');
+    releaseLarge = release;
+  });
+  await pause(10);
+  // The small one would fit beside the held one. It waits, since the large one came first.
+  const small = admission.acquire(true, undefined, 30).then((release) => {
+    order.push('small');
+    return release;
+  });
+  await pause(20);
+  assert.deepEqual(order, []);
+  held();
+  await large;
+  // Beside the large store the small one has no room either.
+  await pause(20);
+  assert.deepEqual(order, ['large']);
+  releaseLarge!();
+  (await small)();
+  assert.deepEqual(order, ['large', 'small']);
+});
+
+test('stores that wait are admitted together once all of them fit', async () => {
+  const admission = new Admission({ storeBytes: 100, storeWaitMs: 5000, pollMs: 1 });
+  const held = await admission.acquire(true, undefined, 90);
+  let active = 0;
+  const waiters = [20, 30, 40].map(async (bytes) => {
+    const release = await admission.acquire(true, undefined, bytes);
+    active++;
+    return release;
+  });
+  await pause(20);
+  assert.equal(active, 0);
+  held();
+  // 20, 30 and 40 fit in 100 together: none waits for another to end.
+  const releases = await Promise.all(waiters);
+  assert.equal(active, 3);
+  for (const release of releases) release();
+});
+
+test('a waiting store that stops checking does not hold the line', async () => {
+  // The first waiter checks again in ten seconds, like a request that the runtime dropped.
+  const admission = new Admission({
+    storeBytes: 100,
+    storeWaitMs: 60_000,
+    pollMs: 10_000,
+    staleMs: 20,
+  });
+  const held = await admission.acquire(true, undefined, 100);
+  const gone = new AbortController();
+  const dropped = admission.acquire(true, gone.signal, 100);
+  await pause(5);
+  held();
+  // Within `staleMs` the waiter keeps its place: a store that arrives now waits behind it.
+  const behind = new AbortController();
+  const waiting = admission.acquire(true, behind.signal, 100);
+  behind.abort();
+  await assert.rejects(waiting, { status: 503, code: 'deadline' });
+  await pause(40);
+  // Past `staleMs` the line no longer counts it.
+  const next = await admission.acquire(true, undefined, 100);
+  next();
+  gone.abort();
+  await assert.rejects(dropped, { status: 503, code: 'deadline' });
+});
+
+test('a store that gives up waiting leaves the line', async () => {
+  const admission = new Admission({ storeBytes: 100, storeWaitMs: 20, pollMs: 1 });
+  const held = await admission.acquire(true, undefined, 100);
+  await assert.rejects(admission.acquire(true, undefined, 100), {
+    status: 503,
+    code: 'concurrency_limit',
+  });
+  const aborted = new AbortController();
+  const waiting = admission.acquire(true, aborted.signal, 100);
+  await pause(5);
+  aborted.abort();
+  await assert.rejects(waiting, { status: 503, code: 'deadline' });
+  held();
+  // Neither store that left holds a place: the next one is admitted at once.
+  const next = await Promise.race([
+    admission.acquire(true, undefined, 100),
+    pause(15).then(() => null),
+  ]);
+  assert.ok(next, 'The store waited behind a store that had left');
+  next();
+});
+
+test('a Worker admits small stores together, and makes a third store at the limits wait', async () => {
+  const h = await harness({ log: true });
+  try {
+    const waits = async (stores: Promise<Awaited<ReturnType<Harness['store']>>>[]) => {
+      const answers = await Promise.all(
+        stores.map(async (pending) => {
+          const response = await pending;
+          await response.arrayBuffer();
+          return response;
+        }),
+      );
+      const waited: number[] = [];
+      for (const response of answers) {
+        assert.equal(response.status, 200);
+        waited.push(Number((await h.logged(response))['admission_ms']));
+      }
+      return waited.sort((a, b) => a - b);
+    };
+    // A store that waits checks for room every 50 ms, so one that waited did so for at least that
+    // long. One admitted at once measures the time other requests took in between, a millisecond
+    // or two.
+    const poll = 50;
+    // Eight stores of a few hundred bytes hold about 1 MiB of the isolate's 40: none waits.
+    const small = await waits(
+      Array.from({ length: 8 }, (_, i) => h.store(bytes(`small-${i}`), bytes('value'))),
+    );
+    assert.ok(small.at(-1)! < poll, `A small store waited ${small.at(-1)} ms`);
+    // A store with a blob of 6 MiB can buffer 19 MiB, so two run at once and the third waits for
+    // one of them to end.
+    const blob = new Uint8Array(6 * MiB);
+    const [first, second, third] = await waits(
+      Array.from({ length: 3 }, (_, i) =>
+        h.store(bytes(`large-${i}`), bytes('value'), blob, { blobName: `large-${i}` }),
+      ),
+    );
+    assert.ok(second! < poll, `Two stores at the limits waited ${first} and ${second} ms`);
+    assert.ok(third! >= poll, `The third store waited ${third} ms`);
+  } finally {
+    await h.close();
+  }
 });
 
 test('isolate admission stops waiting at the deadline', async () => {
