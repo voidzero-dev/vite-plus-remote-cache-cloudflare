@@ -248,7 +248,8 @@ async function verify(settings: Settings): Promise<void> {
         ? { pullRequest: process.env['GITHUB_HEAD_REF'] }
         : {}),
       full: false,
-      cron: false,
+      // Temporary, for the one-off deployment of pull request 111: wait for real Cron.
+      cron: process.env['REMOTE_CACHE_E2E_CRON'] === 'true',
       async record(value) {
         report = value;
         await writeFile(new URL('report.json', resultsDir), JSON.stringify(report, null, 2) + '\n');
