@@ -13,7 +13,7 @@ import { productionTarget } from './ci/production.ts';
 import { ApiError, operatorIO, query, type Config } from './operator.ts';
 import { retireTestData, seedManual, type Admin } from './e2e/fixtures.ts';
 import { runSuite, type Report } from './e2e/suite.ts';
-import { readJson } from './http.ts';
+import { readJson, readStart } from './http.ts';
 
 const resultsDir = new URL('../e2e-results/', import.meta.url);
 
@@ -97,9 +97,13 @@ export function cloudflareAdmin(config: Config): Admin {
         signal: AbortSignal.timeout(60000),
       },
     );
-    await response.body?.cancel();
     if (!response.ok && response.status !== 404)
-      throw new ApiError(response.status, `${method} /r2/buckets/${bucket}/objects/${key}`);
+      throw new ApiError(
+        response.status,
+        `${method} /r2/buckets/${bucket}/objects/${key}`,
+        await readStart(response),
+      );
+    await response.body?.cancel();
     return response.status !== 404;
   }
   return {

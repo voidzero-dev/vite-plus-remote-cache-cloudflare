@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parse, type ParseError } from 'jsonc-parser';
-import { readJson } from './http.ts';
+import { readJson, readStart } from './http.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const configPath = join(root, 'wrangler.operator.json');
@@ -531,26 +531,31 @@ export async function runOperator(
   );
 }
 
+// A failure message, followed by the response body when the response has one.
+function withResponse(message: string, body?: string): string {
+  return body ? `${message}\n${body}` : message;
+}
+
 export class ApiError extends Error {
-  // `request` is the method and the path below the account. CI logs are public, so the message
-  // leaves out resource IDs.
+  // `request` is the method and the path below the account, and `body` is the start of the
+  // response. CI logs are public, so the message leaves out resource IDs.
   constructor(
     public status: number,
     request?: string,
+    body?: string,
   ) {
-    const named = request?.replace(/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/gi, '<id>');
-    super(`Cloudflare API failed (HTTP ${status})${named ? `: ${named}` : ''}`);
+    const failed = `Cloudflare API failed (HTTP ${status})${request ? `: ${request}` : ''}`;
+    super(
+      withResponse(failed, body).replace(/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/gi, '<id>'),
+    );
   }
 }
 
 async function jsonResponse(
   response: Response,
-  failure: (status: number) => Error,
+  failure: (status: number, body: string) => Error,
 ): Promise<unknown> {
-  if (!response.ok) {
-    void response.body?.cancel();
-    throw failure(response.status);
-  }
+  if (!response.ok) throw failure(response.status, await readStart(response));
   return readJson(response, 4 * 1024 * 1024, 'API response too large');
 }
 
@@ -573,7 +578,10 @@ export const operatorIO: OperatorIO = {
       },
     );
     const result = object(
-      await jsonResponse(response, (status) => new ApiError(status, `${method} ${path}`)),
+      await jsonResponse(
+        response,
+        (status, body) => new ApiError(status, `${method} ${path}`, body),
+      ),
     );
     if (result['success'] !== true) throw new Error('Cloudflare API operation failed');
     return result['result'];
@@ -593,7 +601,7 @@ export const operatorIO: OperatorIO = {
         signal: AbortSignal.timeout(15_000),
       }),
       // ApiError is for Cloudflare: its 404 tells the operator to create the missing resource.
-      (status) => new Error(`GitHub API failed (HTTP ${status})`),
+      (status, body) => new Error(withResponse(`GitHub API failed (HTTP ${status})`, body)),
     );
   },
   async cf(args) {

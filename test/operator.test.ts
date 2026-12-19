@@ -355,7 +355,7 @@ const publicRepository = {
   default_branch: 'main',
 };
 
-test('a failed API request names the service that refused it', async () => {
+test('a failed API request names the service, the request and the response', async () => {
   const failure = (call: Promise<unknown>) =>
     call.then(
       () => assert.fail('Expected the request to fail'),
@@ -365,14 +365,16 @@ test('a failed API request names the service that refused it', async () => {
     throw new Error('Unexpected operator call');
   };
   let status = 403;
-  vi.stubGlobal('fetch', async () => Response.json({ message: 'refused' }, { status }));
+  let body: string | null = '{"message":"API rate limit exceeded"}';
+  vi.stubGlobal('fetch', async () => new Response(body, { status }));
   vi.stubEnv('CLOUDFLARE_ACCOUNT_ID', 'a'.repeat(32));
   vi.stubEnv('CLOUDFLARE_API_TOKEN', 'test-token');
   try {
     // GitHub answers 403 to an unauthenticated client that exceeds its rate limit.
+    const limited = 'GitHub API failed (HTTP 403)\n{"message":"API rate limit exceeded"}';
     const github = await failure(operatorIO.github('owner/repo'));
     assert.ok(github instanceof Error);
-    assert.equal(github.message, 'GitHub API failed (HTTP 403)');
+    assert.equal(github.message, limited);
     // Setup looks the repository up first, so the same message reaches the deployment log.
     await assert.rejects(
       runOperator(
@@ -397,10 +399,11 @@ test('a failed API request names the service that refused it', async () => {
           print() {},
         },
       ),
-      { message: 'GitHub API failed (HTTP 403)' },
+      { message: limited },
     );
     // A missing repository is not a missing Cloudflare resource, which the operator creates.
     status = 404;
+    body = null;
     const missing = await failure(operatorIO.github('owner/repo'));
     assert.ok(missing instanceof Error && !(missing instanceof ApiError));
     assert.equal(missing.message, 'GitHub API failed (HTTP 404)');
@@ -408,8 +411,12 @@ test('a failed API request names the service that refused it', async () => {
     assert.ok(cloudflare instanceof ApiError);
     assert.equal(cloudflare.status, 404);
     assert.equal(cloudflare.message, 'Cloudflare API failed (HTTP 404): GET /r2/buckets/missing');
-    // CI logs are public: the message names the request without the account or a resource ID.
+    // The response says why. CI logs are public: the message leaves out the account and
+    // resource IDs, in the request and in the response.
     status = 400;
+    body =
+      '{"success":false,"errors":[{"code":7500,"message":"table scopes has no column named branch"}],' +
+      '"database":"12345678-1234-1234-1234-123456789abc"}\n';
     const query = await failure(
       operatorIO.api('/d1/database/12345678-1234-1234-1234-123456789abc/query', 'POST', {
         sql: 'SELECT 1',
@@ -417,7 +424,20 @@ test('a failed API request names the service that refused it', async () => {
       }),
     );
     assert.ok(query instanceof ApiError);
-    assert.equal(query.message, 'Cloudflare API failed (HTTP 400): POST /d1/database/<id>/query');
+    assert.equal(
+      query.message,
+      'Cloudflare API failed (HTTP 400): POST /d1/database/<id>/query\n' +
+        '{"success":false,"errors":[{"code":7500,"message":"table scopes has no column named branch"}],' +
+        '"database":"<id>"}',
+    );
+    // A long response, such as an HTML error page, is cut short.
+    body = 'x'.repeat(5000);
+    const long = await failure(operatorIO.api('/workers/subdomain'));
+    assert.ok(long instanceof ApiError);
+    assert.equal(
+      long.message,
+      `Cloudflare API failed (HTTP 400): GET /workers/subdomain\n${'x'.repeat(2000)}…`,
+    );
     assert.equal(new ApiError(404).message, 'Cloudflare API failed (HTTP 404)');
   } finally {
     vi.unstubAllGlobals();

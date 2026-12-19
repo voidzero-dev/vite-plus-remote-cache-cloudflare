@@ -394,14 +394,14 @@ test('workflow steps that run operator setup pass the GitHub token for its repos
 test('a refused fixture object request names the request', async () => {
   const config = await readTemplate();
   const bucket = config.r2_buckets[0]!.bucket_name;
-  vi.stubGlobal('fetch', async () => new Response(null, { status: 403 }));
+  vi.stubGlobal('fetch', async () => new Response('Authentication error', { status: 403 }));
   vi.stubEnv('CLOUDFLARE_ACCOUNT_ID', 'a'.repeat(32));
   vi.stubEnv('CLOUDFLARE_API_TOKEN', 'test-token');
   try {
     await assert.rejects(
       cloudflareAdmin(config).exists('e2e/12345678-1234-1234-1234-123456789abc/value'),
       {
-        message: `Cloudflare API failed (HTTP 403): GET /r2/buckets/${bucket}/objects/e2e/<id>/value`,
+        message: `Cloudflare API failed (HTTP 403): GET /r2/buckets/${bucket}/objects/e2e/<id>/value\nAuthentication error`,
       },
     );
   } finally {
