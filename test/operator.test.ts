@@ -407,7 +407,18 @@ test('a failed API request names the service that refused it', async () => {
     const cloudflare = await failure(operatorIO.api('/r2/buckets/missing'));
     assert.ok(cloudflare instanceof ApiError);
     assert.equal(cloudflare.status, 404);
-    assert.equal(cloudflare.message, 'Cloudflare API failed (HTTP 404)');
+    assert.equal(cloudflare.message, 'Cloudflare API failed (HTTP 404): GET /r2/buckets/missing');
+    // CI logs are public: the message names the request without the account or a resource ID.
+    status = 400;
+    const query = await failure(
+      operatorIO.api('/d1/database/12345678-1234-1234-1234-123456789abc/query', 'POST', {
+        sql: 'SELECT 1',
+        params: [],
+      }),
+    );
+    assert.ok(query instanceof ApiError);
+    assert.equal(query.message, 'Cloudflare API failed (HTTP 400): POST /d1/database/<id>/query');
+    assert.equal(new ApiError(404).message, 'Cloudflare API failed (HTTP 404)');
   } finally {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();

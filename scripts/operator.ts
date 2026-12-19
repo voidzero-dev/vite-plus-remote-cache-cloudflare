@@ -532,14 +532,20 @@ export async function runOperator(
 }
 
 export class ApiError extends Error {
-  constructor(public status: number) {
-    super(`Cloudflare API failed (HTTP ${status})`);
+  // `request` is the method and the path below the account. CI logs are public, so the message
+  // leaves out resource IDs.
+  constructor(
+    public status: number,
+    request?: string,
+  ) {
+    const named = request?.replace(/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/gi, '<id>');
+    super(`Cloudflare API failed (HTTP ${status})${named ? `: ${named}` : ''}`);
   }
 }
 
 async function jsonResponse(
   response: Response,
-  failure: (status: number) => Error = (status) => new ApiError(status),
+  failure: (status: number) => Error,
 ): Promise<unknown> {
   if (!response.ok) {
     void response.body?.cancel();
@@ -566,7 +572,9 @@ export const operatorIO: OperatorIO = {
         redirect: 'error',
       },
     );
-    const result = object(await jsonResponse(response));
+    const result = object(
+      await jsonResponse(response, (status) => new ApiError(status, `${method} ${path}`)),
+    );
     if (result['success'] !== true) throw new Error('Cloudflare API operation failed');
     return result['result'];
   },

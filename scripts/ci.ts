@@ -98,7 +98,8 @@ export function cloudflareAdmin(config: Config): Admin {
       },
     );
     await response.body?.cancel();
-    if (!response.ok && response.status !== 404) throw new ApiError(response.status);
+    if (!response.ok && response.status !== 404)
+      throw new ApiError(response.status, `${method} /r2/buckets/${bucket}/objects/${key}`);
     return response.status !== 404;
   }
   return {

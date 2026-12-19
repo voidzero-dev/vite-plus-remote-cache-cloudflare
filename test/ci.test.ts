@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { URL } from 'node:url';
-import { test } from 'vite-plus/test';
+import { test, vi } from 'vite-plus/test';
+import { cloudflareAdmin } from '../scripts/ci.ts';
 import { deployTarget, runContext, type Target } from '../scripts/ci/deploy.ts';
 import { parseRepositories, production, productionTarget } from '../scripts/ci/production.ts';
 import { readTemplate, type Config, type OperatorIO } from '../scripts/operator.ts';
@@ -388,4 +389,23 @@ test('workflow steps that run operator setup pass the GitHub token for its repos
     }
   }
   assert.deepEqual(deploying.sort(), ['remote-cache-deploy.yml', 'remote-cache-production.yml']);
+});
+
+test('a refused fixture object request names the request', async () => {
+  const config = await readTemplate();
+  const bucket = config.r2_buckets[0]!.bucket_name;
+  vi.stubGlobal('fetch', async () => new Response(null, { status: 403 }));
+  vi.stubEnv('CLOUDFLARE_ACCOUNT_ID', 'a'.repeat(32));
+  vi.stubEnv('CLOUDFLARE_API_TOKEN', 'test-token');
+  try {
+    await assert.rejects(
+      cloudflareAdmin(config).exists('e2e/12345678-1234-1234-1234-123456789abc/value'),
+      {
+        message: `Cloudflare API failed (HTTP 403): GET /r2/buckets/${bucket}/objects/e2e/<id>/value`,
+      },
+    );
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
 });
