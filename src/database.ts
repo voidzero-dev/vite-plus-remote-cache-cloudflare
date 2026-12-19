@@ -3,6 +3,7 @@ import {
   GARBAGE_BATCH,
   GRACE_SECONDS,
   LEASE_SECONDS,
+  NEAR_LIMIT_SECONDS,
   OBJECT_AGE_MARGIN_SECONDS,
   OBJECT_AGE_SECONDS,
   USE_SECONDS,
@@ -58,6 +59,8 @@ interface Usage {
   deployment_upload_bytes: number;
   // 1 when the namespace holds the blob the statement names.
   blob_held: number;
+  // 1 when the deployment is within a fifth of a limit and its recorded time is an hour old.
+  near_limit_due: number;
 }
 
 // Objects of this version live under a prefix that no namespace's name can equal, apart from the
@@ -72,15 +75,36 @@ const EVICTION_SCAN = [16, 64, 256, 1024, 4096];
 // - Ten rounds before a reservation look at 25,936 entries in all, more than the 20,000 that a
 //   namespace or the deployment holds by default. A store that needs more gets `503 (capacity)`.
 // - The rounds after a publication are best effort: the next store continues where they stopped.
-// D1 Free allows 50 queries an invocation, and a batch counts as one query. A store runs 46 at
+// D1 Free allows 50 queries an invocation, and a batch counts as one query. A store runs 47 at
 // most: 1 reads the namespace, 11 try to reserve, 10 rounds between them take 2 each (the fullest
-// namespace and the drop), 1 records a multipart upload, 1 publishes, and 4 rounds after it take
-// 3 each (the fullest namespace, the drop and the usage).
+// namespace and the drop), 1 records a multipart upload, 1 publishes, 1 records that the
+// deployment is near a limit, and 4 rounds after it take 3 each (the fullest namespace, the drop
+// and the usage).
 const RESERVE_ROUNDS = 10;
 const PUBLISH_ROUNDS = 4;
-// What `e` must be to exist for readers: used within its namespace `s`'s retention, and since the
-// namespace's last purge. A row that fails this is gone, whether or not cleanup removed it.
-const LIVE = `e.used_at > max(unixepoch() - s.retention_seconds, s.purged_at)`;
+// How long an entry of namespace `s` exists after its recorded use: `keptSeconds` in SQL. The
+// half retention on top covers the uses that `USE_AFTER` leaves unrecorded.
+const KEPT = `(s.retention_seconds + s.retention_seconds / 2)`;
+// What `e` must be to exist for readers: its recorded use is younger than `KEPT`, and the
+// namespace wasn't purged since. A row that fails this is gone, whether or not cleanup removed it.
+const LIVE = `e.used_at > max(unixepoch() - ${KEPT}, s.purged_at)`;
+// How old the recorded use of an entry of namespace `s` is when a fetch records a new one. `?2` is
+// `USE_SECONDS`, and `d` is the deployment.
+// - A namespace with room records a use after half its retention. Nothing drops its entries by
+//   their order, so the recorded time only has to keep an entry from expiring: 0.57 written rows
+//   per entry and day at a retention of 7 days, where a use a day costs 2.
+// - Within a fifth of an entry or byte limit, a day, or a seventh of a shorter retention. A full
+//   namespace drops its least recently used entries by these times, and the fifth gives it the
+//   time to bring them up to date before it is full.
+// - A fetch reads the namespace's row, which says how full the namespace is. How full the
+//   deployment is takes a row per namespace, so a fetch reads `near_limit_at` instead: the time
+//   that `publish` records when the deployment is within a fifth of a limit. A full deployment
+//   drops the entries of the namespace that holds the most, so every namespace keeps its times up
+//   to date for a retention after that time, and for a day at least.
+const USE_AFTER = `CASE WHEN s.entry_count * 5 >= s.entry_limit * 4
+    OR s.charged_bytes * 5 >= s.byte_limit * 4
+    OR d.near_limit_at > unixepoch() - max(s.retention_seconds, ?2)
+  THEN min(?2, s.retention_seconds / 7) ELSE s.retention_seconds / 2 END`;
 // The time a store records for what it adds. A store in the second of a purge, or under a clock
 // that stepped back, still adds something that readers can see.
 const NOW = `max(unixepoch(), s.purged_at + 1)`;
@@ -134,11 +158,11 @@ export async function selectEntries(
     const { results } = await measured(
       db
         .prepare(`SELECT lower(hex(e.key)) AS key, e.seq, e.value_object, e.value_size, e.blob,
-        (e.used_at <= unixepoch() - min(?2, s.retention_seconds / 7)) AS stale, s.entries_per_key
+        (e.used_at <= unixepoch() - ${USE_AFTER}) AS stale, s.entries_per_key
       FROM deployment d CROSS JOIN scopes s CROSS JOIN entries e
       WHERE s.scope_id = ?1 AND e.scope_id = s.scope_id AND e.key IN (${placeholders(keys.length, 3)})
         AND s.enabled = 1 AND d.enabled = 1
-        AND +e.used_at > max(unixepoch() - s.retention_seconds, s.purged_at)`)
+        AND +e.used_at > max(unixepoch() - ${KEPT}, s.purged_at)`)
         .bind(scope, USE_SECONDS, ...keys.map(binary))
         .all<Entry>(),
       stats,
@@ -151,9 +175,8 @@ export async function selectEntries(
 
 // Record that a fetch returned `entries`, which name each entry as its `Entry.key`, a colon and
 // its `seq`. `keys` are their keys.
-// - Only an entry whose recorded use is a day old is written, so reads cost at most one write per
-//   entry and day. A namespace that keeps entries for less than a week records a use after a
-//   seventh of its retention, or no fetch could renew an entry before it expires.
+// - Only an entry whose recorded use is `USE_AFTER` old is written: half a retention in a
+//   namespace with room, a day near a limit. Two fetches that return one entry write it once.
 // - An entry of the same key that the fetch didn't return keeps its time. So does an entry that
 //   expired or was purged since the fetch read it, and every entry of a namespace that was disabled
 //   since: a late write must not bring them back.
@@ -169,7 +192,7 @@ export async function recordUse(
       AND lower(hex(key)) || ':' || seq IN (SELECT value FROM json_each(?3))
       AND EXISTS (SELECT 1 FROM scopes s, deployment d
         WHERE s.scope_id = ?1 AND s.enabled = 1 AND d.enabled = 1 AND ${LIVE}
-          AND e.used_at <= unixepoch() - min(?2, s.retention_seconds / 7))`)
+          AND e.used_at <= unixepoch() - ${USE_AFTER})`)
     .bind(scope, USE_SECONDS, JSON.stringify(entries), ...keys.map(binary))
     .run();
 }
@@ -230,7 +253,7 @@ export async function selectBlob(
 // can see, and that R2 keeps for two more days at least. R2 deletes an object at `objectAge`, and
 // an older blob gets its bytes again from the next store that carries them.
 const SHAREABLE = `b.stored_at > max(s.purged_at,
-  unixepoch() - max(${OBJECT_AGE_SECONDS - OBJECT_AGE_MARGIN_SECONDS}, s.retention_seconds))`;
+  unixepoch() - max(${OBJECT_AGE_SECONDS - OBJECT_AGE_MARGIN_SECONDS}, ${KEPT}))`;
 // 1 when namespace `s` holds a blob named `?2` that a store may share.
 const HELD = `EXISTS (SELECT 1 FROM blobs b
   WHERE b.scope_id = s.scope_id AND b.name = ?2 AND ${SHAREABLE})`;
@@ -240,7 +263,9 @@ const USAGE = `SELECT s.policy_version,
     t.entries AS deployment_entries, d.entry_limit AS deployment_entry_limit,
     t.bytes AS deployment_bytes, d.byte_limit AS deployment_byte_limit,
     u.own AS upload_bytes, u.every AS deployment_upload_bytes,
-    ${HELD} AS blob_held
+    ${HELD} AS blob_held,
+    (d.near_limit_at <= unixepoch() - ${NEAR_LIMIT_SECONDS}
+      AND (t.entries * 5 >= d.entry_limit * 4 OR t.bytes * 5 >= d.byte_limit * 4)) AS near_limit_due
   FROM scopes s, deployment d,
     (SELECT sum(entry_count) AS entries, sum(charged_bytes) AS bytes FROM scopes) t,
     (SELECT coalesce(sum(CASE WHEN scope_id = ?1 THEN charged_bytes END), 0) AS own,
@@ -635,10 +660,28 @@ export async function publish(
       throw new HttpError(404, 'blob_missing');
     throw new HttpError(503, 'publication_guard');
   }
-  // The entry is stored. Making room for it is best effort: the next store tries again. The new
-  // entry stays whatever the others' recorded times are.
+  // The entry is stored. What follows is best effort: the next store tries again.
+  // - The deployment is within a fifth of a limit, and the time it records is an hour old: fetches
+  //   read the time to know how often to record a use (`USE_AFTER`). The batch read the
+  //   deployment's usage, so only this store in an hour runs the statement. Two stores that read
+  //   it together both run it, and the statement's own condition lets one write.
+  // - Making room for the entry. The new entry stays whatever the others' recorded times are.
   const added = results[0]!.results[0] as { seq: number };
   const keep = { scope: upload.scope_id, key: entry.key, seq: added.seq };
+  try {
+    if (usage?.near_limit_due)
+      await measured(
+        db
+          .prepare(
+            `UPDATE deployment SET near_limit_at = unixepoch() WHERE near_limit_at <= unixepoch() - ?1`,
+          )
+          .bind(NEAR_LIMIT_SECONDS)
+          .run(),
+        stats,
+      );
+  } catch {
+    console.warn(JSON.stringify({ operation: 'store', error: 'near_limit_failed' }));
+  }
   try {
     for (let round = 0; usage && round < PUBLISH_ROUNDS; round++) {
       const room = overflow(upload.scope_id, usage, 0);
@@ -704,7 +747,7 @@ export async function cleanup(
     const gone = await measured(
       env.INDEX.prepare(`WITH RECURSIVE turns(turn, scope_id, gone, used_at, key, seq, value_object) AS (
         SELECT 1, s.scope_id, s.gone, e.used_at, e.key, e.seq, e.value_object
-        FROM (SELECT scope_id, max(unixepoch() - ?1 - retention_seconds,
+        FROM (SELECT scope_id, max(unixepoch() - ?1 - (retention_seconds + retention_seconds / 2),
             CASE WHEN purged_at <= unixepoch() - ?1 THEN purged_at ELSE -1 END) AS gone
           FROM scopes) s
         CROSS JOIN entries e ON e.scope_id = s.scope_id AND (e.used_at, e.key, e.seq) = (

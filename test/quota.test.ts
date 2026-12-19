@@ -96,6 +96,29 @@ test('a store reads and writes a fixed number of rows in a namespace of thousand
   }
 });
 
+test('a store that finds the deployment near a limit writes one row more, once an hour', async () => {
+  const h = await harness();
+  try {
+    await fill(h);
+    const plain = await store(h, 'plain', 0);
+    // Within a fifth of the deployment's entry limit, and far from the namespace's own.
+    await h.db
+      .prepare('UPDATE deployment SET entry_limit = (SELECT sum(entry_count) FROM scopes) + 100')
+      .run();
+    // The store records the time for fetches: one query and one written row more.
+    const first = await store(h, 'first', 0);
+    assert.equal(first.d1_queries, plain.d1_queries + 1);
+    within(first, plain.d1_rows_read + 1, plain.d1_rows_written + 1, 'the store that records it');
+    assert.equal(first.d1_rows_written, plain.d1_rows_written + 1);
+    // For the next hour a store runs what a store with room runs.
+    const second = await store(h, 'second', 0);
+    assert.equal(second.d1_queries, plain.d1_queries);
+    within(second, plain.d1_rows_read, plain.d1_rows_written, 'a store within the hour');
+  } finally {
+    await h.close();
+  }
+});
+
 test('a store in a full namespace drops what it must for a fixed number of rows', async () => {
   const h = await harness();
   try {
@@ -194,7 +217,7 @@ test('a fetch reads rows for the entries it returns, and recording their use wri
     assert.equal(entries.length, 64);
     // Two rows for the deployment and the namespace, two to find each key, one per entry.
     within(stats, 64 * 3 + 8, 0, 'a fetch of 64 keys');
-    await h.db.prepare(`UPDATE entries SET used_at = unixepoch() - 2 * 86400`).run();
+    await h.db.prepare(`UPDATE entries SET used_at = unixepoch() - 4 * 86400`).run();
     await recordUse(
       h.db,
       'test',

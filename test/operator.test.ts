@@ -217,8 +217,9 @@ test('operator setup validates before writes and preserves withdrawal on retries
     await runOperator(['policy', '--namespace', 'new', '--entries-per-key', '16'], io);
     const deeper = await h.db.prepare("SELECT * FROM scopes WHERE scope_id = 'new'").first();
     assert.equal(deeper!.entries_per_key, 16);
-    // Retention counts from an entry's last use. R2 deletes a namespace's objects two days past a
-    // retention of 28 days or more, so a longer retention installs the longer rule first.
+    // Retention counts from an entry's last use, and an entry exists for a retention and a half
+    // after its recorded use. R2 deletes a namespace's objects two days past that from a retention
+    // of 19 days, so a longer retention installs the longer rule first.
     const before = lifecycle.length;
     await runOperator(['policy', '--namespace', 'new', '--retention-days', '30'], io);
     const longer = await h.db.prepare("SELECT * FROM scopes WHERE scope_id = 'new'").first();
@@ -296,18 +297,18 @@ test('operator setup validates before writes and preserves withdrawal on retries
     };
     await runOperator(['policy', '--namespace', 'retry', '--retention-days', '60'], watching);
     assert.deepEqual(retentionAt, [
-      [7 * day, 62 * day],
-      [60 * day, 62 * day],
+      [7 * day, 92 * day],
+      [60 * day, 92 * day],
     ]);
     // A shorter retention keeps the longer rule until the policy holds the shorter one.
     retentionAt.length = 0;
     await runOperator(['policy', '--namespace', 'retry', '--retention-days', '10'], watching);
     assert.deepEqual(retentionAt, [
-      [60 * day, 62 * day],
+      [60 * day, 92 * day],
       [10 * day, 30 * day],
     ]);
     // The other namespaces keep their rules, and a change of another setting installs none.
-    assert.equal(aged(lifecycle.at(-1), 'new'), 32 * day);
+    assert.equal(aged(lifecycle.at(-1), 'new'), 47 * day);
     assert.equal(aged(lifecycle.at(-1), 'test'), 30 * day);
     retentionAt.length = 0;
     await runOperator(['policy', '--namespace', 'retry', '--entry-limit', '100'], watching);
@@ -389,7 +390,7 @@ test('operator help names every command and says what the entry limit counts', a
 
 test('lifecycle rules delete a namespace objects at their age limit, and the objects of earlier versions after a day', async () => {
   const day = 86400;
-  // A retention of a week, and one longer than the 30 days.
+  // A retention of a week, and one whose entries exist for longer than the 30 days: 60 days.
   const rules = lifecycleRules({ test: 7 * day, other: 40 * day });
   assert.deepEqual(rules, {
     rules: [
@@ -409,7 +410,7 @@ test('lifecycle rules delete a namespace objects at their age limit, and the obj
         id: 'remote-cache-object-age-other',
         enabled: true,
         conditions: { prefix: 'v2_/other/' },
-        deleteObjectsTransition: { condition: { type: 'Age', maxAge: 42 * day } },
+        deleteObjectsTransition: { condition: { type: 'Age', maxAge: 62 * day } },
       },
       {
         id: 'remote-cache-earlier-versions-test',
@@ -1097,9 +1098,17 @@ test('status reports the policies and what the cache tables hold', async () => {
 
     await runOperator(['status'], io);
     const report = JSON.parse(printed[0]!);
-    // The deployment row holds switches and limits, and no counters.
+    // The deployment row holds switches, limits and the time a store last found the deployment
+    // near a limit. It holds no counters.
     assert.deepEqual(report.deployment, [
-      { id: 1, enabled: 1, writes_enabled: 0, byte_limit: 8000000000, entry_limit: 5000 },
+      {
+        id: 1,
+        enabled: 1,
+        writes_enabled: 0,
+        byte_limit: 8000000000,
+        entry_limit: 5000,
+        near_limit_at: 0,
+      },
     ]);
     assert.deepEqual(report.scopes, (await h.db.prepare('SELECT * FROM scopes').all()).results);
     assert.deepEqual(

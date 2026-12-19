@@ -168,6 +168,18 @@ async function usedAt(h: Harness, key: string, scope = 'test'): Promise<Record<n
   return Object.fromEntries(results.map((row) => [row.seq, row.used_at]));
 }
 
+// Whether a fetch records the use of an entry whose recorded use is 25 hours old: the namespace
+// records uses daily, as it does near a limit. One write after the response covers every entry
+// that is due, and B, used 6 days ago, is due under either rule.
+async function recordsDayOld(h: Harness): Promise<boolean> {
+  await used(h, 'A', 25 * HOUR);
+  await used(h, 'B', 6 * DAY);
+  const before = JSON.stringify(await usedAt(h, 'A'));
+  assert.deepEqual(await read(h, ['A', 'B']), ['A=v', 'B=v']);
+  await recorded(h, 'B');
+  return JSON.stringify(await usedAt(h, 'A')) !== before;
+}
+
 // Wait until a fetch's use of every entry of `key` is recorded.
 function recorded(h: Harness, key: string, scope = 'test'): Promise<void> {
   return eventually(
@@ -419,7 +431,7 @@ test("a namespace sees neither another namespace's entries nor its blobs", async
     assert.equal((await objects(h)).filter((object) => object.startsWith('v2_/test/')).length, 2);
     assert.equal((await objects(h)).filter((object) => object.startsWith('v2_/other/')).length, 2);
     // One namespace's entry leaves, and the other's stays with its blob.
-    await used(h, 'A', 8 * DAY);
+    await used(h, 'A', 11 * DAY);
     await sweep(h);
     assert.equal(await read(h, 'A'), null);
     assert.equal((await h.blob('named')).status, 404);
@@ -805,8 +817,8 @@ test('a fetch stops before a key that takes its values past the byte budget, and
     assert.deepEqual(await read(h, ['C', 'BIG', 'D']), ['C=cc']);
 
     // A key the budget leaves out was not returned, so the fetch is no use of it.
-    await used(h, 'A', 2 * DAY);
-    await used(h, 'B', 2 * DAY);
+    await used(h, 'A', 4 * DAY);
+    await used(h, 'B', 4 * DAY);
     const before = await usedAt(h, 'B');
     assert.deepEqual(await read(h, ['A', 'B']), ['A=aaaaaa']);
     await recorded(h, 'A');
@@ -884,11 +896,11 @@ test('a key lists its entries newest first, and each of them counts in entry_cou
     assert.deepEqual(await read(h, 'A'), ['A=v9,v8,v7,v6,v5,v4,three,two']);
     assert.deepEqual(await counters(h), { charged_bytes: 2 * 6 + 5 + 3 + 4, entry_count: 9 });
     // Each entry that leaves takes its count along.
-    await used(h, 'A', 8 * DAY, 'test', 2);
+    await used(h, 'A', 11 * DAY, 'test', 2);
     await h.cron();
     assert.deepEqual(await read(h, 'A'), ['A=v9,v8,v7,v6,v5,v4,three']);
     assert.deepEqual(await counters(h), { charged_bytes: 2 * 6 + 5 + 4, entry_count: 8 });
-    await used(h, 'A', 8 * DAY);
+    await used(h, 'A', 11 * DAY);
     await h.cron();
     assert.deepEqual(await counters(h), { charged_bytes: 4, entry_count: 1 });
   } finally {
@@ -1359,8 +1371,8 @@ test('a store that names a blob its namespace does not hold is 404', async () =>
     assert.deepEqual(await read(h, 'K'), ['K=value']);
     assert.equal(await count(h, 'entries', "scope_id = 'other'"), 0);
     // The blob left with its last entry.
-    await used(h, 'A', 8 * DAY);
-    await used(h, 'K', 8 * DAY);
+    await used(h, 'A', 11 * DAY);
+    await used(h, 'K', 11 * DAY);
     await h.cron();
     assert.equal(await statusOf(share(name)), 404);
     assert.equal((await h.blob(name)).status, 404);
@@ -1462,7 +1474,7 @@ test('a blob stays while an entry names it and goes with the last one', async ()
     const [blob] = await rows<{ object: string }>(h, 'SELECT object FROM blobs');
 
     // The entry that uploaded the bytes expires first. The blob stays for the entry that shares it.
-    await used(h, 'A', 8 * DAY);
+    await used(h, 'A', 11 * DAY);
     await h.cron();
     assert.equal(await read(h, 'A'), null);
     assert.equal(await count(h, 'entries'), 1);
@@ -1470,7 +1482,7 @@ test('a blob stays while an entry names it and goes with the last one', async ()
     assert.deepEqual(await counters(h), { charged_bytes: 3 + 7, entry_count: 1 });
     assert.equal(await count(h, 'garbage', `object = '${blob!.object}'`), 0);
     // An expired entry still holds its blob until Cron removes it, so a store can name the blob.
-    await used(h, 'B', 8 * DAY);
+    await used(h, 'B', 11 * DAY);
     assert.equal(await read(h, 'B'), null);
     await ok(h.store(bytes('C'), bytes('three'), undefined, { blobName: name }));
     await sweep(h);
@@ -1479,7 +1491,7 @@ test('a blob stays while an entry names it and goes with the last one', async ()
     assert.ok((await objects(h)).includes(blob!.object));
 
     // The last entry that names the blob takes it along.
-    await used(h, 'C', 8 * DAY);
+    await used(h, 'C', 11 * DAY);
     await h.cron();
     assert.equal((await h.blob(name)).status, 404);
     assert.equal(await count(h, 'blobs'), 0);
@@ -1492,37 +1504,132 @@ test('a blob stays while an entry names it and goes with the last one', async ()
   }
 });
 
-test('a fetch records a use only when the recorded use is a day old', async () => {
+test('a fetch records a use only when the recorded use is half a retention old, in a namespace with room', async () => {
   const h = await harness();
   try {
     for (const key of ['A', 'B', 'C']) await ok(h.store(bytes(key), bytes(key)));
-    // A fetch of an entry stored just now writes nothing.
-    await used(h, 'A', 23 * HOUR);
-    await used(h, 'B', 25 * HOUR);
-    await used(h, 'C', 3 * DAY);
+    // Half of the 7 days is 84 hours. A fetch of an entry stored just now writes nothing.
+    await used(h, 'A', 83 * HOUR);
+    await used(h, 'B', 85 * HOUR);
+    await used(h, 'C', 5 * DAY);
     const before = { A: await usedAt(h, 'A'), C: await usedAt(h, 'C') };
     assert.deepEqual(await read(h, ['A', 'B']), ['A=A', 'B=B']);
-    // The write comes after the response. It covers the entry used a day ago and leaves the one used
-    // 23 hours ago and the one the fetch didn't name.
+    // The write comes after the response. It covers the entry used 85 hours ago and leaves the one
+    // used 83 hours ago and the one the fetch didn't name.
     await recorded(h, 'B');
     assert.deepEqual(await usedAt(h, 'A'), before.A);
     assert.deepEqual(await usedAt(h, 'C'), before.C);
 
-    // The recorded use is fresh now, so the next fetches write nothing for a day.
-    await used(h, 'B', HOUR);
+    // The recorded use is fresh now, so the next fetches write nothing for half a retention.
+    await used(h, 'B', 3 * DAY);
     const fresh = await usedAt(h, 'B');
     assert.deepEqual(await read(h, ['B', 'C']), ['B=B', 'C=C']);
     await recorded(h, 'C');
     assert.deepEqual(await usedAt(h, 'B'), fresh);
     assert.deepEqual(await usedAt(h, 'A'), before.A);
     // A fetch that misses records nothing.
-    await used(h, 'C', 3 * DAY);
+    await used(h, 'C', 5 * DAY);
     const unused = await usedAt(h, 'C');
     assert.equal(await read(h, 'missing'), null);
-    await used(h, 'A', 2 * DAY);
+    await used(h, 'A', 4 * DAY);
     assert.deepEqual(await read(h, 'A'), ['A=A']);
     await recorded(h, 'A');
     assert.deepEqual(await usedAt(h, 'C'), unused);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a namespace within a fifth of a limit records a use when the recorded use is a day old', async () => {
+  const h = await harness();
+  try {
+    // 5 entries of 1 byte. Each case sets one limit and says whether the namespace is near it.
+    for (const key of ['A', 'B', 'C', 'D', 'E']) await ok(h.store(bytes(key), bytes('v')));
+    for (const [limit, near] of [
+      // 5 of 6 entries are more than four fifths, and 5 of 7 are less.
+      ['entry_limit = 6', true],
+      ['entry_limit = 7', false],
+      ['byte_limit = 6', true],
+      ['byte_limit = 7', false],
+    ] as const) {
+      await h.db
+        .prepare(
+          `UPDATE scopes SET entry_limit = 20000, byte_limit = 8000000000 WHERE scope_id = 'test'`,
+        )
+        .run();
+      await h.db.prepare(`UPDATE scopes SET ${limit} WHERE scope_id = 'test'`).run();
+      assert.equal(await recordsDayOld(h), near, limit);
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('a store that finds the deployment within a fifth of a limit records the time once an hour, and fetches record a use that is a day old for a retention after it', async () => {
+  const h = await harness();
+  try {
+    const token = await h.token({ aud: otherEndpoint });
+    const store = (key: string) =>
+      ok(h.store(bytes(key), bytes('v'), undefined, { scope: 'other', token }));
+    const nearAt = async () =>
+      (await rows<{ at: number }>(h, 'SELECT near_limit_at AS at FROM deployment'))[0]!.at;
+    // 5 entries of 1 byte in one namespace, far from its own limits. The deployment's limits count
+    // what every namespace holds, which a fetch doesn't read: a store does, and records the time.
+    for (const key of ['A', 'B', 'C', 'D', 'E']) await ok(h.store(bytes(key), bytes('v')));
+    assert.equal(await nearAt(), 0);
+    assert.equal(await recordsDayOld(h), false);
+    // The other namespace's store makes it 6 entries, under four fifths of 8. A lower limit alone
+    // changes nothing for fetches until a store reads the usage.
+    await h.db.prepare('UPDATE deployment SET entry_limit = 8').run();
+    await store('O1');
+    assert.equal(await nearAt(), 0);
+    await h.db.prepare('UPDATE deployment SET entry_limit = 7').run();
+    assert.equal(await recordsDayOld(h), false);
+    // 7 entries of 7: the store records the time, and the fetches of every namespace follow.
+    await store('O2');
+    const first = await nearAt();
+    assert.ok(first > 0);
+    assert.equal(await recordsDayOld(h), true);
+
+    // A store rewrites the time when it is an hour old, and not before.
+    await h.db
+      .prepare('UPDATE deployment SET entry_limit = 20000, near_limit_at = unixepoch() - 3540')
+      .run();
+    const recent = await nearAt();
+    await h.db.prepare('UPDATE deployment SET entry_limit = 9').run();
+    await store('O3');
+    assert.equal(await nearAt(), recent);
+    await h.db.prepare('UPDATE deployment SET near_limit_at = unixepoch() - 3600').run();
+    await store('O4');
+    assert.ok((await nearAt()) > recent + 3000);
+    // With room again, no store records the time, and fetches go back to half a retention once the
+    // recorded time is a retention old.
+    await h.db.prepare('UPDATE deployment SET entry_limit = 20000').run();
+    const kept = await nearAt();
+    await store('O5');
+    assert.equal(await nearAt(), kept);
+    await h.db
+      .prepare('UPDATE deployment SET near_limit_at = unixepoch() - ?1')
+      .bind(7 * DAY - 60)
+      .run();
+    assert.equal(await recordsDayOld(h), true);
+    await h.db
+      .prepare('UPDATE deployment SET near_limit_at = unixepoch() - ?1')
+      .bind(7 * DAY)
+      .run();
+    assert.equal(await recordsDayOld(h), false);
+
+    // Bytes count as entries do: 11 bytes of 14 are less than four fifths, and 11 of 13 are more.
+    await h.db.prepare('UPDATE deployment SET byte_limit = 14').run();
+    await store('O6');
+    assert.equal(await recordsDayOld(h), false);
+    await h.db.prepare('UPDATE deployment SET byte_limit = 13').run();
+    await h.db
+      .prepare("DELETE FROM entries WHERE scope_id = 'other' AND key = CAST('O6' AS BLOB)")
+      .run();
+    await store('O7');
+    assert.equal(await recordsDayOld(h), true);
+    await audit(h);
   } finally {
     await h.close();
   }
@@ -1533,20 +1640,20 @@ test('a fetch records a use only for the entries it returned', async () => {
   try {
     for (const key of ['K', 'L'])
       for (const value of ['one', 'two', 'three']) await ok(h.store(bytes(key), bytes(value)));
-    await used(h, 'K', 2 * DAY);
-    await used(h, 'L', 2 * DAY);
+    await used(h, 'K', 4 * DAY);
+    await used(h, 'L', 4 * DAY);
     // K's oldest entry expired, and Cron has not removed its row yet.
     await h.db
       .prepare(
         "UPDATE entries SET used_at = unixepoch() - ?1 WHERE key = CAST('K' AS BLOB) AND seq = 1",
       )
-      .bind(8 * DAY)
+      .bind(11 * DAY)
       .run();
     const expired = (await usedAt(h, 'K'))[1];
     assert.deepEqual(await read(h, 'K'), ['K=three,two']);
     await eventually(async () => {
       const times = await usedAt(h, 'K');
-      return times[2]! > expired! + 7 * DAY && times[3]! > expired! + 7 * DAY;
+      return times[2]! > expired! + 10 * DAY && times[3]! > expired! + 10 * DAY;
     }, 'the use of the entries of K');
     // The fetch didn't return the expired entry, so it stays expired.
     assert.equal((await usedAt(h, 'K'))[1], expired);
@@ -1568,7 +1675,7 @@ test('a fetch records a use only for the entries it returned', async () => {
   }
 });
 
-test('a namespace with a retention under a week records a use after a seventh of it', async () => {
+test('a namespace with a retention of a day records a use after half a day, or after a seventh of a day near a limit', async () => {
   const h = await harness();
   try {
     await h.db
@@ -1576,23 +1683,31 @@ test('a namespace with a retention under a week records a use after a seventh of
       .bind(DAY)
       .run();
     for (const key of ['A', 'B']) await ok(h.store(bytes(key), bytes(key)));
-    // A seventh of a day is 12342 seconds, about 3.4 hours. Waiting a whole day to record a use
-    // would let every entry of this namespace expire first.
-    await used(h, 'A', 3 * HOUR);
-    await used(h, 'B', 4 * HOUR);
-    const before = await usedAt(h, 'A');
+    await used(h, 'A', 11 * HOUR);
+    await used(h, 'B', 13 * HOUR);
+    let before = await usedAt(h, 'A');
     assert.deepEqual(await read(h, ['A', 'B']), ['A=A', 'B=B']);
     await recorded(h, 'B');
     assert.deepEqual(await usedAt(h, 'A'), before);
-    // A fetch every few hours keeps an entry, and a day without one ends it.
-    await used(h, 'A', DAY - HOUR);
-    await used(h, 'B', DAY);
+    // Near a limit, a seventh of a day: 12342 seconds, about 3.4 hours. A whole day would let the
+    // order of this namespace's entries lag by its retention.
+    await h.db.prepare("UPDATE scopes SET entry_limit = 2 WHERE scope_id = 'test'").run();
+    await used(h, 'A', 3 * HOUR);
+    await used(h, 'B', 4 * HOUR);
+    before = await usedAt(h, 'A');
+    assert.deepEqual(await read(h, ['A', 'B']), ['A=A', 'B=B']);
+    await recorded(h, 'B');
+    assert.deepEqual(await usedAt(h, 'A'), before);
+    // An entry exists for a day and a half after its recorded use, so a use that half a day left
+    // unrecorded still has its whole day.
+    await used(h, 'A', 36 * HOUR - HOUR);
+    await used(h, 'B', 36 * HOUR);
     assert.deepEqual(await read(h, ['A', 'B']), ['A=A']);
     await recorded(h, 'A');
     // Cron removes the ended entry once the grace period has passed too.
     await h.cron();
     assert.equal(await count(h, 'entries'), 2);
-    await used(h, 'B', DAY + 600);
+    await used(h, 'B', 36 * HOUR + 600);
     await h.cron();
     assert.deepEqual(await read(h, ['A', 'B']), ['A=A']);
     assert.equal(await count(h, 'entries'), 1);
@@ -1611,7 +1726,7 @@ test('a late record of a use revives no entry that expired, was purged or was di
         token: await h.token({ aud: otherEndpoint }),
       }),
     );
-    await used(h, 'A', 2 * DAY, 'other');
+    await used(h, 'A', 4 * DAY, 'other');
     const other = await usedAt(h, 'A', 'other');
     // What a fetch does after its response: `41` is the key in hex, then the entry's `seq`.
     const record = (...entries: string[]) => recordUse(h.db, 'test', [bytes('A')], entries);
@@ -1622,7 +1737,7 @@ test('a late record of a use revives no entry that expired, was purged or was di
     };
 
     // The fetch returned the first entry alone. The second keeps its time.
-    await used(h, 'A', 2 * DAY);
+    await used(h, 'A', 4 * DAY);
     const before = await usedAt(h, 'A');
     await record('41:1');
     const after = await usedAt(h, 'A');
@@ -1632,11 +1747,11 @@ test('a late record of a use revives no entry that expired, was purged or was di
     await used(h, 'A', HOUR);
     await unchanged('41:1', '41:2');
     // The entries expired between the fetch's read and its write.
-    await used(h, 'A', 8 * DAY);
+    await used(h, 'A', 11 * DAY);
     await unchanged('41:1', '41:2');
     assert.equal(await read(h, 'A'), null);
     // The namespace or the deployment was disabled.
-    await used(h, 'A', 2 * DAY);
+    await used(h, 'A', 4 * DAY);
     for (const [off, on] of [
       ["UPDATE scopes SET enabled = 0 WHERE scope_id = 'test'", 'UPDATE scopes SET enabled = 1'],
       ['UPDATE deployment SET enabled = 0', 'UPDATE deployment SET enabled = 1'],
@@ -1654,7 +1769,7 @@ test('a late record of a use revives no entry that expired, was purged or was di
     assert.deepEqual(await usedAt(h, 'A', 'other'), other);
     assert.deepEqual(await read(h, 'A'), ['A=two,one']);
     // A purge withdrew the entries, and the operator turned the namespace on again.
-    await used(h, 'A', 2 * DAY);
+    await used(h, 'A', 4 * DAY);
     await purge(h);
     await enable(h);
     await unchanged('41:1', '41:2');
@@ -1664,7 +1779,7 @@ test('a late record of a use revives no entry that expired, was purged or was di
   }
 });
 
-test('an entry unused for the retention is hidden from fetch at once, and Cron deletes it with its value object 600 seconds later', async () => {
+test('an entry is hidden from fetch one and a half retentions after its recorded use, and Cron deletes it with its value object 600 seconds later', async () => {
   const h = await harness();
   try {
     const otherToken = await h.token({ aud: otherEndpoint });
@@ -1675,15 +1790,18 @@ test('an entry unused for the retention is hidden from fetch at once, and Cron d
       h,
       `SELECT e.value_object, b.object FROM entries e JOIN blobs b ON b.scope_id = e.scope_id AND b.name = e.blob`,
     );
-    // Seven days without a use end an entry. An hour less, and a fetch returns it and uses it.
-    await used(h, 'A', 7 * DAY);
-    await used(h, 'B', 7 * DAY - HOUR);
+    // An entry ends 10 and a half days after its recorded use: the 7 days of the retention, and
+    // the half retention that a use can go unrecorded. An hour less, and a fetch returns it and
+    // uses it.
+    const KEPT = 10 * DAY + 12 * HOUR;
+    await used(h, 'A', KEPT);
+    await used(h, 'B', KEPT - HOUR);
     assert.equal(await read(h, 'A'), null);
     assert.deepEqual(await read(h, ['A', 'B']), ['B=b']);
     await recorded(h, 'B');
     // A fetch that selected the entry just before it ended can still read its value: Cron leaves
     // the row and the objects for the grace period.
-    for (const age of [7 * DAY, 7 * DAY + 590]) {
+    for (const age of [KEPT, KEPT + 590]) {
       await used(h, 'A', age);
       await h.cron();
       assert.equal(await read(h, 'A'), null);
@@ -1692,7 +1810,7 @@ test('an entry unused for the retention is hidden from fetch at once, and Cron d
       assert.equal((await objects(h)).length, 4);
     }
 
-    await used(h, 'A', 7 * DAY + 600);
+    await used(h, 'A', KEPT + 600);
     await h.cron();
     assert.equal(await count(h, 'entries', "scope_id = 'test'"), 1);
     assert.equal(await read(h, 'A'), null);
@@ -1737,7 +1855,7 @@ test('Cron expires at most GC_BATCH_SIZE entries a run', async () => {
     for (const key of keys) await ok(h.store(bytes(key), bytes('value'), undefined, { token }));
     await h.db
       .prepare('UPDATE entries SET used_at = unixepoch() - ?1')
-      .bind(8 * DAY)
+      .bind(11 * DAY)
       .run();
     // No fetch returns them, whether or not Cron reached them.
     assert.equal(await read(h, keys), null);
@@ -2263,7 +2381,7 @@ test('the counters equal what the rows hold after stores, replacements, eviction
       [
         'an expiry',
         async () => {
-          await used(h, 'K2', 8 * DAY);
+          await used(h, 'K2', 11 * DAY);
           await h.cron();
           assert.deepEqual(await read(h, ['K1', 'K2', 'K3', 'K4']), ['K3=x', 'K4=y']);
         },
@@ -3091,7 +3209,7 @@ test('a large blob is stored as an R2 multipart upload, and concurrent stores ke
     assert.equal(await count(h, 'uploads'), 0);
     assert.deepEqual(await objects(h), await named(h));
     // The large blob leaves with its entry.
-    await used(h, 'large', 8 * DAY);
+    await used(h, 'large', 11 * DAY);
     await sweep(h);
     assert.equal((await h.blob(name)).status, 404);
     assert.deepEqual(await objects(h), await named(h));
@@ -3424,7 +3542,14 @@ test('migration 0004 upgrades a populated version 1 database, keeps its policy a
       }),
     );
     assert.deepEqual(await rows(h, 'SELECT * FROM deployment'), [
-      { id: 1, enabled: 1, writes_enabled: 1, byte_limit: 6000000, entry_limit: 6000 },
+      {
+        id: 1,
+        enabled: 1,
+        writes_enabled: 1,
+        byte_limit: 6000000,
+        entry_limit: 6000,
+        near_limit_at: 0,
+      },
     ]);
     // The cache tables are new and empty.
     const tables = (

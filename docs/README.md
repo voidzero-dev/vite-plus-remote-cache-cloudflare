@@ -103,7 +103,7 @@ Start with Workers Free. The operator defaults to the `free` resource profile: a
 
 Check deployed CPU and usage for your workload. Workers Free currently allows [10 ms of CPU per invocation](https://developers.cloudflare.com/workers/platform/limits/); maximum payloads are not yet validated against that allowance. Local CPU measurements are diagnostic, not Cloudflare billing measurements. Lower payload limits or select Workers Paid if your workload exceeds Free limits.
 
-For a deployment on Workers Paid, explicitly select `--profile paid` when you need the larger cleanup batch of 256 per Cron run. This option does not upgrade the account or increase storage or retention. Select those independently with `--byte-limit` and `--retention-days`. Retention is how long an entry stays after its last use, 1–365 days. For example:
+For a deployment on Workers Paid, explicitly select `--profile paid` when you need the larger cleanup batch of 256 per Cron run. This option does not upgrade the account or increase storage or retention. Select those independently with `--byte-limit` and `--retention-days`. Retention is how long an entry stays after its last use at least, 1–365 days. An entry that nothing reads stays up to half a retention longer. For example:
 
 ```sh
 pnpm operator setup --name my-public-cache --namespace docs --repo owner/repository --origin https://cache.example.com --profile paid --retention-days 30 --byte-limit 30000000000
@@ -119,39 +119,39 @@ The opt-in trusts every pull request's job with the whole namespace. `vp run` st
 
 The switch picks an event. A push to any branch stores either way: it runs the workflow file of the pushed commit, and that job's token passes the policy. A Renovate or Dependabot branch whose workflow runs on `push` executes a new dependency's install script with a token that stores under any key. A repository that wants only reviewed code to store limits the storing job itself, with `on.push.branches` or a job `if`.
 
-Pull request entries count against the namespace's byte and entry limits. A full namespace drops its least recently used entries, by the time the server last recorded for each. It records a use at most once a day, so the order follows use from a day back: entries that default-branch runs read on earlier days stay, and entries nobody read since go first. Inside one day the order is the order of stores and recorded uses, and a pull request's entry stored an hour ago outranks a default-branch entry whose use was recorded yesterday morning.
+Pull request entries count against the namespace's byte and entry limits. A full namespace drops its least recently used entries, by the time the server last recorded for each. Near a limit it records a use at most once a day, so the order follows use from a day back: entries that default-branch runs read on earlier days stay, and entries nobody read since go first. Inside one day the order is the order of stores and recorded uses, and a pull request's entry stored an hour ago outranks a default-branch entry whose use was recorded yesterday morning.
 
 Fork PR workflows run in the base repository, so their tokens carry its repository and owner IDs; the server cannot tell them from same-repository PRs. The policy depends on GitHub not granting `id-token: write` to fork PR workflows. GitHub grants write permissions to them only when the repository enables **Send write tokens to workflows from pull requests**, a setting [GitHub offers for private repositories only](https://docs.github.com/en/repositories/managing-your-repositorys-settings-and-features/enabling-features-for-your-repository/managing-github-actions-settings-for-a-repository#enabling-workflows-for-forks-of-private-repositories). GitHub treats Dependabot PRs like fork PRs.
 
 ## Limits and authorization
 
-| Resource                            | Default maximum                |
-| ----------------------------------- | ------------------------------ |
-| Each key                            | 1 KiB                          |
-| Opaque value                        | 4 MiB                          |
-| Store metadata                      | 5 MiB                          |
-| Fetch request                       | 128 KiB                        |
-| Keys read by a fetch                | 64                             |
-| Values in a fetch response          | 8 MiB past the first key       |
-| Entries in a fetch response         | 128                            |
-| Blob                                | 64 MiB                         |
-| Blob name                           | 128 characters                 |
-| Entire store request                | 72 MiB                         |
-| Store request that reserves nothing | 64 KiB                         |
-| Reads without a token, per address  | 6,000 keys a minute            |
-| Multipart headers per part          | 8 KiB                          |
-| Multipart parts                     | 2                              |
-| R2 upload part                      | 5 MiB, sequential              |
-| Store request deadline              | 2 minutes                      |
-| Metadata / blob lookup deadline     | 15 seconds                     |
-| Upload lease                        | 15 minutes                     |
-| Entries per key                     | 8, at most 16                  |
-| Dropped-object/late-upload grace    | 10 minutes                     |
-| Object age limit                    | 30 days, or retention + 2 days |
-| Sharing a blob by name              | 28 days, or the retention      |
-| Store buffers per isolate           | 40 MiB, at most 32 stores      |
-| Concurrent reads per isolate        | 32                             |
-| Wait for a store/read slot          | 30 / 10 seconds                |
+| Resource                            | Default maximum                      |
+| ----------------------------------- | ------------------------------------ |
+| Each key                            | 1 KiB                                |
+| Opaque value                        | 4 MiB                                |
+| Store metadata                      | 5 MiB                                |
+| Fetch request                       | 128 KiB                              |
+| Keys read by a fetch                | 64                                   |
+| Values in a fetch response          | 8 MiB past the first key             |
+| Entries in a fetch response         | 128                                  |
+| Blob                                | 64 MiB                               |
+| Blob name                           | 128 characters                       |
+| Entire store request                | 72 MiB                               |
+| Store request that reserves nothing | 64 KiB                               |
+| Reads without a token, per address  | 6,000 keys a minute                  |
+| Multipart headers per part          | 8 KiB                                |
+| Multipart parts                     | 2                                    |
+| R2 upload part                      | 5 MiB, sequential                    |
+| Store request deadline              | 2 minutes                            |
+| Metadata / blob lookup deadline     | 15 seconds                           |
+| Upload lease                        | 15 minutes                           |
+| Entries per key                     | 8, at most 16                        |
+| Dropped-object/late-upload grace    | 10 minutes                           |
+| Object age limit                    | 30 days, or 1.5 × retention + 2 days |
+| Sharing a blob by name              | 28 days, or 1.5 × retention          |
+| Store buffers per isolate           | 40 MiB, at most 32 stores            |
+| Concurrent reads per isolate        | 32                                   |
+| Wait for a store/read slot          | 30 / 10 seconds                      |
 
 The `LIMITS` variable is a JSON object with optional keys `key`, `value`, `metadata`, `fetch`, `answer`, `blob`, `store`, `unreserved`, `headers`, and `deadlineMs`. `answer` is the bytes of values in a fetch response. `unreserved` is the longest store request that reserves no bytes. It can lower the tested ceilings. Envelope limits must accommodate their field limits and framing. Raising ceilings requires code changes and new memory, CPU, and account-limit measurements. A store longer than `unreserved` reserves its length in the namespace. Actual bytes replace that reservation at publication, and a failed upload stays charged until cleanup removes it.
 
@@ -161,7 +161,7 @@ GitHub authorization uses `jose`, `RS256`, the fixed issuer `https://token.actio
 
 Tokens are limited to 16 KiB. JWKS bodies are limited to 64 KiB, requests to five seconds, cached keys to ten minutes, and refresh attempts to one per 30 seconds per isolate, including failures. Requests that need keys while a refresh runs wait for it and share its result. Unknown key IDs cannot cause unlimited refreshes. Missing usable keys fail closed. A maintainer's policy change increments its version; publication checks that version, current scope/deployment state, token expiry, and lease inside the D1 transaction.
 
-Reads need no token, and a fetch of 64 keys that hold 8 entries each reads about 650 D1 rows, so about 7,800 such requests use D1 Free's 5 million rows read a day; past the allowance every query fails until the next day. The [read limit](#read-limit) holds one address to about 60,000 rows a minute with such fetches, which is an hour and a half for the day's allowance, and a reader with several addresses has that much for each. Workers Free also serves 100,000 requests a day for the whole account, and a `429` is one of them. So the limit doesn't keep a Free deployment available. It bounds one source address, which matters most on Workers Paid: reads are billed there and nothing else stops a reader, and one address at the limit reads at most 48,000 R2 objects a minute. To stay available under a flood of reads, serve the Worker from a custom domain behind a Cloudflare rate limiting rule, which applies before the Worker, or use Workers Paid. `setup --anonymous-reads` lowers the limit for one address. A read token goes through the checks of a store's token, without the visibility and event checks. A fetch that returns an entry counts as a use of it. The server records the use after the response, at most once a day per entry, and an entry expires its namespace's retention after its last use.
+Reads need no token, and a fetch of 64 keys that hold 8 entries each reads about 650 D1 rows, so about 7,800 such requests use D1 Free's 5 million rows read a day; past the allowance every query fails until the next day. The [read limit](#read-limit) holds one address to about 60,000 rows a minute with such fetches, which is an hour and a half for the day's allowance, and a reader with several addresses has that much for each. Workers Free also serves 100,000 requests a day for the whole account, and a `429` is one of them. So the limit doesn't keep a Free deployment available. It bounds one source address, which matters most on Workers Paid: reads are billed there and nothing else stops a reader, and one address at the limit reads at most 48,000 R2 objects a minute. To stay available under a flood of reads, serve the Worker from a custom domain behind a Cloudflare rate limiting rule, which applies before the Worker, or use Workers Paid. `setup --anonymous-reads` lowers the limit for one address. A read token goes through the checks of a store's token, without the visibility and event checks. A fetch that returns an entry counts as a use of it. The server records the use after the response when the recorded one is half a retention old, or a day old in a namespace near a limit. An entry expires a retention and a half after its recorded use, which is its namespace's retention after its last use at least.
 
 ## Operations
 
@@ -186,10 +186,11 @@ pnpm operator upgrade
 ### Limits and eviction
 
 - **The entry limit counts entries,** each key's several included. Version 1 counted keys.
-- **R2 deletes an object at its age limit,** 30 days after its creation or two days past a longer retention, whether or not runs still read its entry. The next run that asks for the entry misses and stores it again.
+- **R2 deletes an object at its age limit,** 30 days after its creation, or two days past a retention and a half where that is longer (a retention of 19 days or more), whether or not runs still read its entry. The next run that asks for the entry misses and stores it again.
 - **A full namespace drops entries to admit a store.** It drops its least recently used entries until the store fits. One store drops 25,936 at most: a store that needs more room than that gets `503 (capacity)`, and the next store goes on from there. Lowering a limit below current use drops entries at the next stores.
 - **A store request longer than 64 KiB reserves its length before it writes.** A namespace at its byte limit drops entries first to fit it. A shorter request reserves nothing: its bytes count once its entry exists, and the namespace then drops entries until it fits. R2 can hold 64 KiB more than the byte limit for each such store in flight. A failed one deletes its objects itself. The few it can't delete, after a lost answer from D1 or a Worker that stopped, stay until R2's age limit. `LIMITS.unreserved` lowers the 64 KiB.
-- **"Least recently used" goes by the recorded time,** which lags the last use by up to a day. A namespace whose limits hold more than a day of new entries never drops an entry that was read or stored within the day. Size `--entry-limit` and `--byte-limit` above what a day of stores adds.
+- **"Least recently used" goes by the recorded time,** which lags the last use by up to a day near a limit. A namespace whose limits hold more than a day of new entries never drops an entry that was read or stored within the day. Size `--entry-limit` and `--byte-limit` above what a day of stores adds.
+- **A namespace with room records a use every half retention,** 3.5 days by default, which is all that expiry needs: 2 D1 rows written per entry in use every 3.5 days. It records daily once it holds four fifths of its entry or byte limit, or once a store found the deployment at four fifths of one of its limits. A namespace that fills its last fifth within a day can drop an entry used up to half a retention after the one it should have dropped.
 - **The deployment has limits of its own,** by default the same 8 GB and 20,000 entries as one namespace. When the namespaces together reach one, the namespace that holds the most gives up entries, whichever namespace the store came from. A deployment of several namespaces at their defaults fills as a whole first. To bound each repository on its own, lower the namespaces' limits or raise the deployment's until the namespaces' limits add up to less.
 
 `status` reports policy, charged bytes, key counts, the numbers of entries, blobs, uploads in flight and objects waiting for deletion, and actual D1 storage. It warns at 400 MB. Set provider alerts at 80% of request, CPU, R2 operation/storage, and D1 read/write/storage allowances. Monitor cleanup delay and pending bytes, and pause writes before a backlog reaches the storage ceiling. Public requests and other services in the same account can exhaust allowances even when this cache's byte budget is respected.
@@ -198,11 +199,11 @@ Sampled structured logs include request ID, namespace, operation, the protocol v
 
 ### Cleanup and withdrawal
 
-Every five minutes Cron does three bounded jobs. It removes entries that have been gone for ten minutes: those no fetch returned for their namespace's retention, and those a purge withdrew. It deletes their value objects first and their records after. It removes uploads that failed or stopped more than ten minutes after their lease, aborting known multipart uploads. And it deletes the R2 objects of entries that a store dropped, of blobs that left or were replaced, and of removed uploads, once their ten-minute grace period has passed. A failed job is retried on the next run and doesn't stop the others.
+Every five minutes Cron does three bounded jobs. It removes entries that have been gone for ten minutes: those whose recorded use is a retention and a half old, and those a purge withdrew. It deletes their value objects first and their records after. It removes uploads that failed or stopped more than ten minutes after their lease, aborting known multipart uploads. And it deletes the R2 objects of entries that a store dropped, of blobs that left or were replaced, and of removed uploads, once their ten-minute grace period has passed. A failed job is retried on the next run and doesn't stop the others.
 
-An entry leaves in one of three ways: it goes unused for the retention, seven days by default; its key gets more than `entries_per_key` entries; or its namespace needs room for a store. Each is one D1 transaction that releases the entry's charge, queues its value object for deletion, and drops its blob when no other entry names it. Object names are never reused, so a late delete can't remove a newer object.
+An entry leaves in one of three ways: it goes unused for the retention, seven days by default and up to half a retention more; its key gets more than `entries_per_key` entries; or its namespace needs room for a store. Each is one D1 transaction that releases the entry's charge, queues its value object for deletion, and drops its blob when no other entry names it. Object names are never reused, so a late delete can't remove a newer object.
 
-R2 lifecycle rules delete every cache object at an age limit: 30 days after its creation, or two days past the namespace's retention where that is longer. Cron deletes the objects of entries that leave. The rule is the backstop for an object that no row names, which Cron never finds: after a D1 database is restored or recreated, after a row is edited by hand, or after a defect. It also takes objects that are still in use. A fetch that finds a value object gone drops the entry, and a download that finds a blob's object gone answers `404` and drops the blob's row. The client takes both as a miss and stores the result again, so an entry in constant use is stored once every 30 days. A store shares a blob by name until two days before R2 deletes its object.
+R2 lifecycle rules delete every cache object at an age limit: 30 days after its creation, or two days past a retention and a half where that is longer. Cron deletes the objects of entries that leave. The rule is the backstop for an object that no row names, which Cron never finds: after a D1 database is restored or recreated, after a row is edited by hand, or after a defect. It also takes objects that are still in use. A fetch that finds a value object gone drops the entry, and a download that finds a blob's object gone answers `404` and drops the blob's row. The client takes both as a miss and stores the result again, so an entry in constant use is stored once every 30 days. A store shares a blob by name until two days before R2 deletes its object.
 
 The operator writes one such rule per namespace, with prefix `v2_/<namespace>/`, on `setup`, `bind`, `upgrade` and a change of `--retention-days`. One more rule aborts unfinished multipart uploads after one day, which covers the crash window between multipart creation and recording its ID. One rule per namespace deletes the objects under `<namespace>/` after one day: those are objects of earlier versions, whose records migration `0004` removed.
 

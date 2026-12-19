@@ -300,7 +300,8 @@ export async function runSuite(options: Options): Promise<Report> {
     await body(await call('unknown', 'fetch', 404, { method: 'POST' }, null));
   });
   await check('anonymous reads preserve data and counters', async () => {
-    // A fetch records a use only of an entry unused for a day, so these reads write nothing.
+    // A fetch records a use only when the recorded one is half a retention old, or a seventh of
+    // this namespace's day near a limit, so these reads write nothing.
     const row = `SELECT seq, value_object, value_size, blob, used_at FROM entries
       WHERE scope_id = 'e2e' AND key = ${sqlBytes(fixture.key)}`;
     const before = await admin.sql(row);
@@ -761,7 +762,7 @@ export async function runSuite(options: Options): Promise<Report> {
         bytes(`expired-blob:${prefix}`),
       );
       const entry = `scope_id = 'e2e' AND key = ${sqlBytes(expired.key)}`;
-      // An entry unused for its namespace's retention is gone for a fetch. Its blob stays until
+      // An entry whose recorded use is a retention and a half old is gone for a fetch. Its blob stays until
       // Cron deletes the entry. Cron deletes an entry that has been gone for the grace period,
       // which a last use of 0 has.
       await admin.sql(`UPDATE entries SET used_at = 0 WHERE ${entry}`);

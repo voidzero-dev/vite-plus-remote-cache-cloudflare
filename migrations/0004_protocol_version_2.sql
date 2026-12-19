@@ -24,6 +24,10 @@ UPDATE scopes SET charged_bytes = 0, entry_count = 0;
 -- A purge sets `purged_at`. What the namespace stored up to that second is gone, whether or not
 -- cleanup removed its rows: an entry last used by then, and a blob stored by then.
 ALTER TABLE scopes ADD COLUMN purged_at INTEGER NOT NULL DEFAULT 0;
+-- The last time a store found the deployment within a fifth of one of its limits, to the hour.
+-- While the time is recent, a fetch records a use that is a day old. A namespace needs no such
+-- column: a fetch reads its row and sees how full it is.
+ALTER TABLE deployment ADD COLUMN near_limit_at INTEGER NOT NULL DEFAULT 0;
 
 -- Direct policy edits must invalidate uploads that captured the previous policy.
 CREATE TRIGGER changed_policy AFTER UPDATE OF endpoint, repository_id, repository_owner_id,

@@ -67,7 +67,7 @@ export async function seed(
   return { scope, key, value, blob, blobName: name, valueObject, blobObject };
 }
 
-// An entry whose last use is older than its namespace's retention is gone for a fetch. Cron
+// An entry whose recorded use is a retention and a half old is gone for a fetch. Cron
 // deletes it once it has been gone for the grace period, which a last use of 0 has: the next runs
 // delete its row with its value object, and its blob with the last entry that names it. A store in
 // flight loses its lease, and Cron removes it after the grace period.

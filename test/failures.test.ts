@@ -311,7 +311,7 @@ test('a miss reads no object, and a value that is resized or unreadable fails th
       // An expired entry is a miss, and reads no object either.
       failure = undefined;
       reads.length = 0;
-      await h.db.prepare('UPDATE entries SET used_at = unixepoch() - 8 * 86400').run();
+      await h.db.prepare('UPDATE entries SET used_at = unixepoch() - 11 * 86400').run();
       await assert.rejects(fetched(first, second), { status: 404, code: 'miss' });
       assert.deepEqual(reads, []);
     } finally {
@@ -633,16 +633,20 @@ test('a store shares a blob by name until two days before R2 deletes its object'
     assert.equal((await h.store(bytes('B'), bytes('value'), archive)).status, 200);
     assert.equal(await share(), 200);
 
-    // A longer retention keeps the objects two days past it, and shares a blob for the retention.
+    // A retention of 40 days keeps an entry for 60 days after its recorded use. The namespace's
+    // objects stay two days past that, and a blob is shared for the 60 days.
     await h.db
       .prepare("UPDATE scopes SET retention_seconds = ? WHERE scope_id = 'test'")
       .bind(40 * day)
       .run();
-    assert.equal(objectAge(40 * day), 42 * day);
-    await aged(40, -60);
+    assert.equal(objectAge(40 * day), 62 * day);
+    await aged(60, -60);
     assert.equal(await share(), 200);
-    await aged(40, 60);
+    await aged(60, 60);
     assert.equal(await share(), 404);
+    // Up to a retention of 18 days, entries exist for 27 days at most and the 30 days hold.
+    assert.equal(objectAge(18 * day), 30 * day);
+    assert.equal(objectAge(19 * day), 30.5 * day);
   } finally {
     await h.close();
   }
@@ -828,7 +832,7 @@ test('a failed R2 delete keeps the garbage rows, and the next run deletes their 
   }
 });
 
-test('cleanup leaves objects inside their grace period, an upload until 600 seconds after its lease, and an entry until 600 seconds after its retention', async () => {
+test('cleanup leaves objects inside their grace period, an upload until 600 seconds after its lease, and an entry until 600 seconds after it ended', async () => {
   const h = await harness();
   try {
     await h.db.prepare("UPDATE scopes SET entries_per_key = 1 WHERE scope_id = 'test'").run();
@@ -867,17 +871,18 @@ test('cleanup leaves objects inside their grace period, an upload until 600 seco
     assert.equal(await state(h), 'entries=1 blobs=0 uploads=0 garbage=0 charged=3');
     assert.equal(await h.bucket.head(upload.value_object), null);
 
-    // An entry stays while it is live, and for 600 seconds after its last use is a retention old:
-    // a fetch that selected it just before can still read its value.
+    // An entry is live for a retention and a half after its recorded use, 10 and a half days. It
+    // stays for 600 seconds more: a fetch that selected it just before can still read its value.
     const [value] = await objects(h);
-    for (const age of ['7 * 86400 - 30', '7 * 86400', '7 * 86400 + 570']) {
+    const kept = '(7 * 86400 + 7 * 43200)';
+    for (const age of [`${kept} - 30`, kept, `${kept} + 570`]) {
       await h.db.prepare(`UPDATE entries SET used_at = unixepoch() - (${age})`).run();
       await h.cron();
       assert.equal(await state(h), 'entries=1 blobs=0 uploads=0 garbage=0 charged=3', age);
       assert.ok(await h.bucket.head(value!), age);
     }
     // Then the run deletes the value object and the row, and queues nothing.
-    await h.db.prepare('UPDATE entries SET used_at = unixepoch() - (7 * 86400 + 600)').run();
+    await h.db.prepare(`UPDATE entries SET used_at = unixepoch() - (${kept} + 600)`).run();
     await h.cron();
     assert.equal(await state(h), 'entries=0 blobs=0 uploads=0 garbage=0 charged=0');
     assert.deepEqual(await objects(h), []);
@@ -1043,9 +1048,10 @@ test('a Cron run shares its batch among the namespaces that have entries to remo
   const h = await harness();
   try {
     const env = { ...(await h.mf.getBindings<Env>()), GC_BATCH_SIZE: '16' };
-    // Entries last used 8 days ago, a day past the retention: 40 in one namespace, 5 in another.
-    await fill(h, 'test', 'gone', 40, 1, null, 8 * 86400);
-    await fill(h, 'other', 'gone', 5, 1, null, 8 * 86400);
+    // Entries last used 11 days ago, past the 10 and a half days they exist: 40 in one namespace,
+    // 5 in another.
+    await fill(h, 'test', 'gone', 40, 1, null, 11 * 86400);
+    await fill(h, 'other', 'gone', 5, 1, null, 11 * 86400);
     const left = async () => {
       const { results } = await h.db
         .prepare('SELECT scope_id, count(*) AS entries FROM entries GROUP BY scope_id')
@@ -1143,7 +1149,7 @@ test('a failure in one cleanup step does not stop the other two', async () => {
       ],
     ] as const) {
       // An expired entry, an abandoned upload, and an object past its grace period.
-      await addEntry(h, 'test', 'expired', 1, 8 * 86400);
+      await addEntry(h, 'test', 'expired', 1, 11 * 86400);
       expired = await objectOf(h, bytes('expired'));
       const upload = await reserve(h.db, await getScope(h.db, 'test'), writer(), 100);
       await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
@@ -1244,7 +1250,7 @@ test('a cleanup run logs what it removed and the D1 rows it read and wrote', asy
   try {
     const original = await h.mf.getBindings<Env>();
     // An expired entry, an abandoned upload, and an object past its grace period.
-    await addEntry(h, 'test', 'expired', 1, 8 * 86400);
+    await addEntry(h, 'test', 'expired', 1, 11 * 86400);
     await reserve(h.db, await getScope(h.db, 'test'), writer(), 100);
     await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
     await h.db.prepare("INSERT INTO garbage (delete_after, object) VALUES (0, 'due')").run();
@@ -1341,7 +1347,7 @@ test('a cleanup run expires and removes at most GC_BATCH_SIZE rows, and deletes 
     const original = await h.mf.getBindings<Env>();
     const scope = await getScope(h.db, 'test');
     // 5 expired entries and 5 abandoned uploads, and an entry in use that stays.
-    for (let i = 0; i < 5; i++) await addEntry(h, 'test', `expired-${i}`, 1, 8 * 86400);
+    for (let i = 0; i < 5; i++) await addEntry(h, 'test', `expired-${i}`, 1, 11 * 86400);
     await addEntry(h, 'test', 'used', 1);
     for (let i = 0; i < 5; i++) await reserve(h.db, scope, writer(), 100);
     await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
@@ -2026,6 +2032,36 @@ test('a store succeeds when dropping entries after its publication fails, and th
 
     await addEntry(h, 'test', 'fourth', 1);
     assert.deepEqual(await keysOf(h), ['fourth', 'third']);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a store succeeds when recording that the deployment is near a limit fails, and the next store records it', async () => {
+  const h = await harness();
+  try {
+    // The store makes it 4 entries of the deployment's 5: within a fifth of the limit.
+    await h.db.prepare('UPDATE deployment SET entry_limit = 5').run();
+    for (const key of ['a', 'b', 'c']) await addEntry(h, 'test', key, 1);
+    const nearAt = async () =>
+      (await h.db.prepare('SELECT near_limit_at AS at FROM deployment').first<{ at: number }>())!
+        .at;
+    const add = async (db: D1Database, key: string) =>
+      publish(db, unreserved(await getScope(h.db, 'test'), writer()), {
+        key: bytes(key),
+        valueSize: 1,
+        blob: null,
+        blobSize: null,
+      });
+    await add(
+      failingStatements(h.db, (sql) => sql.startsWith('UPDATE deployment')),
+      'd',
+    );
+    assert.deepEqual(await keysOf(h), ['a', 'b', 'c', 'd']);
+    assert.equal(await nearAt(), 0);
+    await add(h.db, 'e');
+    assert.deepEqual(await keysOf(h), ['a', 'b', 'c', 'd', 'e']);
+    assert.ok((await nearAt()) > 0);
   } finally {
     await h.close();
   }
