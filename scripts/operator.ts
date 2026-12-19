@@ -55,6 +55,8 @@ export type Config = {
     migrations_dir: string;
   }[];
   r2_buckets: { binding: string; bucket_name: string }[];
+  // The `READS` limit on reads without a token of the repository. Absent: no limit.
+  ratelimits?: { name: string; namespace_id: string; simple: { limit: number; period: 10 | 60 } }[];
   vars: Record<string, string>;
 };
 
@@ -82,6 +84,24 @@ function entriesPerKey(value: string | undefined): number | null {
   const number = positive(value, 1);
   if (number > 16) throw new Error('A namespace keeps at most 16 entries per key');
   return number;
+}
+// What `--anonymous-reads` asks for: a number of keys a minute, `null` for no limit, or
+// `undefined` to keep the template's.
+function anonymousReads(value: string | undefined): number | null | undefined {
+  if (value === undefined || value === '') return undefined;
+  if (value === 'off') return null;
+  const number = Number(value);
+  if (!/^[1-9][0-9]*$/.test(value) || number > 1_000_000)
+    throw new Error('Use off or a number of keys a minute, at most 1000000');
+  return number;
+}
+// A rate limit's namespace is an integer of the account's choosing, and limits that share one
+// share their counts. Each deployment gets its own, from its name.
+function limitNamespace(name: string): string {
+  let hash = 0x811c9dc5;
+  for (const byte of new TextEncoder().encode(name))
+    hash = Math.imul(hash ^ byte, 0x01000193) >>> 0;
+  return String((hash % 2_000_000_000) + 1);
 }
 function toggle(value: string | undefined): number | null {
   if (value === undefined) return null;
@@ -246,6 +266,7 @@ export async function runOperator(
       enabled: { type: 'string' },
       writes: { type: 'string' },
       'pull-requests': { type: 'string' },
+      'anonymous-reads': { type: 'string' },
       confirm: { type: 'string' },
       help: { type: 'boolean' },
     },
@@ -272,6 +293,9 @@ export async function runOperator(
   toggle(values.enabled);
   toggle(values.writes);
   toggle(values['pull-requests']);
+  const reads = anonymousReads(values['anonymous-reads']);
+  if (reads !== undefined && command !== 'setup')
+    throw new Error('--anonymous-reads belongs to setup: the limit is part of the deployment');
   if (command === 'setup') {
     const name = identifier(values.name);
     if (name.length < 3 || name.endsWith('-'))
@@ -336,6 +360,20 @@ export async function runOperator(
     config.workers_dev = origin.hostname.endsWith('.workers.dev');
     if (!config.workers_dev) config.routes = [{ pattern: origin.hostname, custom_domain: true }];
     config.vars['GC_BATCH_SIZE'] = profile === 'free' ? '16' : '256';
+    // The limit on reads without a token of the repository. The template holds the default.
+    const limit =
+      reads === undefined
+        ? config.ratelimits?.find((entry) => entry.name === 'READS')?.simple.limit
+        : reads;
+    if (limit) {
+      config.ratelimits = [
+        { name: 'READS', namespace_id: limitNamespace(name), simple: { limit, period: 60 } },
+      ];
+      config.vars['CACHE_ANONYMOUS_READS'] = String(limit);
+    } else {
+      delete config.ratelimits;
+      config.vars['CACHE_ANONYMOUS_READS'] = 'off';
+    }
     await io.writeConfig(config);
     await io.cf(migrateCommand(config));
     // Repeated setup only creates a missing policy; it never re-enables a withdrawn scope.

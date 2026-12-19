@@ -171,7 +171,7 @@ async function deploy(settings: Settings): Promise<Deployment> {
         if (
           existing.some(
             (scope) =>
-              !['e2e', 'other', 'manual'].includes(String(scope['scope_id'])) ||
+              !['e2e', 'other', 'manual', 'limited'].includes(String(scope['scope_id'])) ||
               scope['repository_id'] !== settings.repositoryId ||
               scope['endpoint'] !== `${settings.origin}/projects/${String(scope['scope_id'])}`,
           )
@@ -179,7 +179,8 @@ async function deploy(settings: Settings): Promise<Deployment> {
           throw new Error(
             'CI resources must contain only this repository’s verification namespaces',
           );
-        for (const scope of ['other', 'manual'])
+        // `limited` holds no data: it takes the flood of the check of the read limit.
+        for (const scope of ['other', 'manual', 'limited'])
           await query(
             io,
             config,
@@ -234,6 +235,8 @@ async function verify(settings: Settings): Promise<void> {
   const config = await operatorIO.readConfig();
   checkConfig(config, settings);
   const admin = cloudflareAdmin(config);
+  // The limit that setup wrote for the deployed Worker. A deployment without one has no check.
+  const limit = config.ratelimits?.find((entry) => entry.name === 'READS')?.simple.limit;
   let report: Report | undefined;
   await mkdir(resultsDir, { recursive: true });
   try {
@@ -249,6 +252,7 @@ async function verify(settings: Settings): Promise<void> {
         : {}),
       full: false,
       cron: false,
+      ...(limit === undefined ? {} : { readLimit: limit }),
       async record(value) {
         report = value;
         await writeFile(new URL('report.json', resultsDir), JSON.stringify(report, null, 2) + '\n');

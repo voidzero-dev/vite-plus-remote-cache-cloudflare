@@ -36,6 +36,14 @@ A key keeps several entries. A store adds an entry for its key; concurrent store
 
 Keys are opaque. `vp run` ends each key in the branch of the run that wrote it, and a run reads the keys of its own branch, its base and the default branch. The server knows none of this.
 
+### Read limit
+
+Reads (`fetch` and `blob`) need no token. A read without one is counted under its namespace and source address: a fetch as the keys it names, a blob download as 1. Past 6,000 keys a minute the address gets `429` with `Retry-After: 60` until the minute ends, and a client takes that as a miss.
+
+A read that carries `Authorization: Bearer <token>` with a GitHub OIDC token of the namespace's repository is not counted. The token's audience must be the namespace's endpoint, as for a store, and its repository and owner IDs the namespace's. The write policy doesn't apply, so a run of any event reads outside the limit. A token that fails a check never refuses a read: the read is counted like one without a token. Pull requests from forks get no token from GitHub, and developers' machines have none, so their reads are counted.
+
+The count comes from the Workers [rate limiting binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/) `READS`. Cloudflare counts in each of its locations and approximately, so the limit slows a reader down and is no exact quota. An IPv6 address counts as its /64 network. `setup --anonymous-reads` sets another number, and `off` deploys without the limit.
+
 ### Blobs
 
 A blob has a name that its store chooses: 1 to 128 characters from `A-Z`, `a-z`, `0-9`, `.`, `_` and `-`, starting with a letter or digit. `vp run` names an archive `sha256-` and the hex SHA-256 of its bytes. The server neither computes nor checks a name. The client compares each download with the hash its result records.
@@ -51,7 +59,7 @@ A blob is stored and charged once, however many entries name it, and it goes wit
 
 HTTP status codes follow the [local RFC](../rfcs/0001-remote-cache.md#4-http-api-mapping). A fetch returns `404` when none of its keys holds a live entry. An unavailable blob also returns `404`, including when its R2 object is missing, and so does a store that names a blob the namespace doesn't hold. These responses use plain text. An entry whose value R2 no longer holds is left out of the answer, like an expired one, and the server removes its record after the response. A value of another size, or a read that fails, is a storage failure and returns `503` for the whole fetch.
 
-Errors have `Content-Type: text/plain; charset=utf-8`, except the `400` for a version 1 client. Codes are `400` for invalid input, `401` for invalid/missing/expired tokens, `403` for a signed token that fails write policy, `404` for absent data or unavailable namespaces/routes, `411` for a store without `Content-Length`, `413` for size limits, `500` for an incomplete operation, and `503` for unavailable authorization/storage, failed publication guards, a namespace whose uploads in flight leave no room, or concurrency admission after a wait for a slot. `503` includes `Retry-After: 60`. A `503` body names its cause in parentheses, such as `Service unavailable (concurrency_limit)`.
+Errors have `Content-Type: text/plain; charset=utf-8`, except the `400` for a version 1 client. Codes are `400` for invalid input, `401` for invalid/missing/expired tokens, `403` for a signed token that fails write policy, `404` for absent data or unavailable namespaces/routes, `411` for a store without `Content-Length`, `413` for size limits, `429` for an address past the [read limit](#read-limit), `500` for an incomplete operation, and `503` for unavailable authorization/storage, failed publication guards, a namespace whose uploads in flight leave no room, or concurrency admission after a wait for a slot. `503` and `429` include `Retry-After: 60`. A `503` body names its cause in parentheses, such as `Service unavailable (concurrency_limit)`.
 
 All responses disable caching. No CDN cache, R2 public URL, presigned URL, administrative HTTP route, or authentication redirect is exposed. The request host is never used as the JWT audience.
 
@@ -117,37 +125,41 @@ Fork PR workflows run in the base repository, so their tokens carry its reposito
 
 ## Limits and authorization
 
-| Resource                            | Default maximum          |
-| ----------------------------------- | ------------------------ |
-| Each key                            | 1 KiB                    |
-| Opaque value                        | 4 MiB                    |
-| Store metadata                      | 5 MiB                    |
-| Fetch request                       | 128 KiB                  |
-| Keys read by a fetch                | 64                       |
-| Values in a fetch response          | 8 MiB past the first key |
-| Entries in a fetch response         | 128                      |
-| Blob                                | 64 MiB                   |
-| Blob name                           | 128 characters           |
-| Entire store request                | 72 MiB                   |
-| Store request that reserves nothing | 64 KiB                   |
-| Multipart headers per part          | 8 KiB                    |
-| Multipart parts                     | 2                        |
-| R2 upload part                      | 5 MiB, sequential        |
-| Store request deadline              | 2 minutes                |
-| Metadata / blob lookup deadline     | 15 seconds               |
-| Upload lease                        | 15 minutes               |
-| Entries per key                     | 8, at most 16            |
-| Dropped-object/late-upload grace    | 10 minutes               |
-| Concurrent stores/reads per isolate | 2 / 32                   |
-| Wait for a store/read slot          | 30 / 10 seconds          |
+| Resource                            | Default maximum           |
+| ----------------------------------- | ------------------------- |
+| Each key                            | 1 KiB                     |
+| Opaque value                        | 4 MiB                     |
+| Store metadata                      | 5 MiB                     |
+| Fetch request                       | 128 KiB                   |
+| Keys read by a fetch                | 64                        |
+| Values in a fetch response          | 8 MiB past the first key  |
+| Entries in a fetch response         | 128                       |
+| Blob                                | 64 MiB                    |
+| Blob name                           | 128 characters            |
+| Entire store request                | 72 MiB                    |
+| Store request that reserves nothing | 64 KiB                    |
+| Reads without a token, per address  | 6,000 keys a minute       |
+| Multipart headers per part          | 8 KiB                     |
+| Multipart parts                     | 2                         |
+| R2 upload part                      | 5 MiB, sequential         |
+| Store request deadline              | 2 minutes                 |
+| Metadata / blob lookup deadline     | 15 seconds                |
+| Upload lease                        | 15 minutes                |
+| Entries per key                     | 8, at most 16             |
+| Dropped-object/late-upload grace    | 10 minutes                |
+| Store buffers per isolate           | 40 MiB, at most 32 stores |
+| Concurrent reads per isolate        | 32                        |
+| Wait for a store/read slot          | 30 / 10 seconds           |
 
-The `LIMITS` variable is a JSON object with optional keys `key`, `value`, `metadata`, `fetch`, `answer`, `blob`, `store`, `unreserved`, `headers`, and `deadlineMs`. `answer` is the bytes of values in a fetch response. `unreserved` is the longest store request that reserves no bytes. It can lower the tested ceilings. Envelope limits must accommodate their field limits and framing. Raising ceilings requires code changes and new memory, CPU, and account-limit measurements. An HTTP request without `Content-Length` reserves the full store limit. Actual bytes replace that reservation only at publication; a failed upload stays charged until cleanup removes it.
+The `LIMITS` variable is a JSON object with optional keys `key`, `value`, `metadata`, `fetch`, `answer`, `blob`, `store`, `unreserved`, `headers`, and `deadlineMs`. `answer` is the bytes of values in a fetch response. `unreserved` is the longest store request that reserves no bytes. It can lower the tested ceilings. Envelope limits must accommodate their field limits and framing. Raising ceilings requires code changes and new memory, CPU, and account-limit measurements. A store longer than `unreserved` reserves its length in the namespace. Actual bytes replace that reservation at publication, and a failed upload stays charged until cleanup removes it.
+
+An isolate admits stores by the bytes they can buffer, which it knows from `Content-Length`: 128 KiB for the request, the metadata part, a copy of the value, and one 5 MiB blob part, or two for a longer blob. The stores of an isolate share 40 MiB, and at most 32 run at once. Two stores at every limit fit (19.1 MiB each), or 12 stores of 1 MiB, or 32 of 64 KiB. A store without room waits behind the stores that came before it, for up to 30 seconds, and then gets `503 (concurrency_limit)`. Reads are admitted by count, 32 at once, with a wait of up to 10 seconds.
 
 GitHub authorization uses `jose`, `RS256`, the fixed issuer `https://token.actions.githubusercontent.com`, and its fixed HTTPS JWKS endpoint. The server checks exact string types for audience, repository/owner IDs, visibility, `ref`, ref type, and event. It requires integer `exp`, `nbf`, and `iat`, permits 30 seconds of skew for not-before/issued-at checks, accepts at most a 15-minute token lifetime, and never publishes after expiry. Token headers cannot supply signing-key URLs or embedded keys.
 
 Tokens are limited to 16 KiB. JWKS bodies are limited to 64 KiB, requests to five seconds, cached keys to ten minutes, and refresh attempts to one per 30 seconds per isolate, including failures. Requests that need keys while a refresh runs wait for it and share its result. Unknown key IDs cannot cause unlimited refreshes. Missing usable keys fail closed. A maintainer's policy change increments its version; publication checks that version, current scope/deployment state, token expiry, and lease inside the D1 transaction.
 
-The Worker limits no request rate. Reads need no token, and a fetch of 64 keys that hold 8 entries each reads about 1,700 D1 rows, so about 3,000 such requests use D1 Free's 5 million rows read a day; past the allowance every query fails until the next day. An operator who needs a bound puts the Workers rate limiting binding in front of the routes, or a rate limiting rule on a custom domain. A fetch that returns an entry counts as a use of it. The server records the use after the response, at most once a day per entry, and an entry expires its namespace's retention after its last use.
+Reads need no token, and a fetch of 64 keys that hold 8 entries each reads about 1,700 D1 rows, so about 3,000 such requests use D1 Free's 5 million rows read a day; past the allowance every query fails until the next day. The [read limit](#read-limit) holds one address to about 160,000 rows a minute with such fetches, which is half an hour for the day's allowance, and a reader with several addresses has that much for each. An operator who needs a tighter bound lowers the limit with `setup --anonymous-reads`, or adds a rate limiting rule on a custom domain. A read token goes through the checks of a store's token, without the visibility and event checks. A fetch that returns an entry counts as a use of it. The server records the use after the response, at most once a day per entry, and an entry expires its namespace's retention after its last use.
 
 ## Operations
 
@@ -179,7 +191,7 @@ pnpm operator upgrade
 
 `status` reports policy, charged bytes, key counts, the numbers of entries, blobs, uploads in flight and objects waiting for deletion, and actual D1 storage. It warns at 400 MB. Set provider alerts at 80% of request, CPU, R2 operation/storage, and D1 read/write/storage allowances. Monitor cleanup delay and pending bytes, and pause writes before a backlog reaches the storage ceiling. Public requests and other services in the same account can exhaust allowances even when this cache's byte budget is respected.
 
-Sampled structured logs include request ID, namespace, operation, the protocol version the client stated, hit/miss/error outcome, HTTP status, request/response sizes, duration, D1 rows read and written (`d1_rows_read`, `d1_rows_written`), query latency and storage, and R2 operation attempts. Each Cron run logs a summary with the same two counts. Watch them against D1's daily allowance. Verified writes add signed repository ID, workflow ref, run ID/attempt, commit SHA, event name, ref, and a pull request's head branch. They exclude tokens, keys, values, blobs, and database errors. `LOG_SAMPLE_RATE` defaults to `0.1` and applies to failures too. Provider transfer metrics account for disconnected downloads; logged response size describes the selected response. A server hit is distinct from a client-validated cache hit.
+Sampled structured logs include request ID, namespace, operation, the protocol version the client stated, hit/miss/error outcome, HTTP status, request/response sizes, duration, D1 rows read and written (`d1_rows_read`, `d1_rows_written`), query latency and storage, and R2 operation attempts. Each Cron run logs a summary with the same two counts. Watch them against D1's daily allowance. With the read limit deployed, a read's log adds `reader`: `token` for a read with a token of the repository, `anonymous` for a counted one. A read past the limit logs the outcome `read_limit`. Verified writes add signed repository ID, workflow ref, run ID/attempt, commit SHA, event name, ref, and a pull request's head branch. They exclude tokens, keys, values, blobs, and database errors. `LOG_SAMPLE_RATE` defaults to `0.1` and applies to failures too. Provider transfer metrics account for disconnected downloads; logged response size describes the selected response. A server hit is distinct from a client-validated cache hit.
 
 ### Cleanup and withdrawal
 

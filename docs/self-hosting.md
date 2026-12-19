@@ -14,11 +14,12 @@ The button copies this package into a new GitHub repository in your account and 
 2. Click the button and connect your GitHub and Cloudflare accounts. Choose a name for the new source repository, Worker, D1 database, and R2 bucket. Use dedicated storage. The storage names can differ from the Worker name.
 3. Set the following variables in the setup form. They are public deployment settings, not secrets.
 
-   | Variable           | Value                                                                  |
-   | ------------------ | ---------------------------------------------------------------------- |
-   | `CACHE_REPOSITORY` | Your public GitHub repository, for example `acme/web-app`              |
-   | `CACHE_NAMESPACE`  | Endpoint namespace; defaults to `cache`                                |
-   | `CACHE_PROFILE`    | Keep `free`; choose `paid` only when you want the larger cleanup batch |
+   | Variable                | Value                                                                                                |
+   | ----------------------- | ---------------------------------------------------------------------------------------------------- |
+   | `CACHE_REPOSITORY`      | Your public GitHub repository, for example `acme/web-app`                                            |
+   | `CACHE_NAMESPACE`       | Endpoint namespace; defaults to `cache`                                                              |
+   | `CACHE_PROFILE`         | Keep `free`; choose `paid` only when you want the larger cleanup batch                               |
+   | `CACHE_ANONYMOUS_READS` | Keys a minute that one address may read without a token; defaults to `6000`, `off` removes the limit |
 
 4. Use `pnpm build` as the build command and `pnpm deploy` as the deploy command. The copied package includes its own dependency versions and lockfile. Use the Node.js version in `.node-version` and the pinned pnpm version. Supported Node.js versions are `^22.18.0 || ^24.11.0 || >=26.0.0`. The root directory in this new repository is `/`.
 5. Check the selected build API token's permissions. Deployment needs Workers, D1, and Workers R2 Storage write access. Cloudflare manages the build token, but its [documented default permissions](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/#api-token) do not include D1. Add D1 Edit / Write to that token under **My Profile → API Tokens**, or select a token with these permissions under **Worker → Settings → Build**. Keep the token in Cloudflare; do not add it as a Worker variable or commit it.
@@ -126,6 +127,19 @@ Omitting `--profile` selects `free`, with a cleanup batch of 16 per run. Default
 ```text
 --retention-days 30 --byte-limit 30000000000 --entry-limit 50000
 ```
+
+### Limit reads without a token
+
+Anyone can read a namespace, and every read uses D1 rows. Setup deploys a limit on reads that carry no GitHub token of your repository: 6,000 keys a minute for each source address and namespace. A fetch counts as the keys it names and a blob download as 1. Past the limit the address gets `429` for the rest of the minute, and `vp run` runs the task as after a miss. Reads with a token of your repository are not counted, whatever event started the run.
+
+Choose another number, or no limit, with one more setup flag:
+
+```text
+--anonymous-reads 2000
+--anonymous-reads off
+```
+
+Repeat the flag whenever you rerun setup: without it, setup deploys the default again. Developers who share one office or VPN address share one count. Cloudflare counts in each of its locations and approximately, so treat the number as a brake on one reader, and watch `d1_rows_read` in the request logs for the real use.
 
 ### Select Paid when needed
 
@@ -250,6 +264,7 @@ Fork PR runs carry your repository's IDs, so the server cannot tell them from sa
 | Cloudflare API returns `403`              | Token permissions, account scope, and R2 activation                                                                                                                                                                                            |
 | Namespace requests return `404`           | Exact endpoint, namespace, and scope/deployment switches; fetch misses are also `404`                                                                                                                                                          |
 | Requests return `400` with a JSON `error` | The client speaks an older protocol version: upgrade Vite+                                                                                                                                                                                     |
+| A read returns `429`                      | The address read more than its keys a minute without a token: wait a minute or raise `--anonymous-reads`; a client that sends the job's GitHub token on reads is not counted                                                                   |
 | `/store` returns `401`                    | Missing, invalid, or expired GitHub OIDC token                                                                                                                                                                                                 |
 | `/store` returns `403`                    | Token audience, repository/owner IDs, `push` event to a branch or PR opt-in, and write switch                                                                                                                                                  |
 | `/store` returns `411`                    | The request has no `Content-Length`; `vp run` sends one, so check proxies and other clients                                                                                                                                                    |

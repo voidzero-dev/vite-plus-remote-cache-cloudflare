@@ -13,6 +13,21 @@ export const decodeResponse = async (response: Pick<Response, 'arrayBuffer'>) =>
 
 // The header every request of a version 2 client carries.
 export const protocol = { 'VP-Remote-Cache-Protocol': '2' };
+// The headers of a version 2 request from `address`, with `token` if it carries one. Cloudflare
+// states a request's address in `CF-Connecting-IP`. Miniflare passes the header on as sent, and
+// states `127.0.0.1` for a request without it.
+export const from = (address: string, token?: string): Record<string, string> => ({
+  ...protocol,
+  'CF-Connecting-IP': address,
+  ...(token === undefined ? {} : { Authorization: `Bearer ${token}` }),
+});
+// The limit on reads counts within a wall-clock minute, and Miniflare starts each count again when
+// the minute ends. A test whose counts must hold for `seconds` waits for the next minute when this
+// one ends sooner.
+export async function sameMinute(seconds = 5): Promise<void> {
+  const left = 60_000 - (Date.now() % 60_000);
+  if (left < seconds * 1000) await new Promise((resolve) => setTimeout(resolve, left + 100));
+}
 // The name the client gives an archive: `sha256-` and the hex SHA-256 of its bytes.
 export async function blobName(data: Uint8Array): Promise<string> {
   const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', data.slice()));
@@ -55,10 +70,17 @@ export async function harness(
     deploymentId?: string;
     namespaces?: string[];
     initializeDatabase?: boolean;
+    // The limit on reads without a token of the repository, in keys a minute: the Worker gets the
+    // `READS` binding. Without it the Worker has none, as a deployment that limits no read.
+    readLimit?: number;
+    // Log every request, for `logged`.
+    log?: boolean;
   } = {},
 ) {
   const pair = await generateKeyPair('RS256', { extractable: true });
   const jwk = { ...(await exportJWK(pair.publicKey)), kid: 'test-key', alg: 'RS256', use: 'sig' };
+  // The request log's lines, by request.
+  const lines = new Map<string, Record<string, unknown>>();
   const { bundles } = await build({
     entry: [fileURLToPath(new URL('../src/index.ts', import.meta.url))],
     config: false,
@@ -81,18 +103,40 @@ export async function harness(
       unsafeDevRegistryPath: '',
       unsafeRegisterWorker: false,
       ...(options.inspector ? { inspectorPort: 0 } : {}),
+      ...(options.log
+        ? {
+            handleStructuredLogs({ message }: { message: string }) {
+              // The Worker's other lines, a warning for one, name no request.
+              let line: unknown;
+              try {
+                line = JSON.parse(message);
+              } catch {
+                return;
+              }
+              const id = (line as { request_id?: unknown } | null)?.request_id;
+              if (typeof id === 'string') lines.set(id, line as Record<string, unknown>);
+            },
+          }
+        : {}),
       modules: true,
       script: worker.code,
       compatibilityDate: '2026-09-11',
       compatibilityFlags: ['nodejs_compat'],
       d1Databases: ['INDEX'],
       r2Buckets: ['ARTIFACTS'],
+      ...(options.readLimit === undefined
+        ? {}
+        : {
+            ratelimits: {
+              READS: { namespace_id: '1001', simple: { limit: options.readLimit, period: 60 } },
+            },
+          }),
       bindings: {
         DEPLOYMENT_ID: options.deploymentId ?? 'local',
         NAMESPACES: JSON.stringify(options.namespaces ?? ['test', 'other']),
         LIMITS: JSON.stringify(options.limits ?? {}),
         GC_BATCH_SIZE: '16',
-        LOG_SAMPLE_RATE: '0',
+        LOG_SAMPLE_RATE: options.log ? '1' : '0',
       },
       outboundService: async (request) => {
         if (request.url !== JWKS_URL) throw new Error('Unexpected outbound request');
@@ -235,16 +279,27 @@ export async function harness(
     const cron = async () => {
       await (await mf.getWorker()).scheduled();
     };
+    // The request log's line for a response. The line reaches the harness after the response.
+    async function logged(response: {
+      headers: { get(name: string): string | null };
+    }): Promise<Record<string, unknown>> {
+      const id = response.headers.get('X-Request-Id') ?? '';
+      await eventually(async () => lines.has(id), `the log line of request ${id}`);
+      return lines.get(id)!;
+    }
     return {
       mf,
       db,
       bucket,
       migrate,
       token,
+      // The keys that verify the tokens `token` signs, as GitHub publishes its own.
+      jwks: { keys: [jwk] },
       store,
       fetch,
       blob,
       cron,
+      logged,
       jwksRequests: () => jwksRequests,
       close: () => mf.dispose(),
     };

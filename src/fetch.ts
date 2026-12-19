@@ -45,6 +45,8 @@ export async function fetchEntries(
   limits: Limits,
   deadline: Deadline,
   stats: Observations,
+  // Admits the fetch as a read of this many keys, or throws. It runs before any row is read.
+  admit: (keys: number) => Promise<void> = async () => {},
 ): Promise<Response> {
   if (parameters(request.headers.get('Content-Type') ?? '').type !== 'application/cbor')
     badRequest();
@@ -52,6 +54,7 @@ export async function fetchEntries(
   const body = await readBody(request.body, limits.fetch, deadline);
   stats.request_bytes = body.length;
   const { keys } = decodeFetch(body, limits);
+  await admit(keys.length);
   const rows = await deadline.run(selectEntries(env.INDEX, scope, keys, stats));
   let results = answered(keys, rows, limits.answer);
   let entries = results.flatMap((result) => result.entries);

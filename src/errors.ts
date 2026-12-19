@@ -40,6 +40,7 @@ export function errorResponse(error: unknown): Response {
     404: 'Not found',
     411: 'Length required',
     413: 'Request too large',
+    429: 'Too many requests',
     500: 'Operation failed',
     503: 'Service unavailable',
   };
@@ -51,7 +52,8 @@ export function errorResponse(error: unknown): Response {
     headers: {
       'Content-Type': 'text/plain; charset=utf-8',
       'Cache-Control': 'no-store',
-      ...(status === 503 ? { 'Retry-After': '60' } : {}),
+      // A read past its limit can go on when the limit's minute has passed.
+      ...(status === 503 || status === 429 ? { 'Retry-After': '60' } : {}),
     },
   });
 }

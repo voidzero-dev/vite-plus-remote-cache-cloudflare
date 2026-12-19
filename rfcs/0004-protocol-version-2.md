@@ -39,6 +39,8 @@ That client needs four things from a server, and this RFC supplies them:
 | `entry_limit`    | counts keys                                            | counts entries                                                     |
 | A lost value     | fails the fetch with `503`                             | the entry is left out and removed                                  |
 | No length        | a store reserves the store limit                       | `411`                                                              |
+| Reads            | unlimited                                              | 6,000 keys a minute per address, unless a token of the repository  |
+| Stores at once   | 2 per isolate                                          | 40 MiB of buffers per isolate, at most 32 stores                   |
 | Associations     | one per secondary key                                  | removed                                                            |
 | R2 lifecycle     | deletes every object by age                            | aborts unfinished multipart uploads, and deletes version 1 objects |
 | Data             |                                                        | cleared; no data migration                                         |
@@ -51,6 +53,7 @@ The endpoint is `https://<host>/projects/<namespace>`, as before.
 POST {endpoint}/fetch     application/cbor   { keys: [bytes] }
   200   { results: [{ key: bytes, entries: [{ value: bytes, blob: string | null }] }] }
   404   no key read holds an entry
+  429   the address is past its limit on reads without a token
 
 POST {endpoint}/store     multipart/form-data: metadata { key: bytes, value: bytes, blob?: string }, optional blob part
   200   {}
@@ -61,6 +64,7 @@ POST {endpoint}/store     multipart/form-data: metadata { key: bytes, value: byt
 GET  {endpoint}/blob/{blob}
   200   raw bytes
   404   gone or unknown
+  429   the address is past its limit on reads without a token
 ```
 
 ### Fetch
@@ -72,7 +76,7 @@ GET  {endpoint}/blob/{blob}
 - **An entry whose value object R2 no longer holds is left out,** like one that expired. The Worker reads every object before it sends the status. It answers with the other entries and keys, `404` when none is left, and deletes the entry's row after the response. RFC 0001 failed the whole fetch with `503`, and every fetch that named the key kept failing until the entry expired.
 - **An object of another size, or a read that fails, is `503` for the whole fetch.** The first is a fault to look at, and the second may pass on a retry.
 - **The response streams.** The Worker writes the CBOR framing itself and copies each value from R2, so its memory doesn't grow with the answer. `Content-Length` is exact.
-- **A fetch needs no token** and no `getScope` round trip: the statement that reads the entries also checks that the namespace and the deployment are enabled.
+- **A fetch needs no token** and no `getScope` round trip: the statement that reads the entries also checks that the namespace and the deployment are enabled. A fetch that carries a token of the repository is outside the [read limit](#read-limit).
 
 ### Store
 
@@ -96,6 +100,22 @@ The two parts and their order rules are RFC 0001's. The metadata gains an option
 
 `GET /blob/{blob}` looks the name up in the namespace and streams the object. It needs no token. A name that no entry names any more answers `404`, and so does a blob whose R2 object is missing.
 
+### Read limit
+
+Reads need no token and each one reads D1 rows, so anyone who computes a public repository's keys can spend a deployment's daily D1 reads. RFC 0001 and RFC 0003 limited no request rate. This server counts the reads that don't say where they come from, and leaves CI's alone.
+
+- **A read with a token of the namespace's repository is not counted.** A fetch or a blob download may carry `Authorization: Bearer <token>`, the GitHub OIDC token that a store carries. The Worker checks GitHub's signature, the time claims, the audience (the namespace's endpoint) and the repository and owner IDs. The write policy doesn't apply: a run of any event on any ref reads, whether or not the namespace takes its stores.
+- **The repository IDs carry the check.** A workflow chooses its token's audience, so a run in any repository can ask GitHub for a token with this endpoint in it.
+- **Every other read is anonymous:** one without a token, one whose token fails a check, and one whose token can't be verified because GitHub's keys are out of reach. It is served and counted. A read never answers `401` or `403`.
+- **Anonymous reads are counted per namespace and address,** 6,000 keys a minute by default. A fetch counts as the keys it names, up to the 64 that the Worker reads, and a blob download counts as 1. The address is `CF-Connecting-IP`. An IPv6 address counts as its /64 network, since one host can send from any address of its network.
+- **Past the limit a read is `429`** with `Retry-After: 60`, before it reads a row. A client treats it as a miss and runs the task.
+- **The count is the Workers [rate limiting binding](https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/)'s,** named `READS`, with a read's keys as its `delta`. It writes and reads no D1 row. Cloudflare counts in each of its locations and approximately: a read that takes the count past the limit is still served, a refused one adds nothing, and reads can pass the limit while the count spreads between isolates. A limiter that fails admits the read.
+- **A deployment without the binding** counts nothing and verifies no token on reads.
+- **The request log says how a read passed:** `reader` is `token` or `anonymous`, and a refused read has the outcome `read_limit`. The share of anonymous reads tells an operator what a lower limit would cost.
+- **An isolate remembers** up to 256 verified tokens until they expire, and a namespace's endpoint and repository for ten minutes. The first read with a run's token in an isolate costs one D1 query of 2 rows, and later ones cost none.
+- **Developers' machines and pull requests from forks are anonymous.** GitHub gives a fork's job no token. A lookup of the shared cache RFC names up to 3 keys per candidate selector, about 30 with 8 candidates, so 6,000 keys a minute serve 200 such lookups a minute from one address. A larger cold run takes misses for the rest of the minute.
+- **`vp run` has to send its token on reads** for its CI to be outside the limit. The shared cache RFC's client sends a token on stores only (section 12).
+
 ### Protocol version
 
 Every response carries `VP-Remote-Cache-Protocol: 2`, errors and `404`s for unknown routes included.
@@ -117,7 +137,7 @@ Content-Type: application/json
 
 ### Errors
 
-Other errors keep RFC 0001's plain text bodies and codes. `411` is new, with the body `Length required`. `503` carries `Retry-After: 60` and names its cause in parentheses. Two causes are new: `capacity` and `publication_guard` (section 6).
+Other errors keep RFC 0001's plain text bodies and codes. `411` is new, with the body `Length required`, and so is `429`, with the body `Too many requests` and `Retry-After: 60`. `503` carries `Retry-After: 60` and names its cause in parentheses. Two causes are new: `capacity` and `publication_guard` (section 6).
 
 ## 4. Write policy
 
@@ -389,29 +409,38 @@ Cron runs every five minutes, as before, and does three jobs. Each is safe to re
 
 ## 8. Limits
 
-| Resource                     | RFC 0001 and RFC 0003 | This RFC                 |
-| ---------------------------- | --------------------- | ------------------------ |
-| Key                          | 16 KiB                | 1 KiB                    |
-| Fetch request                | 40 KiB                | 128 KiB                  |
-| Keys read by a fetch         | 1                     | 64                       |
-| Values in a fetch's answer   | N × 4 MiB             | 8 MiB past the first key |
-| Entries in a fetch's answer  | N                     | 128                      |
-| Blob name                    |                       | 128 characters           |
-| Store without a length       | reserves 72 MiB       | `411`                    |
-| Store that reserves nothing  |                       | up to 64 KiB             |
-| Eviction rounds per store    |                       | 4 before, 4 after        |
-| Entries expired per Cron run |                       | 16 (`paid`: 256)         |
-| Objects deleted per Cron run | 16 (`paid`: 256)      | 1,000                    |
+| Resource                     | RFC 0001 and RFC 0003 | This RFC                      |
+| ---------------------------- | --------------------- | ----------------------------- |
+| Key                          | 16 KiB                | 1 KiB                         |
+| Fetch request                | 40 KiB                | 128 KiB                       |
+| Keys read by a fetch         | 1                     | 64                            |
+| Values in a fetch's answer   | N × 4 MiB             | 8 MiB past the first key      |
+| Entries in a fetch's answer  | N                     | 128                           |
+| Blob name                    |                       | 128 characters                |
+| Store without a length       | reserves 72 MiB       | `411`                         |
+| Store that reserves nothing  |                       | up to 64 KiB                  |
+| Reads without a token        | unlimited             | 6,000 keys a minute           |
+| Stores at once, per isolate  | 2                     | 40 MiB of buffers, at most 32 |
+| Eviction rounds per store    |                       | 4 before, 4 after             |
+| Entries expired per Cron run |                       | 16 (`paid`: 256)              |
+| Objects deleted per Cron run | 16 (`paid`: 256)      | 1,000                         |
 
 - **1 KiB keys** are the shared cache RFC's bound: a cache version, a 32-byte digest and a branch. A longer key is `413`.
 - **64 keys** fit one D1 statement, which takes 100 bound parameters. A fetch body of 64 keys of 1 KiB is 66 KiB.
+- **6,000 keys a minute** bound the anonymous reads of one address in one namespace (section 3). `setup --anonymous-reads` changes the number or turns the limit off.
 - **`LIMITS`** gains `answer`, the bytes of values in a fetch's answer. Like the other limits, it can be lowered and not raised.
-- **Value, metadata, blob and store limits, deadlines, the upload lease and isolate admission** are unchanged.
+- **Stores are admitted by the bytes they can buffer.** RFC 0001 admitted two stores per isolate, whatever their size, because each allocated its buffers at their limits. A store's buffers now follow its `Content-Length`, so the Worker knows the most a store holds before it reads a byte: 128 KiB for the request, the metadata part, a copy of the value, and one blob part of up to 5 MiB, or two for a longer blob. A store at every limit weighs 19.1 MiB, one of 1 MiB weighs 3.1 MiB, and one of 64 KiB weighs 320 KiB.
+- **An isolate's stores share 40 MiB,** and at most 32 run at once. Two stores at every limit fit, as before, so the largest case stays the one that was tested. 12 stores of 1 MiB fit, or 32 of 64 KiB. A store alone is always admitted.
+- **A store without room waits in line,** up to 30 seconds as before, and then gets `503 (concurrency_limit)`. It is admitted when there is room for it and for every store that waits ahead of it. Without the line, small stores that arrive later would take each byte that frees up, and a large store would wait out its 30 seconds. A waiting store that stops checking loses its place after 5 seconds.
+- **Reads are admitted by count,** 32 per isolate, as before. A read buffers its request body and streams its answer.
+- **Value, metadata, blob and store limits, deadlines and the upload lease** are unchanged.
 - **The `FETCH_ENTRY_LIMIT` variable is not added.** An earlier draft capped a fetch at 40 entries on Workers Free, on the reading that a request gets 50 subrequests in all. Workers Free allows [50 subrequests to external services and 1,000 to Cloudflare services](https://developers.cloudflare.com/workers/platform/limits/#subrequests), and R2 reads are the second kind.
 
 ## 9. Operator
 
 - **`setup` and `bind`** no longer record a default branch.
+- **`setup --anonymous-reads <keys a minute>|off`** sets the read limit of section 3 for the deployment: 1 to 1,000,000, or `off` for a Worker without the binding. Without the flag `setup` writes the template's 6,000, as it writes the `free` profile without `--profile`, so an operator who chose another number repeats the flag. The Deploy to Cloudflare input is `CACHE_ANONYMOUS_READS`.
+- **A rate limit's `namespace_id`** is an integer that the account's bindings share: two Workers with the same one share their counts. `setup` derives it from the deployment's name, so two deployments in one account count apart.
 - **`policy --pull-requests on|off`** keeps its meaning and its default, off. A pull request's base no longer matters.
 - **`policy --retention-days`** now counts from an entry's last use. Raising it needs no lifecycle change first.
 - **`purge`** disables the namespace, records the time in `scopes.purged_at` (never an earlier one than it holds) and ends its uploads' leases. It writes one row to `scopes` whatever the namespace holds. Everything stored up to that second is gone for readers, and stays gone when the operator enables the namespace again. Cron then removes rows and objects, `GC_BATCH_SIZE` entries per run: 20,000 entries take about four days on the `free` profile and seven hours on `paid`. Until then they count against the limits, and a full namespace drops them first.
@@ -460,7 +489,8 @@ Rows written and read per operation, measured in local workerd against a namespa
 - **A store reads 3 more rows per other registered namespace,** for the deployment's sums.
 - **The counts are local workerd's `rows_read` and `rows_written`,** which include index rows. A D1 database on Cloudflare reported the same counts for the statements that insert and delete an upload and an entry: 1 row written for an upload that reserves nothing, 2 for one that reserves, 3 for an entry. Nobody has compared a day of traffic with a production bill.
 - **D1 Free allows 5 million rows read and 100,000 written a day.** Past either, every D1 query fails until the next day, fetches included. Writes bound stores: 20,000 a day of at most 64 KiB without a blob, or 10,000 a day of more than 64 KiB with a new blob, with nothing else writing. Reads bound fetches: 135,000 fetches of 3 keys a day, or 3,000 fetches of 64 keys with 8 entries each.
-- **Reads need no token, so the read allowance is open to anyone.** Keys of a public repository can be computed by running its build. The Worker limits no request rate. An operator who needs a bound puts the Workers rate limiting binding in front of the routes, or a rate limiting rule on a custom domain. Each sampled request log and each Cron summary carries `d1_rows_read`, the number to watch.
+- **Reads need no token, so the read allowance is open to anyone.** Keys of a public repository can be computed by running its build. The read limit of section 3 slows one address down and doesn't keep the allowance safe. At 6,000 keys a minute, fetches of 64 keys that hold 8 entries each read about 160,000 rows a minute, so one address needs half an hour for the day's 5 million. Keys that hold nothing read about 6,000 rows a minute. A reader with several addresses, or one that reaches several Cloudflare locations, has that much for each. An operator who needs a tighter bound lowers the limit, or adds a rate limiting rule on a custom domain. Each sampled request log and each Cron summary carries `d1_rows_read`, the number to watch.
+- **The limit counts addresses, and people share them.** Developers behind one office or VPN address share one count per namespace, and so do the jobs of a self-hosted runner pool behind one NAT whose workflows ask for no token. Their runs past the limit take misses and run their tasks. Cloudflare's documentation advises against limits by address for that reason. Anonymous readers have no other identity to count.
 - **Uses add writes that RFC 0003 didn't have:** two rows per entry per day it is fetched. A namespace whose runs read 20,000 distinct entries a day spends 40,000 of the 100,000.
 - **A store makes 3 D1 round trips:** the namespace's policy, the reservation and the publication. A blob over 5 MiB adds one, to record its multipart upload, and a full namespace adds two or three per eviction round.
 - **A fetch makes one D1 round trip and one R2 read per entry,** up to 128. Workers hold six connections open at a time and queue the rest.
@@ -486,6 +516,8 @@ The shared cache RFC describes this server in its "Server changes" section. This
 - **Recording a use.** That text records a use at most once a day. This server's threshold is a day or a seventh of the retention, whichever is shorter.
 - **`401`.** That text answers `403` to every refused writer. This server answers `401` to a missing, malformed or expired token and `403` to a token the policy refuses, as RFC 0001 did.
 - **Public repositories only.** This server refuses a token whose repository is private or internal. That text has no such rule.
+- **Small stores.** That text says a store reserves about 10 MiB whatever its size and that an isolate admits two at a time. Here a store's buffers follow its length, and an isolate admits stores by those bytes (section 8).
+- **A limit on reads.** That text serves every read. This server answers `429` to an address past its limit on reads without a token, and takes a token on `fetch` and `blob` to leave a run outside the limit. A client that sends its token on stores only reads as an anonymous one.
 - **Refusals.** A fetch body over 128 KiB is `413`, where that text lets a server stop reading keys. A multipart part with another name, a repeated CBOR field and a store without `Content-Length` (`411`) are refused. Unknown CBOR fields are ignored, as required.
 - **Blob names** match the pattern of section 3. That text lets the client choose any string.
 - **No backstop for stray objects.** That text names a bucket lifecycle rule as the last backstop for abandoned uploads. Here the rule aborts multipart uploads only, since no rule may delete a live object by age. An object that no row names stays, and no command lists such objects.
@@ -506,6 +538,14 @@ The shared cache RFC describes this server in its "Server changes" section. This
 - **A `published` state on the upload.** An earlier draft marked the upload first and made every later statement of the publication depend on the mark: one written row per store. The inserted entry carries the same fact.
 - **Reserving for every store.** The same draft charged each upload's length to the namespace and released it at publication: two written rows per store, for a bound that a 64 KiB request barely moves.
 - **Reserving for no store.** A burst of 64 MiB blobs in flight could then take R2 far past a namespace's limit before any of them published.
+- **A token on every read.** It would bound reads by GitHub's own issuance. Pull requests from forks get no token and developers' machines have none, and the shared cache RFC has both read.
+- **Limiting every read by address.** CI sends a cold run's lookups in one burst, and jobs of one repository can share a runner address, so a limit low enough to protect D1 Free would cost CI its hits. With the token exemption the limit can sit below what CI sends.
+- **Counting requests.** A fetch of 64 keys reads up to 1,700 rows and a fetch of one key reads 4. A limit in requests would have to assume the first for every fetch.
+- **A rate limiting rule in front of the Worker.** WAF rules apply to a zone, so a `workers.dev` deployment has none, and a rule can't weigh a fetch by its keys or verify a token. An operator with a custom domain can still add one.
+- **A Durable Object that counts.** It is the way to one strict count across Cloudflare's locations. Every anonymous read would pay a second request and a storage write for it.
+- **Admitting more stores by count.** A count can't tell a store of 5 KiB from one of 72 MiB. Six stores at every limit would hold 115 MiB of an isolate's 128.
+- **Leases that follow each buffer as it grows.** A deployment's own copy counts every buffer when it allocates it ([issue 48](https://github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/issues/48)). This server refuses a store without `Content-Length`, so one number at admission bounds the same buffers, and the code that reads the body keeps no count.
+- **A budget of three stores at every limit.** Nobody has run three such stores in one isolate on Cloudflare. The 40 MiB keep the largest case at the two that the release exercise runs.
 - **A budget share for pull requests.** The shared cache RFC rejects it: least recently used entries go first, and the default branch's runs keep reading theirs.
 - **Content-addressed blobs that the server verifies.** The Worker would hash up to 64 MiB per store within its CPU allowance. The client checks each download instead.
 
@@ -513,9 +553,11 @@ The shared cache RFC describes this server in its "Server changes" section. This
 
 - **The default `entry_limit`.** It is 20,000 entries per namespace and per deployment. The shared cache RFC expects operators to raise it, and nobody has measured how many entries a repository holds under the new client.
 - **The 64 KiB below which a store reserves nothing.** `LIMITS.unreserved` can lower it. Nobody has measured the request sizes of a `vp run`.
+- **The 6,000 keys a minute for anonymous reads.** Nobody has measured what a developer's cold run or a fork's pull request reads under the new client. The number is a guess from the shared cache RFC's lookup shape.
+- **Reads of a workflow that asks for no token.** A job without `id-token: write` reads as an anonymous one, and so does every job until `vp run` sends its token on fetches.
 - **Whether `capacity` should be `413`.** It is `503` so that the client retries once the uploads in flight finish.
 - **Whether to keep the per-namespace lifecycle rules** after the version 1 objects are gone. They delete nothing from then on.
 - **Pushes to merge queue branches.** A workflow that runs on `push` without a branch filter also runs for `gh-readonly-queue/*` branches, and its token passes the policy. Its client writes under a lineage nobody reads, so the cost is storage until the entries go unused. Refusing those refs would be the server's one rule about a branch name.
 - **A namespace that takes pushes from protected branches only.** GitHub's discovery document lists a `ref_protected` claim. A namespace switch could admit only `push` tokens that carry it as `true`, with no branch list. Nobody has checked the claim on a real token yet, and the shared cache RFC wants pushes to any branch to store, so the mode would be opt-in.
 - **Small values in D1.** A value under a few hundred bytes could sit in its row and save an R2 write per store, an R2 read per fetched entry, and the `uploads` row of a store that sends no blob bytes: about 3 written rows where a store writes 5. It would add to the database, which D1 Free caps at 500 MB.
-- **Admission by bytes.** An isolate admits two stores at a time, whatever their size, and the others wait. Version 2 sends several small stores per task. A store's buffers now follow its `Content-Length`, so admission could count bytes in place of requests.
+- **The 40 MiB of store buffers per isolate.** Nobody has measured an isolate's memory on Cloudflare with the budget full. The deployment of issue 48 ran 277 stores without a refusal under a budget of 96 MiB and its own accounting, with stores of about 1.4 MiB.

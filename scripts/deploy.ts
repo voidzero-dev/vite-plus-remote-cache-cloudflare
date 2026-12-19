@@ -95,6 +95,7 @@ export async function deploy(
     );
   const namespace = env['CACHE_NAMESPACE'] ?? config.vars['CACHE_NAMESPACE'] ?? 'cache';
   const profile = env['CACHE_PROFILE'] ?? config.vars['CACHE_PROFILE'] ?? 'free';
+  const reads = env['CACHE_ANONYMOUS_READS'] ?? config.vars['CACHE_ANONYMOUS_READS'] ?? '';
   const database = config.d1_databases.find((binding) => binding.binding === 'INDEX');
   const bucket = config.r2_buckets.find((binding) => binding.binding === 'ARTIFACTS');
   if (
@@ -132,6 +133,7 @@ export async function deploy(
       origin,
       '--profile',
       profile,
+      ...(reads ? ['--anonymous-reads', reads] : []),
     ],
     {
       ...io,

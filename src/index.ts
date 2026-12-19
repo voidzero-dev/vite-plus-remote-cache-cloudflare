@@ -3,6 +3,7 @@ import { cleanup, getScope, selectBlob } from './database.ts';
 import { errorResponse, HttpError, unavailable } from './errors.ts';
 import { fetchEntries } from './fetch.ts';
 import { limitsFrom, PROTOCOL_HEADER, PROTOCOL_VERSION } from './limits.ts';
+import { readGate } from './reads.ts';
 import { store } from './store.ts';
 import { Deadline } from './streams.ts';
 import { Admission } from './admission.ts';
@@ -10,6 +11,7 @@ import { Observations } from './observations.ts';
 
 const keys = githubKeys();
 const admission = new Admission();
+const reads = readGate(keys);
 
 // The protocol version a client states. A request without the header comes from a version 1
 // client, which this server no longer serves: it answers such a request with a message to upgrade.
@@ -29,6 +31,7 @@ export default {
     let operation = 'unknown';
     let outcome = 'error';
     let identity: WriteIdentity | undefined;
+    let reader: 'token' | 'anonymous' | undefined;
     let deadline: Deadline | undefined;
     let release: (() => void) | undefined;
     let response: Response;
@@ -68,9 +71,22 @@ export default {
         response = await store(request, env, ctx, scope, identity, limits, deadline, stats);
         outcome = 'stored';
       } else if (operation === 'fetch') {
-        response = await fetchEntries(request, env, ctx, scopeId, limits, deadline, stats);
+        const within = deadline;
+        response = await fetchEntries(
+          request,
+          env,
+          ctx,
+          scopeId,
+          limits,
+          deadline,
+          stats,
+          async (keys) => {
+            reader = await within.run(reads(request, env, scopeId, keys, stats));
+          },
+        );
         outcome = 'hit';
       } else {
+        reader = await deadline.run(reads(request, env, scopeId, 1, stats));
         const selected = await deadline.run(selectBlob(env.INDEX, scopeId, route[3]!, stats));
         if (!selected) throw new HttpError(404, 'blob_missing');
         stats.r2_operations++;
@@ -116,6 +132,8 @@ export default {
           duration_ms: Date.now() - started,
           ...stats.toJSON(),
           ...(stats.d1_storage_bytes >= 400000000 ? { warning: 'd1_storage_400mb' } : {}),
+          // How a read passed the read limit: with a `token` of the repository, or `anonymous`.
+          ...(reader ? { reader } : {}),
           ...(identity
             ? {
                 repository_id: identity.repository_id,

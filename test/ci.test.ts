@@ -151,6 +151,27 @@ test('CI deployments set up every namespace before one Worker deployment and pre
       { scope_id: 'two', repository_id: '2' },
     ]);
 
+    // The setup of every namespace writes the template's limit on anonymous reads, under the
+    // namespace of the deployment's name. A target's setup arguments give another limit, or none.
+    const namespace = config!.ratelimits![0]!.namespace_id;
+    const limit = (keys: number) => [
+      { name: 'READS', namespace_id: namespace, simple: { limit: keys, period: 60 } },
+    ];
+    assert.match(namespace, /^[1-9][0-9]*$/);
+    assert.deepEqual(config!.ratelimits, limit(6000));
+    assert.equal(config!.vars['CACHE_ANONYMOUS_READS'], '6000');
+    assert.deepEqual(
+      (await run({ setupArgs: ['--anonymous-reads', '300'] })).config.ratelimits,
+      limit(300),
+    );
+    assert.equal(config!.vars['CACHE_ANONYMOUS_READS'], '300');
+    const unlimited = await run({ setupArgs: ['--anonymous-reads', 'off'] });
+    assert.ok(!('ratelimits' in unlimited.config));
+    assert.equal(config!.vars['CACHE_ANONYMOUS_READS'], 'off');
+    log.length = 0;
+    await assert.rejects(run({ setupArgs: ['--anonymous-reads', '0'] }), /Use off or a number/);
+    assert.deepEqual([...log], []);
+
     // A new runner has no wrangler.operator.json, and redeployment must not re-enable a namespace.
     await h.db.prepare("UPDATE scopes SET enabled = 0 WHERE scope_id = 'two'").run();
     config = undefined;

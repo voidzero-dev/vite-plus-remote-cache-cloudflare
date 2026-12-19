@@ -1,18 +1,22 @@
 import assert from 'node:assert/strict';
 import { test } from 'vite-plus/test';
 import { harness } from './helpers.ts';
-import { runSuite } from '../scripts/e2e/suite.ts';
+import { runSuite, type Report } from '../scripts/e2e/suite.ts';
 import { retireTestData, seedManual, type Admin } from '../scripts/e2e/fixtures.ts';
 import { githubTokens, settingsFrom } from '../scripts/ci.ts';
 
 // The event of a run decides what its token may do. A manual run's is refused, a pull request's
 // stores while the namespace takes pull request uploads, and a push's stores.
 const modes = [
-  { mode: 'manual smoke', event: 'workflow_dispatch', full: false, checks: 10, runs: 2 },
-  { mode: 'pull request smoke', event: 'pull_request', full: false, checks: 12, runs: 2 },
-  { mode: 'push smoke', event: 'push', full: false, checks: 17, runs: 2 },
-  { mode: 'push full', event: 'push', full: true, checks: 18, runs: 1 },
+  { mode: 'manual smoke', event: 'workflow_dispatch', full: false, checks: 11, runs: 2 },
+  { mode: 'pull request smoke', event: 'pull_request', full: false, checks: 13, runs: 2 },
+  { mode: 'push smoke', event: 'push', full: false, checks: 18, runs: 2 },
+  { mode: 'push full', event: 'push', full: true, checks: 19, runs: 1 },
 ];
+// The limit on anonymous reads of the local deployment, in keys a minute: 32 fetches of 64 keys.
+// Every request of a run comes from one address, and the other checks read far fewer keys of a
+// namespace in a minute.
+const readLimit = 2048;
 
 type Harness = Awaited<ReturnType<typeof harness>>;
 
@@ -44,23 +48,54 @@ function administrator(h: Harness): { admin: Admin; written: () => number } {
   return { admin, written: () => written };
 }
 
+// The suite's requests, sent to the harness.
+function requests(h: Harness): (url: string, init?: RequestInit) => Promise<Response> {
+  return async (url, init) => {
+    // Serialize Node FormData before crossing Miniflare's fetch implementation. A body
+    // that the suite streams stays a stream, so it reaches the Worker without a
+    // `Content-Length`, as it does on Cloudflare.
+    const request = new Request(url, init);
+    const body =
+      request.method === 'GET'
+        ? {}
+        : init?.body instanceof ReadableStream
+          ? { body: request.body, duplex: 'half' as const }
+          : { body: await request.arrayBuffer() };
+    const response = await h.mf.dispatchFetch(url, {
+      method: request.method,
+      headers: Object.fromEntries(request.headers),
+      ...body,
+    });
+    return new Response(await response.arrayBuffer(), {
+      status: response.status,
+      headers: response.headers,
+    });
+  };
+}
+
+// The namespaces of staging beside `test` and `other`. Staging turns pull request uploads on for
+// its namespaces.
+async function staging(h: Harness): Promise<void> {
+  for (const scope of ['e2e', 'manual', 'limited'])
+    await h.db
+      .prepare(`INSERT INTO scopes
+      (scope_id, endpoint, repository, repository_id, repository_owner_id, pull_requests)
+      VALUES (?, ?, 'owner/repo', '123', '456', 1)`)
+      .bind(scope, `https://cache.example.com/projects/${scope}`)
+      .run();
+}
+
 for (const { mode, event, full, checks, runs } of modes)
   test(`deployed HTTP suite runs against workerd: ${mode}`, async () => {
     const writes = event === 'push';
     const pullRequest = event === 'pull_request';
     const h = await harness({
       deploymentId: 'suite-local',
-      namespaces: ['test', 'other', 'e2e', 'manual'],
+      namespaces: ['test', 'other', 'e2e', 'manual', 'limited'],
+      readLimit,
     });
     try {
-      // Staging turns pull request uploads on for its namespaces.
-      for (const scope of ['e2e', 'manual'])
-        await h.db
-          .prepare(`INSERT INTO scopes
-      (scope_id, endpoint, repository, repository_id, repository_owner_id, pull_requests)
-      VALUES (?, ?, 'owner/repo', '123', '456', 1)`)
-          .bind(scope, `https://cache.example.com/projects/${scope}`)
-          .run();
+      await staging(h);
       const { admin, written } = administrator(h);
       // Reuse storage for consecutive smoke runs, including previous test entries.
       for (let attempt = 0; attempt < runs; attempt++) {
@@ -73,6 +108,7 @@ for (const { mode, event, full, checks, runs } of modes)
           ...(pullRequest ? { pullRequest: 'feature/cache' } : {}),
           full,
           cron: full,
+          readLimit,
           cronTimeoutMs: 5000,
           pollMs: 1,
           token: (aud) =>
@@ -83,27 +119,7 @@ for (const { mode, event, full, checks, runs } of modes)
                 ? { ref: 'refs/pull/718/merge', head_ref: 'feature/cache', base_ref: 'main' }
                 : {}),
             }),
-          async request(url, init) {
-            // Serialize Node FormData before crossing Miniflare's fetch implementation. A body
-            // that the suite streams stays a stream, so it reaches the Worker without a
-            // `Content-Length`, as it does on Cloudflare.
-            const request = new Request(url, init);
-            const body =
-              request.method === 'GET'
-                ? {}
-                : init?.body instanceof ReadableStream
-                  ? { body: request.body, duplex: 'half' as const }
-                  : { body: await request.arrayBuffer() };
-            const response = await h.mf.dispatchFetch(url, {
-              method: request.method,
-              headers: Object.fromEntries(request.headers),
-              ...body,
-            });
-            return new Response(await response.arrayBuffer(), {
-              status: response.status,
-              headers: response.headers,
-            });
-          },
+          request: requests(h),
         });
         assert.equal(report.results.length, checks);
         assert.ok(report.results.every((result) => result.status === 'passed'));
@@ -150,6 +166,61 @@ for (const { mode, event, full, checks, runs } of modes)
       await h.close();
     }
   });
+
+test('the suite checks the read limit only of a deployment that has one, and fails when no read is refused', async () => {
+  // This deployment has no limit: its Worker has no `READS` binding.
+  const h = await harness({
+    deploymentId: 'suite-local',
+    namespaces: ['test', 'other', 'e2e', 'manual', 'limited'],
+  });
+  const check = 'anonymous reads past the limit get 429';
+  try {
+    await staging(h);
+    const { admin } = administrator(h);
+    await seedManual(admin, 'suite-local');
+    let recorded: Report | undefined;
+    let flood = 0;
+    const send = requests(h);
+    const run = (limit?: number) =>
+      runSuite({
+        origin: 'https://cache.example.com',
+        deployment: 'suite-local',
+        admin,
+        writes: false,
+        full: false,
+        cron: false,
+        ...(limit === undefined ? {} : { readLimit: limit }),
+        pollMs: 1,
+        token: (aud) => h.token({ aud, event_name: 'workflow_dispatch' }),
+        request(url, init) {
+          if (url.endsWith('/projects/limited/fetch')) flood++;
+          return send(url, init);
+        },
+        async record(report) {
+          recorded = report;
+        },
+      });
+    // Without a limit the suite has ten checks, and none of the limit.
+    const report = await run();
+    assert.equal(report.results.length, 10);
+    assert.ok(report.results.every((result) => result.status === 'passed'));
+    assert.ok(report.results.every((result) => !result.name.startsWith(check)));
+    assert.equal(flood, 0);
+    // Told of a limit of 128 keys that the deployment doesn't have, the suite sends its fetches
+    // of 64 keys 16 at a time, stops once they name seven times the limit, and fails.
+    await assert.rejects(run(128), new RegExp(`Cloudflare e2e failed: ${check}`));
+    assert.equal(flood, 16);
+    assert.deepEqual(
+      recorded!.results.filter((result) => result.status === 'failed').map((result) => result.name),
+      [
+        'anonymous reads past the limit get 429, and a read with a token of the repository is served',
+      ],
+    );
+    assert.equal(recorded!.results.at(-1)!.error, 'Assertion failed');
+  } finally {
+    await h.close();
+  }
+});
 
 test('retirement ends the lease of an upload in flight in the namespaces of the suite, and a repeat writes no row', async () => {
   const h = await harness();

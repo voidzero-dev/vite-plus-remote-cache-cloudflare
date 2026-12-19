@@ -18,11 +18,17 @@
     },
   ],
   "r2_buckets": [{ "binding": "ARTIFACTS", "bucket_name": "vp-remote-cache" }],
+  // What reads without a token of the repository may name, in keys a minute for each address and
+  // namespace. Setup writes the limit it is given and a namespace_id of the deployment's own.
+  "ratelimits": [
+    { "name": "READS", "namespace_id": "1001", "simple": { "limit": 6000, "period": 60 } },
+  ],
   "vars": {
     // Deploy to Cloudflare inputs. Set the repository before running pnpm deploy.
     "CACHE_REPOSITORY": "",
     "CACHE_NAMESPACE": "cache",
     "CACHE_PROFILE": "free",
+    "CACHE_ANONYMOUS_READS": "6000",
     "DEPLOYMENT_ID": "local",
     "NAMESPACES": "[]",
     "LIMITS": "{}",

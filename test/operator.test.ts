@@ -1,11 +1,15 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import { syncBuiltinESMExports } from 'node:module';
 import { test } from 'vite-plus/test';
+import cloudflareConfig from '../cloudflare.config.ts';
 import {
   runOperator,
   resolveRepository,
   lifecycleRules,
   readTemplate,
   ApiError,
+  type Config,
   type OperatorIO,
 } from '../scripts/operator.ts';
 import { blobName, bytes, decodeResponse, harness } from './helpers.ts';
@@ -449,6 +453,243 @@ test('operator setup creates resources and initializes an empty database', async
   } finally {
     await h.close();
   }
+});
+
+// An operator whose every call fails the test: a command that is refused makes none.
+function idleOperator() {
+  let calls = 0;
+  const unexpected = async () => {
+    calls++;
+    throw new Error('Unexpected operator call');
+  };
+  const io: OperatorIO = {
+    api: unexpected,
+    github: unexpected,
+    cf: unexpected,
+    readConfig: unexpected,
+    writeConfig: unexpected,
+    lifecycle: unexpected,
+    print() {
+      calls++;
+    },
+  };
+  return { io, calls: () => calls };
+}
+
+// What `cf` gets from cloudflare.config.ts for the configuration that the operator wrote. The file
+// reads `wrangler.operator.json` beside it in `--mode operator`, and the test answers that one
+// read: a file written there would replace an operator's own.
+function workerConfig(config: Config) {
+  const read = fs.readFileSync;
+  fs.readFileSync = ((path: fs.PathOrFileDescriptor, ...rest: [never]) =>
+    String(path).endsWith('/wrangler.operator.json')
+      ? JSON.stringify(config)
+      : read(path, ...rest)) as typeof fs.readFileSync;
+  // The file imports `readFileSync` by name, which this call points at the replacement.
+  syncBuiltinESMExports();
+  try {
+    return cloudflareConfig({ mode: 'operator', isPreview: false }).worker;
+  } finally {
+    fs.readFileSync = read;
+    syncBuiltinESMExports();
+  }
+}
+
+test('setup writes the limit on anonymous reads it is given, the template limit without the flag, and none for off', async () => {
+  const h = await harness();
+  let config = await readTemplate();
+  // The template holds the default, which Deploy to Cloudflare shows as a variable.
+  assert.deepEqual(config.ratelimits, [
+    { name: 'READS', namespace_id: '1001', simple: { limit: 6000, period: 60 } },
+  ]);
+  assert.equal(config.vars['CACHE_ANONYMOUS_READS'], '6000');
+  const io: OperatorIO = {
+    async api(path, _method, body) {
+      if (path.startsWith('/d1/database?'))
+        return [{ name: new URLSearchParams(path.split('?')[1]).get('name'), uuid: 'database' }];
+      if (path.endsWith('/query')) {
+        const { sql, params } = body as { sql: string; params: unknown[] };
+        return [
+          await h.db
+            .prepare(sql)
+            .bind(...params)
+            .all(),
+        ];
+      }
+      if (path.endsWith('/domains/custom')) return { domains: [] };
+      return {};
+    },
+    async github() {
+      return {
+        id: 123,
+        full_name: 'owner/repo',
+        owner: { id: 456 },
+        private: false,
+        visibility: 'public',
+      };
+    },
+    async cf() {},
+    async readConfig() {
+      return config;
+    },
+    async writeConfig(value) {
+      config = structuredClone(value);
+    },
+    async lifecycle() {},
+    print() {},
+  };
+  // The configuration that setup of the deployment `name` writes, with `reads` as the flag's value.
+  const setup = async (name: string, reads?: string) => {
+    await runOperator(
+      [
+        'setup',
+        '--name',
+        name,
+        '--namespace',
+        'test',
+        '--repo',
+        'owner/repo',
+        '--origin',
+        'https://cache.example.com',
+        ...(reads === undefined ? [] : ['--anonymous-reads', reads]),
+      ],
+      io,
+    );
+    return config;
+  };
+  // What a configuration says of the limit: the limit, the variable, and the binding `cf` deploys.
+  const limitOf = (written: Config) => {
+    const limit = written.ratelimits?.[0];
+    if (limit) assert.deepEqual(written.ratelimits, [{ ...limit, name: 'READS' }]);
+    const worker = workerConfig(written);
+    return {
+      limit: limit?.simple,
+      variable: written.vars['CACHE_ANONYMOUS_READS'],
+      binding: 'READS' in worker.env ? worker.env.READS : undefined,
+      shown: worker.env.CACHE_ANONYMOUS_READS,
+    };
+  };
+  try {
+    const names = ['cache', 'cache-2', 'vp-remote-cache', 'voidzero-remote-cache', 'staging'];
+    const namespaces = new Map<string, string>();
+    for (const name of names) {
+      const written = await setup(name, '300');
+      const namespace = written.ratelimits![0]!.namespace_id;
+      // A rate limit's namespace is a positive integer in a string.
+      assert.match(namespace, /^[1-9][0-9]*$/, name);
+      assert.ok(Number.isSafeInteger(Number(namespace)), name);
+      namespaces.set(name, namespace);
+      assert.deepEqual(limitOf(written), {
+        limit: { limit: 300, period: 60 },
+        variable: '300',
+        binding: { type: 'rate-limit', namespace, simple: { limit: 300, period: 60 } },
+        shown: { type: 'text', value: '300' },
+      });
+    }
+    // Each deployment has a namespace of its own, so no two share their counts.
+    assert.equal(new Set(namespaces.values()).size, names.length);
+    // The smallest and the largest limit, the template's limit without the flag, and no limit.
+    // The namespace is the deployment's, whatever the limit.
+    const cache = namespaces.get('cache')!;
+    for (const [reads, limit] of [
+      ['1', 1],
+      ['1000000', 1_000_000],
+      [undefined, 6000],
+    ] as const)
+      assert.deepEqual(limitOf(await setup('cache', reads)), {
+        limit: { limit, period: 60 },
+        variable: String(limit),
+        binding: { type: 'rate-limit', namespace: cache, simple: { limit, period: 60 } },
+        shown: { type: 'text', value: String(limit) },
+      });
+    const unlimited = await setup('cache', 'off');
+    assert.ok(!('ratelimits' in unlimited));
+    assert.deepEqual(limitOf(unlimited), {
+      limit: undefined,
+      variable: 'off',
+      binding: undefined,
+      shown: { type: 'text', value: 'off' },
+    });
+    // A limit after no limit: each setup starts from the template.
+    assert.equal((await setup('cache', '42')).ratelimits![0]!.namespace_id, cache);
+    assert.equal(config.ratelimits![0]!.simple.limit, 42);
+    // A command that deploys again keeps the limit that setup wrote.
+    const written = structuredClone(config);
+    await runOperator(['bind', '--namespace', 'bound', '--repo', 'owner/repo'], io);
+    assert.ok(JSON.parse(config.vars['NAMESPACES']!).includes('bound'));
+    assert.deepEqual(config.ratelimits, written.ratelimits);
+    assert.equal(config.vars['CACHE_ANONYMOUS_READS'], '42');
+  } finally {
+    await h.close();
+  }
+});
+
+test('cloudflare.config.ts gives the Worker of the template the READS binding with the template limit', () => {
+  const worker = cloudflareConfig({ mode: undefined, isPreview: false }).worker;
+  assert.deepEqual('READS' in worker.env ? worker.env.READS : undefined, {
+    type: 'rate-limit',
+    namespace: '1001',
+    simple: { limit: 6000, period: 60 },
+  });
+  assert.deepEqual(worker.env.CACHE_ANONYMOUS_READS, { type: 'text', value: '6000' });
+});
+
+test('setup refuses a limit on anonymous reads that is no whole number from 1 to 1000000, before any call', async () => {
+  const { io, calls } = idleOperator();
+  const args = [
+    'setup',
+    '--name',
+    'cache',
+    '--namespace',
+    'test',
+    '--repo',
+    'owner/repo',
+    '--origin',
+    'https://cache.example.com',
+  ];
+  for (const value of [
+    '0',
+    '-1',
+    '1.5',
+    'abc',
+    '1000001',
+    '01',
+    '1e3',
+    '+5',
+    ' 5',
+    '5 ',
+    'OFF',
+    'on',
+  ])
+    await assert.rejects(
+      runOperator([...args, `--anonymous-reads=${value}`], io),
+      /Use off or a number of keys a minute, at most 1000000/,
+      value,
+    );
+  // The argument parser takes a value that starts with a dash for another option.
+  await assert.rejects(runOperator([...args, '--anonymous-reads', '-1'], io), /ambiguous/);
+  await assert.rejects(runOperator([...args, '--anonymous-reads'], io), /argument missing/);
+  assert.equal(calls(), 0);
+});
+
+test('--anonymous-reads on any command but setup is refused before any call', async () => {
+  const { io, calls } = idleOperator();
+  for (const command of [
+    ['bind', '--namespace', 'test', '--repo', 'owner/repo'],
+    ['policy', '--namespace', 'test'],
+    ['deployment'],
+    ['status'],
+    ['upgrade'],
+    ['purge', '--namespace', 'test', '--confirm', 'test'],
+    ['teardown', '--confirm', 'vp-remote-cache'],
+  ])
+    for (const value of ['300', 'off'])
+      await assert.rejects(
+        runOperator([...command, '--anonymous-reads', value], io),
+        /--anonymous-reads belongs to setup/,
+        command[0],
+      );
+  assert.equal(calls(), 0);
 });
 
 test('teardown resumes after a step failed', async () => {

@@ -96,20 +96,27 @@ function admitted(payload: JWTPayload, scope: Scope): boolean {
   return false;
 }
 
-export async function authorize(
-  request: Request,
-  scope: Scope,
-  keys: JWTVerifyGetKey,
-): Promise<WriteIdentity> {
+// What a namespace's row says about its repository. A token is checked against it.
+export type Repository = Pick<Scope, 'endpoint' | 'repository_id' | 'repository_owner_id'>;
+
+// The token a request carries, if it has the shape of one.
+function bearer(request: Request): string | null {
   const authorization = request.headers.get('Authorization');
   if (
     !authorization ||
     authorization.length > 16 * 1024 ||
     !/^Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/i.test(authorization)
-  ) {
-    throw new HttpError(401, 'invalid_token');
-  }
-  const token = authorization.slice(7);
+  )
+    return null;
+  return authorization.slice(7);
+}
+
+// The claims of a token that GitHub signed and that is valid now. Anything else is a `401`, and
+// keys that can't be fetched are a `503`.
+async function verified(
+  token: string,
+  keys: JWTVerifyGetKey,
+): Promise<JWTPayload & { exp: number }> {
   let payload: JWTPayload;
   try {
     const header = decodeProtectedHeader(token);
@@ -165,11 +172,52 @@ export async function authorize(
   ) {
     throw new HttpError(401, 'invalid_token');
   }
+  return { ...payload, exp };
+}
+
+// Whether the token is one of the namespace's repository, requested for the namespace's endpoint.
+// A workflow chooses its token's audience, so the audience alone proves nothing: a run in any
+// repository can ask GitHub for a token with this endpoint in it.
+function ofRepository(payload: JWTPayload, repository: Repository): boolean {
+  return (
+    payload.aud === repository.endpoint &&
+    payload.repository_id === repository.repository_id &&
+    payload.repository_owner_id === repository.repository_owner_id
+  );
+}
+
+// Whether a read carries a token of the namespace's repository: the time its token expires, or
+// `null`. Reads are public, so a token that fails any check makes the read an anonymous one, and
+// so do keys that can't be fetched. The write policy doesn't apply: a run of any event reads.
+// `repository` is asked only for a token that GitHub signed.
+export async function reader(
+  request: Request,
+  keys: JWTVerifyGetKey,
+  repository: () => Promise<Repository | null>,
+): Promise<number | null> {
+  const token = bearer(request);
+  if (!token) return null;
+  try {
+    const payload = await verified(token, keys);
+    const namespace = await repository();
+    return namespace && ofRepository(payload, namespace) ? payload.exp : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function authorize(
+  request: Request,
+  scope: Scope,
+  keys: JWTVerifyGetKey,
+): Promise<WriteIdentity> {
+  const token = bearer(request);
+  if (!token) throw new HttpError(401, 'invalid_token');
+  const payload = await verified(token, keys);
+  const { exp } = payload;
   if (
     !scope.writes_enabled ||
-    payload.aud !== scope.endpoint ||
-    payload.repository_id !== scope.repository_id ||
-    payload.repository_owner_id !== scope.repository_owner_id ||
+    !ofRepository(payload, scope) ||
     payload.repository_visibility !== 'public' ||
     !admitted(payload, scope)
   ) {

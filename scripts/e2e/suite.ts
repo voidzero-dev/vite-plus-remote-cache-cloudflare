@@ -31,6 +31,9 @@ export interface Options {
   pullRequest?: string;
   full: boolean;
   cron: boolean;
+  // The deployment's limit on reads without a token of the repository, in keys a minute. A
+  // deployment without the limit has no check of it.
+  readLimit?: number;
   cronTimeoutMs?: number;
   pollMs?: number;
   record?: (report: Report) => Promise<void>;
@@ -377,6 +380,75 @@ export async function runSuite(options: Options): Promise<Report> {
       );
     await body(await lookup([fixture.key, new Uint8Array(defaults.key + 1)], 413));
   });
+  if (options.readLimit !== undefined) {
+    const limit = options.readLimit;
+    await check(
+      'anonymous reads past the limit get 429, and a read with a token of the repository is served',
+      async () => {
+        // The namespace `limited` holds nothing and takes the flood alone, so no other check's
+        // reads are counted with it. A fetch counts as its keys, 64 at most: the fewest requests
+        // reach the limit with fetches of 64 keys, and a key without an entry costs no R2 read.
+        const keys = Array.from({ length: 64 }, (_, i) => bytes(`${prefix}-limited-${i}`));
+        const absent = blobName(bytes(`${prefix}-limited`));
+        const authorized = async () => ({
+          Authorization: `Bearer ${await options.token(`${origin}/projects/limited`)}`,
+        });
+        const fetch = (expected: number | number[], headers: Record<string, string> = {}) =>
+          call('limited', 'fetch', expected, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/cbor', ...headers },
+            body: encode({ keys }),
+          });
+        // A refused read says when the client may go on.
+        const refused = async (response: Response) => {
+          assert.equal(Buffer.from(await body(response)).toString(), 'Too many requests');
+          assert.equal(response.headers.get('Retry-After'), '60');
+        };
+        // Fetches without a token, 16 at a time, until one is refused. Cloudflare counts in each of
+        // its locations and approximately, so the first refusal can come late: the flood gives up
+        // at seven times the limit. An address that an earlier run took past the limit within the
+        // minute is refused at once.
+        const flood = async () => {
+          for (let sent = 0; sent * 64 < 7 * limit; sent += 16) {
+            const answers = await Promise.all(Array.from({ length: 16 }, () => fetch([404, 429])));
+            let found = false;
+            for (const answer of answers)
+              if (answer.status === 429) {
+                await refused(answer);
+                found = true;
+              } else await body(answer);
+            if (found) return;
+          }
+          assert.fail('No anonymous read was refused');
+        };
+        for (let attempt = 0; ; attempt++) {
+          await flood();
+          // A read with a token of the namespace's repository is not counted: the fetch is a
+          // miss, and so is the download.
+          const token = await authorized();
+          await body(await fetch(404, token));
+          await body(await call('limited', `blob/${absent}`, 404, { headers: token }));
+          // A download without a token counts against the same limit, so the reads with the token
+          // were served between two refused ones. A count belongs to its minute and is
+          // approximate: after a download that is served, the check starts again.
+          const download = await call('limited', `blob/${absent}`, [404, 429]);
+          if (download.status === 429) {
+            await refused(download);
+            break;
+          }
+          await body(download);
+          assert.ok(attempt < 3, 'No anonymous blob download was refused');
+        }
+        // The count is the namespace's: this address still reads the others without a token.
+        assert.deepEqual(newest(await envelope(await lookup([fixture.key]))).value, fixture.value);
+        assert.deepEqual(
+          await body(await call('e2e', `blob/${fixture.blobName}`, 200)),
+          fixture.blob,
+        );
+        await body(await lookup([fixture.key], 404, 'other'));
+      },
+    );
+  }
   await check('missing, forged, and wrong-audience credentials cannot write', async () => {
     const before = new Set(await uploads());
     await body(await call('e2e', 'store', 401, { method: 'POST' }));
