@@ -171,6 +171,7 @@ export default {
                 event_name: identity.event_name,
                 ref: identity.ref,
                 head_ref: identity.head_ref,
+                base_ref: identity.base_ref,
               }
             : {}),
         }),

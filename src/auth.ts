@@ -72,6 +72,7 @@ export interface WriteIdentity {
   event_name?: string;
   ref?: string;
   head_ref?: string;
+  base_ref?: string;
 }
 
 // Whether the write policy admits the run that the token signs. The event decides, with no list of
@@ -232,6 +233,7 @@ export async function authorize(
     'event_name',
     'ref',
     'head_ref',
+    'base_ref',
   ] as const) {
     const value = payload[name];
     if (typeof value === 'string' && value && value.length <= 512) identity[name] = value;

@@ -64,13 +64,20 @@ interface Usage {
 // objects of earlier versions, which the bucket's lifecycle rules delete by namespace prefix.
 const OBJECT_PREFIX = 'v2_/';
 // The least recently used entries a round looks at when a store needs bytes: the first round reads
-// a few, and each later round four times as many. A round that drops entries by count reads as
-// many as it drops. Each entry a round looks at costs about six rows read.
-const EVICTION_SCAN = [16, 64, 256, 512];
-// How many times a store drops entries to make room before it gives up: once per window. With
-// these rounds, one store runs 37 statements at most, before and after publication together.
-// D1 Free allows 50 an invocation.
-const ROOM_ROUNDS = EVICTION_SCAN.length;
+// a few, each of the next four reads four times as many, and every later round reads the last
+// size. A round that drops entries by count reads as many as it drops. Each entry a round looks at
+// costs 7 rows read, and up to 11 when it is the last of the round to name its blob.
+const EVICTION_SCAN = [16, 64, 256, 1024, 4096];
+// How many rounds drop entries for a store: before it reserves, and after it published.
+// - Ten rounds before a reservation look at 25,936 entries in all, more than the 20,000 that a
+//   namespace or the deployment holds by default. A store that needs more gets `503 (capacity)`.
+// - The rounds after a publication are best effort: the next store continues where they stopped.
+// D1 Free allows 50 queries an invocation, and a batch counts as one query. A store runs 46 at
+// most: 1 reads the namespace, 11 try to reserve, 10 rounds between them take 2 each (the fullest
+// namespace and the drop), 1 records a multipart upload, 1 publishes, and 4 rounds after it take
+// 3 each (the fullest namespace, the drop and the usage).
+const RESERVE_ROUNDS = 10;
+const PUBLISH_ROUNDS = 4;
 // What `e` must be to exist for readers: used within its namespace `s`'s retention, and since the
 // namespace's last purge. A row that fails this is gone, whether or not cleanup removed it.
 const LIVE = `e.used_at > max(unixepoch() - s.retention_seconds, s.purged_at)`;
@@ -306,12 +313,25 @@ async function makeRoom(
 // least. Returns how many it dropped. The `release_entry` trigger queues each value object for
 // deletion and drops a blob with the last entry that names it.
 // - The statement reads the first rows of the namespace's index by use, as many as `entries` and
-//   as `round` allows for bytes, so its cost follows what it drops and never what the namespace
+//   as `round` allows for bytes, so its cost follows what it reads and never what the namespace
 //   holds. `+used_at` keeps the outer ordering from picking another plan.
-// - A blob's size counts for every entry that names it, and the rows read may free too little, so
-//   a round can free less than `bytes`: the caller checks and runs another, which reads more.
+// - An entry frees its value. It frees its blob too when no entry of the namespace that names the
+//   blob comes after it by use: the `release_entry` trigger deletes the blob's row with that
+//   entry, so the blob's bytes count once, and only for a drop that reaches it. Results copied
+//   across branches share a blob. A blob counted for each of them would end every round after one
+//   entry that frees its value alone, and the last round would refuse the store.
+// - `back` is 1 for the last entry of the round to name its blob, and only that entry looks for a
+//   later one. The search walks the blob's entries in `entries_blob` up to the first one that
+//   comes later: at most the blob's entries in the round and one more, whatever the namespace
+//   holds. Run for every entry, the searches would read the square of the round's size when its
+//   entries name one blob and their keys sort by age: 8.4 million rows for 4,096 entries.
 // - `keep` is the entry a store just added. Stores within one second record the same time, so the
-//   order alone could pick the new entry before an older one.
+//   order alone could pick the new entry before an older one. It stays out of the round and still
+//   names its blob, so the search takes it for a later entry.
+// - `count` and `sum` share one frame, so SQLite computes both in one pass over the round. Beside
+//   `row_number()`, whose frame differs, the sum takes a pass of its own: 2 rows read per entry.
+// - The rows read may free too little, so a round can free less than `bytes`: the caller checks
+//   and runs another, which reads more.
 async function evict(
   db: D1Database,
   scope: string,
@@ -329,14 +349,26 @@ async function evict(
     db
       .prepare(`DELETE FROM entries WHERE scope_id = ?1 AND (key, seq) IN (
       SELECT key, seq FROM (
-        SELECT key, seq, row_number() OVER (ORDER BY +used_at, key, seq) AS position,
-          coalesce(sum(frees) OVER (ORDER BY +used_at, key, seq ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING), 0) AS freed
+        SELECT key, seq, count(*) OVER lru AS earlier, coalesce(sum(frees) OVER lru, 0) AS freed
         FROM (
-          SELECT e.key, e.seq, e.used_at, e.value_size + coalesce(b.size, 0) AS frees
-          FROM entries e LEFT JOIN blobs b ON b.scope_id = e.scope_id AND b.name = e.blob
-          WHERE e.scope_id = ?1 AND NOT (e.scope_id IS ?5 AND e.key IS ?6 AND e.seq IS ?7)
-          ORDER BY e.used_at LIMIT ?4))
-      WHERE freed < ?2 OR position <= ?3) RETURNING seq`)
+          SELECT key, seq, used_at, value_size + CASE WHEN blob IS NOT NULL AND back = 1
+            THEN coalesce((
+              SELECT b.size FROM blobs b
+              WHERE b.scope_id = ?1 AND b.name = w.blob AND NOT EXISTS (
+                SELECT 1 FROM entries x INDEXED BY entries_blob
+                WHERE x.scope_id = ?1 AND x.blob = w.blob
+                  AND ((x.used_at, x.key, x.seq) > (w.used_at, w.key, w.seq)
+                    OR (x.scope_id IS ?5 AND x.key IS ?6 AND x.seq IS ?7)))), 0)
+            ELSE 0 END AS frees
+          FROM (
+            SELECT key, seq, used_at, value_size, blob,
+              row_number() OVER (PARTITION BY blob ORDER BY used_at DESC, key DESC, seq DESC) AS back
+            FROM (
+              SELECT e.key, e.seq, e.used_at, e.value_size, e.blob FROM entries e
+              WHERE e.scope_id = ?1 AND NOT (e.scope_id IS ?5 AND e.key IS ?6 AND e.seq IS ?7)
+              ORDER BY e.used_at, e.key, e.seq LIMIT ?4)) w)
+        WINDOW lru AS (ORDER BY +used_at, key, seq ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING))
+      WHERE freed < ?2 OR earlier < ?3) RETURNING seq`)
       .bind(
         scope,
         bytes,
@@ -366,9 +398,10 @@ function objects(scope: string): Upload {
 // A store that reserves nothing: one whose request is at most `unreserved` bytes long. It writes no
 // row before it publishes, which saves the two rows that an `uploads` row costs and one round trip.
 // - Nothing records its objects until its entry exists. The store deletes them itself when it
-//   knows that it didn't publish. When it can't know, or when the Worker stops between the object
-//   and the entry, they stay until the bucket's lifecycle rule deletes them by age: at most
-//   `unreserved` bytes, which no limit counts meanwhile.
+//   knows that it didn't publish, once its writes to R2 have settled. When it can't know, when
+//   the delete fails, or when the Worker stops between the object and the delete, they stay until
+//   the bucket's lifecycle rule deletes them by age: at most `unreserved` bytes, which no limit
+//   counts meanwhile.
 // - Its bytes count once it has published, and the eviction after publication makes the namespace
 //   fit again.
 export function unreserved(scope: Scope, writer: { exp: number }): Upload {
@@ -439,7 +472,7 @@ export async function reserve(
         throw new HttpError(503, 'capacity');
       room = overflow(scope.scope_id, usage, bytes);
       if (!room) unavailable();
-      if (round === ROOM_ROUNDS || !(await makeRoom(db, room, round, stats)))
+      if (round === RESERVE_ROUNDS || !(await makeRoom(db, room, round, stats)))
         throw new HttpError(503, 'capacity');
     } catch (error) {
       if (error instanceof HttpError) throw error;
@@ -607,7 +640,7 @@ export async function publish(
   const added = results[0]!.results[0] as { seq: number };
   const keep = { scope: upload.scope_id, key: entry.key, seq: added.seq };
   try {
-    for (let round = 0; usage && round < ROOM_ROUNDS; round++) {
+    for (let round = 0; usage && round < PUBLISH_ROUNDS; round++) {
       const room = overflow(upload.scope_id, usage, 0);
       if (!room || !(await makeRoom(db, room, round, stats, keep))) break;
       const read = await measured(
@@ -657,13 +690,37 @@ export async function cleanup(
   // - The rows are deleted by their value objects too. A key's `seq` can come back after its
   //   newest entry left, and a row that took the place of a selected one keeps its object.
   // - The batch bounds the rows one run writes.
+  // - The namespaces that have such entries share the batch in turns of one entry each, the least
+  //   recently used of each first, and a namespace alone gets the whole batch. A batch filled
+  //   from one namespace would leave the rows and objects of every other one in place for as long
+  //   as the first has a backlog: four days after a purge of 20,000 entries, at 16 a run.
+  // - Within a turn, the namespace whose entry was used the longest ago goes first. When more
+  //   namespaces have a backlog than the batch holds, the ones a run serves move on to entries
+  //   used later, so a namespace that waits comes first in a later run.
+  // - Each turn finds a namespace's next entry by one seek in `entries_used`, past the entry of
+  //   the turn before. The statement reads 4 rows for each entry it returns and 2 or 3 for each
+  //   namespace, however long the backlogs are.
   try {
     const gone = await measured(
-      env.INDEX.prepare(`SELECT e.scope_id, lower(hex(e.key)) AS key, e.seq, e.value_object
-      FROM scopes s CROSS JOIN entries e ON e.scope_id = s.scope_id
-      WHERE e.used_at <= max(unixepoch() - ?1 - s.retention_seconds,
-        CASE WHEN s.purged_at <= unixepoch() - ?1 THEN s.purged_at ELSE -1 END)
-      LIMIT ?2`)
+      env.INDEX.prepare(`WITH RECURSIVE turns(turn, scope_id, gone, used_at, key, seq, value_object) AS (
+        SELECT 1, s.scope_id, s.gone, e.used_at, e.key, e.seq, e.value_object
+        FROM (SELECT scope_id, max(unixepoch() - ?1 - retention_seconds,
+            CASE WHEN purged_at <= unixepoch() - ?1 THEN purged_at ELSE -1 END) AS gone
+          FROM scopes) s
+        CROSS JOIN entries e ON e.scope_id = s.scope_id AND (e.used_at, e.key, e.seq) = (
+          SELECT c.used_at, c.key, c.seq FROM entries c INDEXED BY entries_used
+          WHERE c.scope_id = s.scope_id AND c.used_at <= s.gone
+          ORDER BY c.used_at, c.key, c.seq LIMIT 1)
+        UNION ALL
+        SELECT t.turn + 1, t.scope_id, t.gone, e.used_at, e.key, e.seq, e.value_object
+        FROM turns t
+        CROSS JOIN entries e ON e.scope_id = t.scope_id AND (e.used_at, e.key, e.seq) = (
+          SELECT c.used_at, c.key, c.seq FROM entries c INDEXED BY entries_used
+          WHERE c.scope_id = t.scope_id AND c.used_at <= t.gone
+            AND (c.used_at, c.key, c.seq) > (t.used_at, t.key, t.seq)
+          ORDER BY c.used_at, c.key, c.seq LIMIT 1)
+        ORDER BY 1, 4, 2 LIMIT ?2)
+      SELECT scope_id, lower(hex(key)) AS key, seq, value_object FROM turns`)
         .bind(GRACE_SECONDS, limit)
         .all<{ scope_id: string; key: string; seq: number; value_object: string }>(),
       stats,

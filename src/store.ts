@@ -17,6 +17,9 @@ import type { Observations } from './observations.ts';
 
 // Write the blob part to the upload's object, and return its size. `most` is the request's length,
 // which the part can't pass: a blob smaller than one part gets a buffer of that size.
+// `writes` receives the `put` of a blob that takes no multipart upload, as R2 settles it: see
+// `store`. A small store's blob is always that `put`, since a multipart upload starts at
+// `PART_SIZE`.
 async function uploadBlob(
   env: Env,
   target: Upload,
@@ -25,6 +28,7 @@ async function uploadBlob(
   most: number,
   deadline: Deadline,
   stats: Observations,
+  writes: Promise<unknown>[],
 ): Promise<number> {
   let size = 0;
   let buffer = new Uint8Array(Math.min(PART_SIZE, most));
@@ -71,9 +75,9 @@ async function uploadBlob(
     await deadline.run(upload.complete(parts));
   } else {
     stats.r2_operations++;
-    const result = await deadline.run(
-      env.ARTIFACTS.put(target.blob_object, buffer.subarray(0, used)),
-    );
+    const put = env.ARTIFACTS.put(target.blob_object, buffer.subarray(0, used));
+    writes.push(put);
+    const result = await deadline.run(put);
     if (!result) unavailable();
   }
   return size;
@@ -116,6 +120,10 @@ export async function store(
   // False once a small store has asked D1 to publish and doesn't know the outcome. Its objects
   // may belong to an entry then, so they stay.
   let unpublished = true;
+  // The `put` of the value and the `put` of the blob, as R2 settles them. `deadline.run` stops
+  // waiting for a write at the deadline or when the request is cancelled, and the write goes on:
+  // it can land after the store failed. A small store's cleanup waits for these.
+  const writes: Promise<unknown>[] = [];
   let input: Input | undefined;
   try {
     input = new Input(request.body, length, deadline);
@@ -124,7 +132,9 @@ export async function store(
     let blobSize: number | null = null;
     const writeValue = async (target: Upload, value: Uint8Array) => {
       stats.r2_operations++;
-      const result = await deadline.run(env.ARTIFACTS.put(target.value_object, value));
+      const put = env.ARTIFACTS.put(target.value_object, value);
+      writes.push(put);
+      const result = await deadline.run(put);
       if (!result) unavailable();
       valueWritten = true;
     };
@@ -136,7 +146,16 @@ export async function store(
         if (metadata && metadata.blob === null) badRequest();
         const target = await reserved(null);
         if (metadata && !valueWritten) await writeValue(target, metadata.value);
-        blobSize = await uploadBlob(env, target, part.body, limits.blob, length, deadline, stats);
+        blobSize = await uploadBlob(
+          env,
+          target,
+          part.body,
+          limits.blob,
+          length,
+          deadline,
+          stats,
+          writes,
+        );
       }
     }
     if (!metadata || input.bytes !== length) badRequest();
@@ -169,13 +188,19 @@ export async function store(
     const failed = upload;
     if (failed?.unreserved) {
       // No row names a small store's objects, so no Cron run finds them. The store deletes them
-      // here when it knows that no entry holds them. A delete that fails, or a Worker that stops
-      // first, leaves them to the bucket's lifecycle rule.
+      // here when it knows that no entry holds them.
+      // The delete goes out once every write of the store has settled, whether R2 took it or
+      // failed it. R2 keeps the last write to complete: a delete sent while a `put` is on its way
+      // finds nothing, and the `put` then leaves its object. The wait runs after the response.
+      // A delete that fails, or a Worker that stops first, leaves the objects to the bucket's
+      // lifecycle rule. A write that never settles does the same: the delete is never sent.
       if (unpublished)
         ctx.waitUntil(
-          env.ARTIFACTS.delete([failed.value_object, failed.blob_object]).catch(() => {
-            console.warn(JSON.stringify({ operation: 'cleanup', error: 'delete_failed' }));
-          }),
+          Promise.allSettled(writes)
+            .then(() => env.ARTIFACTS.delete([failed.value_object, failed.blob_object]))
+            .catch(() => {
+              console.warn(JSON.stringify({ operation: 'cleanup', error: 'delete_failed' }));
+            }),
         );
     } else if (failed)
       ctx.waitUntil(

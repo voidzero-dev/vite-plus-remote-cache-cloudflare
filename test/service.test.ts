@@ -1058,6 +1058,26 @@ test('a pull request stores only in a namespace that turns pull request uploads 
   }
 });
 
+test("a store's log line names the refs of a pull request's token, which the policy doesn't check", async () => {
+  const h = await harness({ log: true });
+  try {
+    await h.db.prepare("UPDATE scopes SET pull_requests = 1 WHERE scope_id = 'test'").run();
+    const stored = await h.store(bytes('A'), bytes('V'), undefined, {
+      token: await h.token(pullRequest('feature/cache', 'release/1.x')),
+    });
+    await stored.arrayBuffer();
+    const line = await h.logged(stored);
+    assert.equal(line['status'], 200);
+    assert.equal(line['event_name'], 'pull_request');
+    assert.equal(line['ref'], 'refs/pull/27/merge');
+    // The base tells an operator which branch a stacked pull request targets.
+    assert.equal(line['head_ref'], 'feature/cache');
+    assert.equal(line['base_ref'], 'release/1.x');
+  } finally {
+    await h.close();
+  }
+});
+
 test('the write policy refuses forks, other owners, private repositories, other audiences, tags and every other event', async () => {
   const h = await harness();
   try {

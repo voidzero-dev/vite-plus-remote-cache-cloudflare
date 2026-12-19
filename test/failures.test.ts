@@ -2,7 +2,15 @@ import assert from 'node:assert/strict';
 import { test } from 'vite-plus/test';
 import { encode } from 'cborg';
 import { harness, bytes, blobName, decodeResponse, eventually } from './helpers.ts';
-import { binary, cleanup, dropBlob, getScope, publish, reserve } from '../src/database.ts';
+import {
+  binary,
+  cleanup,
+  dropBlob,
+  getScope,
+  publish,
+  reserve,
+  unreserved,
+} from '../src/database.ts';
 import { store } from '../src/store.ts';
 import { fetchEntries } from '../src/fetch.ts';
 import { defaults, objectAge } from '../src/limits.ts';
@@ -153,6 +161,26 @@ async function addEntry(h: Harness, scope: string, key: string, size: number, ag
   await h.db
     .prepare('UPDATE entries SET used_at = unixepoch() - ? WHERE scope_id = ? AND key = ?')
     .bind(age, scope, binary(bytes(key)))
+    .run();
+}
+
+// Add `count` entries of `size` bytes to `scope`, without objects: `<prefix>-0001` was last used
+// `age` seconds ago, and each next one a second later.
+async function fill(
+  h: Harness,
+  scope: string,
+  prefix: string,
+  count: number,
+  size: number,
+  blob: string | null,
+  age: number,
+) {
+  await h.db
+    .prepare(`WITH RECURSIVE numbers(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM numbers WHERE i < ?2)
+      INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
+      SELECT ?1, CAST(printf('%s-%04d', ?3, i) AS BLOB), 1, printf('v2_/%s/%s-%d/value', ?1, ?3, i),
+        ?4, ?5, unixepoch() - ?6 + i - 1 FROM numbers`)
+    .bind(scope, count, prefix, size, blob, age)
     .run();
 }
 
@@ -426,6 +454,37 @@ test('a value object of another size fails the fetch of every key, and a missing
   }
 });
 
+test('a value stored under a higher value limit is fetched after the limit goes down', async () => {
+  const h = await harness({ limits: { value: 8 } });
+  try {
+    // Two entries from before the limit went down to 8 bytes: one of 10 bytes, one of 3.
+    await h.bucket.put('v2_/test/big/value', '0123456789');
+    await h.bucket.put('v2_/test/small/value', 'abc');
+    await h.db
+      .prepare(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
+        VALUES ('test', CAST('big' AS BLOB), 1, 'v2_/test/big/value', 10, NULL, unixepoch()),
+               ('test', CAST('small' AS BLOB), 1, 'v2_/test/small/value', 3, NULL, unixepoch())`)
+      .run();
+    // The limit bounds what a store sends. A stored value is returned whole, and it fails no
+    // fetch: a `503` would last until the entry expires, for every request that names its key.
+    const response = await h.fetch([bytes('small'), bytes('big')]);
+    assert.equal(response.status, 200);
+    const { results } = await decodeResponse(response);
+    assert.deepEqual(
+      results.map((result: { key: Uint8Array; entries: { value: Uint8Array }[] }) => [
+        Buffer.from(result.key).toString(),
+        result.entries.map((entry) => Buffer.from(entry.value).toString()),
+      ]),
+      [
+        ['small', ['abc']],
+        ['big', ['0123456789']],
+      ],
+    );
+  } finally {
+    await h.close();
+  }
+});
+
 test('a blob whose object changed size is a 503, and one whose object is gone is a 404', async () => {
   const h = await harness();
   try {
@@ -446,6 +505,29 @@ test('a blob whose object changed size is a 503, and one whose object is gone is
     assert.equal((await h.blob(name)).status, 404);
     // The entry still names the blob. The client takes the 404 as a miss.
     assert.deepEqual(await entriesOf(h, bytes('A')), [{ value: bytes('value'), blob: name }]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a blob stored under a higher blob limit is downloaded after the limit goes down', async () => {
+  const h = await harness({ limits: { blob: 8 } });
+  try {
+    // A blob from before the limit went down to 8 bytes: 15 bytes.
+    const archive = bytes('another archive');
+    const name = await blobName(archive);
+    await h.bucket.put('v2_/test/big/blob', archive);
+    await h.db
+      .prepare(`INSERT INTO blobs (scope_id, name, object, size, stored_at)
+        VALUES ('test', ?, 'v2_/test/big/blob', ?, unixepoch())`)
+      .bind(name, archive.length)
+      .run();
+    // The limit bounds the bytes a store sends. A download returns a stored blob whole: a `503`
+    // would fail every download of the name for as long as an entry names the blob.
+    const response = await h.blob(name);
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get('Content-Length'), '15');
+    assert.deepEqual(new Uint8Array(await response.arrayBuffer()), archive);
   } finally {
     await h.close();
   }
@@ -957,6 +1039,34 @@ test('cleanup keeps an upload, its charge and its multipart ID when the abort fa
   }
 });
 
+test('a Cron run shares its batch among the namespaces that have entries to remove', async () => {
+  const h = await harness();
+  try {
+    const env = { ...(await h.mf.getBindings<Env>()), GC_BATCH_SIZE: '16' };
+    // Entries last used 8 days ago, a day past the retention: 40 in one namespace, 5 in another.
+    await fill(h, 'test', 'gone', 40, 1, null, 8 * 86400);
+    await fill(h, 'other', 'gone', 5, 1, null, 8 * 86400);
+    const left = async () => {
+      const { results } = await h.db
+        .prepare('SELECT scope_id, count(*) AS entries FROM entries GROUP BY scope_id')
+        .all<{ scope_id: string; entries: number }>();
+      return Object.fromEntries(results.map((row) => [row.scope_id, row.entries]));
+    };
+    // The namespaces take turns, an entry each: the 5 of one, and 11 of the other's 40. A run
+    // that filled its batch from one namespace would leave the other's rows and objects for as
+    // long as the first has a backlog, four days after a purge of 20,000 entries.
+    await cleanup(env);
+    assert.deepEqual(await left(), { test: 29 });
+    // A namespace alone gets the whole batch.
+    await cleanup(env);
+    assert.deepEqual(await left(), { test: 13 });
+    await cleanup(env);
+    assert.deepEqual(await left(), {});
+  } finally {
+    await h.close();
+  }
+});
+
 test('a failure in one cleanup step does not stop the other two', async () => {
   const h = await harness();
   try {
@@ -987,7 +1097,9 @@ test('a failure in one cleanup step does not stop the other two', async () => {
     for (const [step, failing, left, value] of [
       [
         'expiry, in D1 before the objects',
-        { INDEX: failingSelect('scopes s CROSS JOIN entries') },
+        {
+          INDEX: failingStatements(original.INDEX, (sql) => sql.startsWith('WITH RECURSIVE turns')),
+        },
         { entries: 1, uploads: 0, due: 0 },
         true,
       ],
@@ -1715,6 +1827,105 @@ test('a full deployment takes entries from the namespace that holds the most in 
   }
 });
 
+test('a reservation counts the bytes of a blob for the last entry that names it, and for no other', async () => {
+  const h = await harness();
+  try {
+    await h.db.prepare("UPDATE scopes SET byte_limit = 1000 WHERE scope_id = 'test'").run();
+    // A blob of 400 bytes, named by 20 entries that were used long ago and by one in use. 40
+    // entries without a blob lie between them.
+    await h.db
+      .prepare(`INSERT INTO blobs (scope_id, name, object, size, stored_at)
+        VALUES ('test', 'shared', 'v2_/test/shared/blob', 400, unixepoch())`)
+      .run();
+    await fill(h, 'test', 'copy', 20, 1, 'shared', 5000);
+    await fill(h, 'test', 'plain', 40, 10, null, 1000);
+    await fill(h, 'test', 'recent', 1, 1, 'shared', 1);
+    assert.equal(await state(h), 'entries=61 blobs=1 uploads=0 garbage=0 charged=821');
+    // 300 more bytes need 121 freed. The 20 copies free a byte each, because the blob stays with
+    // the entry in use, and 11 of the entries without a blob free the rest. Counting the blob's
+    // 400 bytes for each copy would drop one copy a round, free a byte, and refuse the store.
+    await reserve(h.db, await getScope(h.db, 'test'), writer(), 300);
+    assert.equal(await state(h), 'entries=30 blobs=1 uploads=1 garbage=31 charged=991');
+    assert.deepEqual(await keysOf(h), [
+      ...Array.from({ length: 29 }, (_, i) => `plain-${String(i + 12).padStart(4, '0')}`),
+      'recent-0001',
+    ]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a reservation that drops every entry of a blob counts its bytes, and drops no entry more', async () => {
+  const h = await harness();
+  try {
+    await h.db.prepare("UPDATE scopes SET byte_limit = 1000 WHERE scope_id = 'test'").run();
+    // A blob of 300 bytes whose 3 entries were all used long ago, and 40 entries without a blob.
+    await h.db
+      .prepare(`INSERT INTO blobs (scope_id, name, object, size, stored_at)
+        VALUES ('test', 'old', 'v2_/test/old/blob', 300, unixepoch())`)
+      .run();
+    await fill(h, 'test', 'copy', 3, 1, 'old', 5000);
+    await fill(h, 'test', 'plain', 40, 10, null, 1000);
+    assert.equal(await state(h), 'entries=43 blobs=1 uploads=0 garbage=0 charged=703');
+    // 500 more bytes need 203 freed. The three copies free 3 bytes and the blob's 300.
+    await reserve(h.db, await getScope(h.db, 'test'), writer(), 500);
+    assert.equal(await state(h), 'entries=40 blobs=0 uploads=1 garbage=4 charged=900');
+  } finally {
+    await h.close();
+  }
+});
+
+test('the entries a store drops after its publication free no blob that its new entry names', async () => {
+  const h = await harness();
+  try {
+    await h.db.prepare("UPDATE scopes SET byte_limit = 2000 WHERE scope_id = 'test'").run();
+    // A blob of 400 bytes, named by 346 entries, and 100 entries without a blob that were used
+    // after them. All of them carry times ahead of the clock, as after a clock that stepped back,
+    // so the entry that the store adds is the least recently used by its recorded time.
+    await h.db
+      .prepare(`INSERT INTO blobs (scope_id, name, object, size, stored_at)
+        VALUES ('test', 'shared', 'v2_/test/shared/blob', 400, unixepoch())`)
+      .run();
+    await fill(h, 'test', 'copy', 346, 1, 'shared', -1000);
+    await fill(h, 'test', 'plain', 100, 10, null, -5000);
+    assert.equal(await state(h), 'entries=446 blobs=1 uploads=0 garbage=0 charged=1746');
+    // A small store adds 754 bytes under the blob's name, and takes the namespace 500 bytes past
+    // its limit. Its entry stays out of the rounds and still names the blob, so no copy frees
+    // the blob's 400 bytes, although none of the entries in the rounds that name it comes after
+    // the last copy. Three rounds drop 336 copies. The fourth drops the last 10 and 16 of the
+    // other entries: counting the blob for the last copy would end it at the copies, 154 bytes
+    // over the limit with no round left.
+    const scope = await getScope(h.db, 'test');
+    await publish(h.db, unreserved(scope, writer()), {
+      key: bytes('new'),
+      valueSize: 754,
+      blob: 'shared',
+      blobSize: null,
+    });
+    assert.equal(await state(h), 'entries=85 blobs=1 uploads=0 garbage=362 charged=1994');
+    assert.deepEqual((await keysOf(h)).slice(0, 2), ['new', 'plain-0017']);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a reservation drops entries until it fits, past the first rounds', async () => {
+  const h = await harness();
+  try {
+    // 2,000 entries of 10 bytes fill the namespace.
+    await fill(h, 'test', 'entry', 2000, 10, null, 100000);
+    await h.db.prepare("UPDATE scopes SET byte_limit = 20000 WHERE scope_id = 'test'").run();
+    assert.equal(await state(h), 'entries=2000 blobs=0 uploads=0 garbage=0 charged=20000');
+    // The store needs the bytes of 1,500 entries. It isn't refused for volume, and it drops the
+    // 1,500 least recently used and no other.
+    await reserve(h.db, await getScope(h.db, 'test'), writer(), 15000);
+    assert.equal(await state(h), 'entries=500 blobs=0 uploads=1 garbage=1500 charged=20000');
+    assert.equal((await keysOf(h))[0], 'entry-1501');
+  } finally {
+    await h.close();
+  }
+});
+
 test('a reservation fails with 503 (capacity) and drops nothing when uploads in flight hold the room it needs', async () => {
   const h = await harness();
   try {
@@ -2040,6 +2251,107 @@ test('a store with new bytes for a blob name leaves the old blob in place when i
     } finally {
       await h.close();
     }
+  }
+});
+
+test('a small store that fails while its value is on its way to R2 deletes the object once it is written', async () => {
+  const h = await harness();
+  try {
+    const original = await h.mf.getBindings<Env>();
+    // The write of the value takes longer than the store's deadline, and lands after it.
+    let landed: Promise<unknown> | undefined;
+    const bucket = replaced(original.ARTIFACTS, {
+      put: (...args: Parameters<R2Bucket['put']>) =>
+        (landed = new Promise((resolve) => setTimeout(resolve, 400)).then(() =>
+          original.ARTIFACTS.put(...args),
+        )),
+    });
+    const pending: Promise<unknown>[] = [];
+    const deadline = new Deadline(100);
+    try {
+      await assert.rejects(
+        store(
+          await storeRequest({ key: bytes('K'), value: bytes('value') }),
+          { ...original, ARTIFACTS: bucket },
+          { waitUntil: (promise) => pending.push(promise) },
+          await getScope(h.db, 'test'),
+          writer(),
+          defaults,
+          deadline,
+          new Observations(),
+        ),
+        { status: 503, code: 'deadline' },
+      );
+      await Promise.all(pending);
+      await landed;
+    } finally {
+      deadline.dispose();
+    }
+    // The delete waits for the write. Sent first, it would find nothing, and the write would then
+    // leave an object that no row names.
+    assert.deepEqual(await objects(h), []);
+    assert.equal(await state(h), 'entries=0 blobs=0 uploads=0 garbage=0 charged=0');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a small store that fails while its blob is on its way to R2 deletes its value and its blob once the blob is written', async () => {
+  const h = await harness();
+  try {
+    const original = await h.mf.getBindings<Env>();
+    const archive = bytes('archive');
+    // R2 writes the value at once. The write of the blob takes 400 ms, and the request is cancelled
+    // 100 ms into it, which stops the store as its deadline does.
+    const cancelled = new AbortController();
+    let landed: Promise<unknown> | undefined;
+    let written = false;
+    const bucket = replaced(original.ARTIFACTS, {
+      put: (...args: Parameters<R2Bucket['put']>) => {
+        if (!args[0].endsWith('/blob')) return original.ARTIFACTS.put(...args);
+        setTimeout(() => cancelled.abort(), 100);
+        return (landed = new Promise((resolve) => setTimeout(resolve, 400))
+          .then(() => original.ARTIFACTS.put(...args))
+          .then((object) => {
+            written = true;
+            return object;
+          }));
+      },
+    });
+    const pending: Promise<unknown>[] = [];
+    const deadline = new Deadline(30000, cancelled.signal);
+    try {
+      await assert.rejects(
+        store(
+          await storeRequest(
+            { key: bytes('K'), value: bytes('value'), blob: await blobName(archive) },
+            archive,
+          ),
+          { ...original, ARTIFACTS: bucket },
+          { waitUntil: (promise) => pending.push(promise) },
+          await getScope(h.db, 'test'),
+          writer(),
+          defaults,
+          deadline,
+          new Observations(),
+        ),
+        { status: 503, code: 'deadline' },
+      );
+      // The store answers while the blob is still on its way, and leaves the cleanup for later.
+      assert.equal(written, false);
+      assert.equal(pending.length, 1);
+      await Promise.all(pending);
+      await landed;
+    } finally {
+      deadline.dispose();
+    }
+    // R2 held both objects: the value before the store failed, and the blob after it. The delete
+    // waited for the blob and took both, and no row names either.
+    assert.equal(written, true);
+    assert.deepEqual(await objects(h), []);
+    assert.equal(await state(h), 'entries=0 blobs=0 uploads=0 garbage=0 charged=0');
+  } finally {
+    await h.close();
   }
 });
 

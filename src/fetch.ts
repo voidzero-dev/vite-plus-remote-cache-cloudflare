@@ -66,12 +66,15 @@ export async function fetchEntries(
     .catch(() => unavailable());
   // Check every value before responding. A read that failed or an object of another size is a
   // fault, and the fetch fails as a whole: `503`.
+  // The check compares an object with its recorded size alone. `limits.value` bounds the value a
+  // store sends, and an operator can lower it while the namespace holds larger values. A fetch
+  // returns such a value whole: a `503` for it would fail every fetch that names its key until the
+  // entry expires. `answered` already held the answer to its budget by the recorded sizes.
   if (
     settled.some(
       (result, i) =>
         result.status === 'rejected' ||
-        (result.value !== null &&
-          (result.value.size !== entries[i]!.value_size || result.value.size > limits.value)),
+        (result.value !== null && result.value.size !== entries[i]!.value_size),
     )
   ) {
     for (const result of settled)
