@@ -215,6 +215,8 @@ env:
 
 Keep the job's checkout, Vite+ setup, dependency installation, and `vp run` build steps. For PR builds, keep `VP_REMOTE_CACHE: read` (the default when an endpoint is configured) and omit `id-token: write`, unless the namespace [allows pull request uploads](#allow-pull-request-uploads). Fork PR runs get no token and only read. Use `VP_REMOTE_CACHE=off` or `--remote-cache off` to disable remote caching. The URL is public and can also be stored as a GitHub repository variable (`VP_REMOTE_CACHE_URL`). No Cloudflare secrets or GitHub environment are required for application cache access. See the [Vite+ Remote Caching guide](https://viteplus.dev/guide/remote-caching) for custom headers, per-task opt-out (`cache: { remote: false }`), and verification steps.
 
+A fork has none of your repository's variables, so the variable is empty in a workflow that runs in a fork. `vp run` treats an empty `VP_REMOTE_CACHE_URL` as unset and, with `VP_REMOTE_CACHE` set to `read` or `read-write`, exits with `Remote caching requires cache.remote.url or VP_REMOTE_CACHE_URL`. Either put the URL in `vite.config.ts`, which a fork copies, or turn the cache off where the variable is empty: `VP_REMOTE_CACHE: ${{ vars.VP_REMOTE_CACHE_URL && 'read-write' || 'off' }}`. With the URL set, the server refuses a fork's uploads (`403` for the fork's token, `401` without one), `vp run` prints a warning for each, and the tasks succeed.
+
 ## Add or update repository bindings
 
 One deployment can serve multiple repositories. Add another public repository with a separate namespace:
