@@ -2,8 +2,8 @@ import assert from 'node:assert/strict';
 import { writeFile } from 'node:fs/promises';
 import { URL } from 'node:url';
 import { arch, platform, cpus } from 'node:os';
-import { harness, bytes } from '../test/helpers.ts';
-import { decodeEnvelope, encodeEnvelope } from '../src/cbor.ts';
+import { harness, blobName, bytes } from '../test/helpers.ts';
+import { decodeStore, encodeEnvelope } from '../src/cbor.ts';
 import { defaults, MiB } from '../src/limits.ts';
 
 // Profile only the application isolate, not the Node client or D1/R2 emulators.
@@ -96,9 +96,7 @@ try {
   }
   for (const mode of ['cold-jwks', 'warm-jwks'])
     await measure(mode, async () => {
-      const response = await h.store(bytes(mode), bytes(mode), new Uint8Array(250000), undefined, {
-        token,
-      });
+      const response = await h.store(bytes(mode), new Uint8Array(250000), undefined, { token });
       assert.equal(response.status, 200, await response.clone().text());
       await response.arrayBuffer();
     });
@@ -106,39 +104,38 @@ try {
     // Codec timings exclude JWT, blob size, and transport. Node CPU is labelled
     // separately; it must not be interpreted as Cloudflare's billed Worker CPU.
     const value = new Uint8Array(valueSize);
-    const envelope = encodeEnvelope({ key: bytes('codec'), secondary_key: bytes('codec'), value });
+    // A store's metadata names its blob.
+    const envelope = encodeEnvelope({ key: bytes('codec'), value, blob: await blobName(value) });
     // Fetch streams values from R2 without encoding them, so only store decoding is measured.
     const start = process.cpuUsage();
-    for (let i = 0; i < 100; i++) decodeEnvelope(envelope, true, defaults);
+    for (let i = 0; i < 100; i++) decodeStore(envelope, defaults);
     const cpu = process.cpuUsage(start);
     measurements.push({
       name: `cbor-decode-${valueSize}`,
       node_cpu_ms_per_operation: (cpu.user + cpu.system) / 100000,
     });
     await measure(`fetch-value-${valueSize}`, async () => {
-      assert.equal(
-        (await h.store(bytes('fetch'), bytes('fetch'), value, undefined, { token })).status,
-        200,
-      );
+      assert.equal((await h.store(bytes('fetch'), value, undefined, { token })).status, 200);
     });
     await measure(`fetch-response-${valueSize}`, async () => {
-      const response = await h.fetch(bytes('fetch'), bytes('fetch'));
+      const response = await h.fetch(bytes('fetch'));
       assert.equal(response.status, 200);
       await response.arrayBuffer();
     });
   }
   for (const blobSize of [5_000_000, 20_000_000, 50_000_000, 64 * MiB]) {
+    // The client names a blob by its hash. Hash it here, outside the measured store.
+    const blob = new Uint8Array(blobSize);
+    const name = await blobName(blob);
     for (const concurrency of [1, 2])
       await measure(`store-${blobSize}-concurrency-${concurrency}`, async () => {
         const result = await Promise.all(
           Array.from({ length: concurrency }, (_, i) =>
-            h.store(
-              bytes(`size-${blobSize}-${i}`),
-              bytes(`size-${blobSize}-${i}`),
-              new Uint8Array(defaults.value),
-              new Uint8Array(blobSize),
-              { token, blobFirst: i % 2 === 0 },
-            ),
+            h.store(bytes(`size-${blobSize}-${i}`), new Uint8Array(defaults.value), blob, {
+              token,
+              blobFirst: i % 2 === 0,
+              blobName: name,
+            }),
           ),
         );
         for (const response of result) {

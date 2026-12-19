@@ -1,15 +1,63 @@
 export const MiB = 1024 * 1024;
 export const PART_SIZE = 5 * MiB;
 export const LEASE_SECONDS = 15 * 60;
+// How long an object outlives the record that named it, and an upload its lease. A fetch or a
+// download that selected the object can still read it. The triggers in the migration use the same
+// number.
 export const GRACE_SECONDS = 10 * 60;
+// How long an entry exists after its recorded use: its namespace's retention, and half of it
+// again. A fetch leaves a use unrecorded while the recorded one is less than half a retention old,
+// so the half keeps every entry for a whole retention after its last use. The SQL in
+// `database.ts` computes the same number.
+export function keptSeconds(retentionSeconds: number): number {
+  return retentionSeconds + Math.floor(retentionSeconds / 2);
+}
+// R2 deletes an object this long after its creation, whatever names it: the bucket's lifecycle
+// rule for the object's namespace. The rule is the backstop for an object that no row names, which
+// Cron never finds. A namespace whose entries exist for longer keeps its objects two days past
+// that, so an entry that nothing uses expires before R2 takes its objects.
+export const OBJECT_AGE_SECONDS = 30 * 24 * 60 * 60;
+export const OBJECT_AGE_MARGIN_SECONDS = 2 * 24 * 60 * 60;
+export function objectAge(retentionSeconds: number): number {
+  return Math.max(OBJECT_AGE_SECONDS, keptSeconds(retentionSeconds) + OBJECT_AGE_MARGIN_SECONDS);
+}
+// The version of the HTTP API in docs/README.md, stated in `VP-Remote-Cache-Protocol`.
+export const PROTOCOL_VERSION = 2;
+export const PROTOCOL_HEADER = 'VP-Remote-Cache-Protocol';
+// A fetch reads at most this many keys, the first ones it names. Each is a bound parameter of one
+// D1 statement, which takes 100.
+export const FETCH_KEYS = 64;
+// A fetch answers with at most this many entries, unless its first key with entries holds more.
+// Each entry costs an R2 read.
+export const FETCH_ENTRIES = 128;
+// A fetch that returns an entry counts as a use of it. In a namespace within a fifth of a limit,
+// the use is recorded when the recorded time is this old, or a seventh of a retention under a
+// week: the namespace is about to drop its least recently used entries, and their order follows
+// the recorded times. A namespace with room records a use after half its retention, which is all
+// that expiry needs.
+export const USE_SECONDS = 24 * 60 * 60;
+// A store that finds the deployment within a fifth of a limit records the time, unless the
+// recorded time is younger than this: one written row an hour at most.
+export const NEAR_LIMIT_SECONDS = 60 * 60;
+// A cleanup run deletes at most this many R2 objects, which is what one R2 delete call takes.
+export const GARBAGE_BATCH = 1000;
+// A blob's name is the client's choice, within what a URL path segment carries unescaped.
+export const BLOB_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export const defaults = {
-  key: 16 * 1024,
+  key: 1024,
   value: 4 * MiB,
   metadata: 5 * MiB,
-  fetch: 40 * 1024,
+  fetch: 128 * 1024,
+  // The bytes of values in a fetch's answer. The first key with entries is answered whatever its
+  // size, and a later key is left out when its entries would take the answer past this.
+  answer: 8 * MiB,
   blob: 64 * MiB,
   store: 72 * MiB,
+  // A store whose request is at most this long reserves no bytes and writes no row before its
+  // entry, which saves two written rows and a round trip to D1. Until it publishes, its bytes are
+  // outside the namespace's byte limit.
+  unreserved: 64 * 1024,
   headers: 8 * 1024,
   deadlineMs: 120_000,
 };
@@ -22,7 +70,7 @@ export function limitsFrom(raw: string): Limits {
   const result = { ...defaults };
   for (const [name, value] of Object.entries(input)) {
     if (
-      !(name in defaults) ||
+      !Object.hasOwn(defaults, name) ||
       !Number.isSafeInteger(value) ||
       value <= 0 ||
       value > defaults[name as keyof Limits]
@@ -32,8 +80,8 @@ export function limitsFrom(raw: string): Limits {
     result[name as keyof Limits] = value;
   }
   if (
-    result.metadata < 2 * result.key + result.value + 128 ||
-    result.fetch < 2 * result.key + 128 ||
+    result.metadata < result.key + result.value + 128 ||
+    result.fetch < result.key + 128 ||
     result.store < result.metadata + result.blob + 1024
   ) {
     throw new Error('Envelope limits must accommodate field limits and framing');

@@ -1,15 +1,26 @@
 import { authorize, githubKeys, type WriteIdentity } from './auth.ts';
-import { cleanup, getScope, selectBlob } from './database.ts';
+import { cleanup, dropBlob, getScope, selectBlob } from './database.ts';
 import { errorResponse, HttpError, unavailable } from './errors.ts';
-import { fetchMetadata } from './fetch.ts';
-import { limitsFrom } from './limits.ts';
+import { fetchEntries } from './fetch.ts';
+import { limitsFrom, PROTOCOL_HEADER, PROTOCOL_VERSION } from './limits.ts';
+import { readGate } from './reads.ts';
 import { store } from './store.ts';
-import { Deadline } from './streams.ts';
-import { Admission } from './admission.ts';
+import { contentLength, Deadline } from './streams.ts';
+import { Admission, storeBytes } from './admission.ts';
 import { Observations } from './observations.ts';
 
 const keys = githubKeys();
 const admission = new Admission();
+const reads = readGate(keys);
+
+// The protocol version a client states. A request without the header comes from a version 1
+// client, which this server no longer serves: it answers such a request with a message to upgrade.
+// The client sets the value, so it decides the shape of the answer and never who may read or store.
+function clientProtocol(request: Request): number | 'invalid' {
+  const stated = request.headers.get(PROTOCOL_HEADER);
+  if (stated === null) return 1;
+  return /^[1-9][0-9]{0,5}$/.test(stated.trim()) ? Number(stated.trim()) : 'invalid';
+}
 
 export default {
   async fetch(request, env, ctx) {
@@ -20,6 +31,8 @@ export default {
     let operation = 'unknown';
     let outcome = 'error';
     let identity: WriteIdentity | undefined;
+    let reader: 'token' | 'anonymous' | undefined;
+    let waited = 0;
     let deadline: Deadline | undefined;
     let release: (() => void) | undefined;
     let response: Response;
@@ -31,7 +44,7 @@ export default {
         request.signal,
       );
       const route =
-        /^\/projects\/([a-z0-9][a-z0-9-]{0,62})\/(fetch|store|blob\/([0-9a-f-]{36}))$/.exec(
+        /^\/projects\/([a-z0-9][a-z0-9-]{0,62})\/(fetch|store|blob\/([A-Za-z0-9][A-Za-z0-9._-]{0,127}))$/.exec(
           url.pathname,
         );
       const namespaces: unknown = JSON.parse(env.NAMESPACES);
@@ -48,25 +61,65 @@ export default {
       }
       if (!known || url.search || request.method !== (operation === 'blob' ? 'GET' : 'POST'))
         throw new HttpError(404, 'unknown_route');
-      release = await admission.acquire(operation === 'store', deadline.abortSignal);
-      const scope = await deadline.run(getScope(env.INDEX, scopeId, stats));
+      const client = clientProtocol(request);
+      if (client === 'invalid' || client < PROTOCOL_VERSION)
+        throw new HttpError(400, 'client_version');
+      // A store is admitted by the bytes it can buffer, which its length bounds. One without a
+      // usable length is refused before it reads a byte of its body, so it weighs the least.
+      let length = 0;
+      if (operation === 'store')
+        try {
+          length = contentLength(request, limits.store) ?? 0;
+        } catch {}
+      const arrived = Date.now();
+      release = await admission.acquire(
+        operation === 'store',
+        deadline.abortSignal,
+        operation === 'store' ? storeBytes(length, limits) : 0,
+      );
+      waited = Date.now() - arrived;
       if (operation === 'store') {
+        // Only a store needs the namespace's policy. A read checks the switches in its own query.
+        const scope = await deadline.run(getScope(env.INDEX, scopeId, stats));
         identity = await deadline.run(authorize(request, scope, keys));
         response = await store(request, env, ctx, scope, identity, limits, deadline, stats);
         outcome = 'stored';
       } else if (operation === 'fetch') {
-        const result = await fetchMetadata(request, env, ctx, scopeId, limits, deadline, stats);
-        response = result.response;
-        outcome = result.kind;
+        const within = deadline;
+        response = await fetchEntries(
+          request,
+          env,
+          ctx,
+          scopeId,
+          limits,
+          deadline,
+          stats,
+          async (keys) => {
+            reader = await within.run(reads(request, env, scopeId, keys, stats));
+          },
+        );
+        outcome = 'hit';
       } else {
+        reader = await deadline.run(reads(request, env, scopeId, 1, stats));
         const selected = await deadline.run(selectBlob(env.INDEX, scopeId, route[3]!, stats));
         if (!selected) throw new HttpError(404, 'blob_missing');
         stats.r2_operations++;
         const object = await deadline
-          .run(env.ARTIFACTS.get(selected.blob_object))
+          .run(env.ARTIFACTS.get(selected.object))
           .catch(() => unavailable());
-        if (!object) throw new HttpError(404, 'blob_missing');
-        if (object.size !== selected.blob_size) unavailable();
+        if (!object) {
+          // R2 deleted the object by age. Its row goes too, after the response, so that the next
+          // store sends the bytes again. Left in place, it would let stores share a blob that no
+          // download can read.
+          const gone = selected.object;
+          ctx.waitUntil(
+            dropBlob(env.INDEX, scopeId, route[3]!, gone).catch(() => {
+              console.warn(JSON.stringify({ operation: 'blob', error: 'drop_missing_failed' }));
+            }),
+          );
+          throw new HttpError(404, 'blob_missing');
+        }
+        if (object.size !== selected.size) unavailable();
         response = new Response(object.body, {
           headers: {
             'Content-Type': 'application/octet-stream',
@@ -83,6 +136,9 @@ export default {
       deadline?.dispose();
       release?.();
     }
+    // Every answer states the protocol version, an error included: a client takes an answer
+    // without it as a version 1 server's.
+    response.headers.set(PROTOCOL_HEADER, String(PROTOCOL_VERSION));
     response.headers.set('X-Request-Id', id);
     response.headers.set('X-Remote-Cache-Deployment', env.DEPLOYMENT_ID ?? 'local');
     const sample = Math.min(1, Math.max(0, Number(env.LOG_SAMPLE_RATE) || 0));
@@ -93,13 +149,18 @@ export default {
           request_id: id,
           scope: scopeId,
           operation,
+          client_protocol: clientProtocol(request),
           status: response.status,
           outcome,
           ...(response.status >= 400 ? { error_class: outcome } : {}),
           response_bytes: Number(response.headers.get('Content-Length') ?? 0),
           duration_ms: Date.now() - started,
+          // How long the request waited for room in its isolate.
+          admission_ms: waited,
           ...stats.toJSON(),
           ...(stats.d1_storage_bytes >= 400000000 ? { warning: 'd1_storage_400mb' } : {}),
+          // How a read passed the read limit: with a `token` of the repository, or `anonymous`.
+          ...(reader ? { reader } : {}),
           ...(identity
             ? {
                 repository_id: identity.repository_id,
@@ -108,7 +169,9 @@ export default {
                 run_attempt: identity.run_attempt,
                 sha: identity.sha,
                 event_name: identity.event_name,
+                ref: identity.ref,
                 head_ref: identity.head_ref,
+                base_ref: identity.base_ref,
               }
             : {}),
         }),

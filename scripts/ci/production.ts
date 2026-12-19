@@ -37,7 +37,7 @@ const repositoriesFile = new URL('../../.github/production-repositories.jsonc', 
 
 export interface ProductionRepository {
   repository: string;
-  // Also accept uploads from same-repository `pull_request` runs that target the default branch.
+  // Also accept uploads from same-repository `pull_request` runs, whatever their base branch.
   pullRequests: boolean;
 }
 

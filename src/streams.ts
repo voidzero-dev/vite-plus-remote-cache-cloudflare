@@ -39,15 +39,20 @@ export class Deadline {
   }
 }
 
+// Read `source` whole, up to `limit` bytes. `most` is a smaller bound the caller knows, such as the
+// length of the request that holds the source: the buffer is no larger than it, so a small store
+// doesn't allocate the limit.
 export async function collect(
   source: AsyncIterable<Uint8Array>,
   limit: number,
+  most = limit,
 ): Promise<Uint8Array<ArrayBuffer>> {
   let size = 0;
   // Fixed-capacity accumulation also bounds bookkeeping for one-byte chunks.
-  const buffer = new Uint8Array(limit);
+  const buffer = new Uint8Array(Math.min(limit, most));
   for await (const chunk of source) {
     if (chunk.length > limit - size) tooLarge();
+    if (chunk.length > buffer.length - size) badRequest();
     buffer.set(chunk, size);
     size += chunk.length;
   }

@@ -1,52 +1,103 @@
 import assert from 'node:assert/strict';
 import { test } from 'vite-plus/test';
 import { harness } from './helpers.ts';
-import { runSuite } from '../scripts/e2e/suite.ts';
+import { runSuite, type Report } from '../scripts/e2e/suite.ts';
 import { retireTestData, seedManual, type Admin } from '../scripts/e2e/fixtures.ts';
 import { githubTokens, settingsFrom } from '../scripts/ci.ts';
 
+// The event of a run decides what its token may do. A manual run's is refused, a pull request's
+// stores while the namespace takes pull request uploads, and a push's stores.
 const modes = [
-  { mode: 'read-only smoke', writes: false, full: false, checks: 8, runs: 2 },
-  { mode: 'push smoke', writes: true, full: false, checks: 13, runs: 2 },
-  { mode: 'push full', writes: true, full: true, checks: 14, runs: 1 },
+  { mode: 'manual smoke', event: 'workflow_dispatch', full: false, checks: 11, runs: 2 },
+  { mode: 'pull request smoke', event: 'pull_request', full: false, checks: 13, runs: 2 },
+  { mode: 'push smoke', event: 'push', full: false, checks: 18, runs: 2 },
+  { mode: 'push full', event: 'push', full: true, checks: 19, runs: 1 },
 ];
+// The limit on anonymous reads of the local deployment, in keys a minute: 32 fetches of 64 keys.
+// Every request of a run comes from one address, and the other checks read far fewer keys of a
+// namespace in a minute.
+const readLimit = 2048;
 
-for (const { mode, writes, full, checks, runs } of modes)
+type Harness = Awaited<ReturnType<typeof harness>>;
+
+// The administrator of a deployment, as the suite uses it, and the rows that D1 counts as written
+// by its statements.
+function administrator(h: Harness): { admin: Admin; written: () => number } {
+  let written = 0;
+  const admin: Admin = {
+    async sql(sql, params = []) {
+      // The suite polls with these statements while it waits for Cron.
+      if (/^SELECT (seq FROM entries|object FROM garbage) WHERE /.test(sql)) await h.cron();
+      const result = await h.db
+        .prepare(sql)
+        .bind(...params)
+        .all();
+      written += result.meta.rows_written;
+      return result.results;
+    },
+    async put(key, value) {
+      await h.bucket.put(key, value);
+    },
+    async delete(key) {
+      await h.bucket.delete(key);
+    },
+    async exists(key) {
+      return (await h.bucket.head(key)) !== null;
+    },
+  };
+  return { admin, written: () => written };
+}
+
+// The suite's requests, sent to the harness.
+function requests(h: Harness): (url: string, init?: RequestInit) => Promise<Response> {
+  return async (url, init) => {
+    // Serialize Node FormData before crossing Miniflare's fetch implementation. A body
+    // that the suite streams stays a stream, so it reaches the Worker without a
+    // `Content-Length`, as it does on Cloudflare.
+    const request = new Request(url, init);
+    const body =
+      request.method === 'GET'
+        ? {}
+        : init?.body instanceof ReadableStream
+          ? { body: request.body, duplex: 'half' as const }
+          : { body: await request.arrayBuffer() };
+    const response = await h.mf.dispatchFetch(url, {
+      method: request.method,
+      headers: Object.fromEntries(request.headers),
+      ...body,
+    });
+    return new Response(await response.arrayBuffer(), {
+      status: response.status,
+      headers: response.headers,
+    });
+  };
+}
+
+// The namespaces of staging beside `test` and `other`. Staging turns pull request uploads on for
+// its namespaces.
+async function staging(h: Harness): Promise<void> {
+  for (const scope of ['e2e', 'manual', 'limited'])
+    await h.db
+      .prepare(`INSERT INTO scopes
+      (scope_id, endpoint, repository, repository_id, repository_owner_id, pull_requests)
+      VALUES (?, ?, 'owner/repo', '123', '456', 1)`)
+      .bind(scope, `https://cache.example.com/projects/${scope}`)
+      .run();
+}
+
+for (const { mode, event, full, checks, runs } of modes)
   test(`deployed HTTP suite runs against workerd: ${mode}`, async () => {
+    const writes = event === 'push';
+    const pullRequest = event === 'pull_request';
     const h = await harness({
       deploymentId: 'suite-local',
-      namespaces: ['test', 'other', 'e2e', 'manual'],
+      namespaces: ['test', 'other', 'e2e', 'manual', 'limited'],
+      readLimit,
     });
     try {
-      for (const scope of ['e2e', 'manual'])
-        await h.db
-          .prepare(`INSERT INTO scopes
-      (scope_id, endpoint, repository, repository_id, repository_owner_id, branch)
-      VALUES (?, ?, 'owner/repo', '123', '456', 'refs/heads/main')`)
-          .bind(scope, `https://cache.example.com/projects/${scope}`)
-          .run();
-      const admin: Admin = {
-        async sql(sql, params = []) {
-          if (sql.startsWith('SELECT generation_id FROM generations WHERE generation_id = ?'))
-            await (await h.mf.getWorker()).scheduled();
-          return (
-            await h.db
-              .prepare(sql)
-              .bind(...params)
-              .all()
-          ).results;
-        },
-        async put(key, value) {
-          await h.bucket.put(key, value);
-        },
-        async delete(key) {
-          await h.bucket.delete(key);
-        },
-        async exists(key) {
-          return (await h.bucket.head(key)) !== null;
-        },
-      };
-      // Reuse storage for consecutive smoke runs, including previous test generations.
+      await staging(h);
+      const { admin, written } = administrator(h);
+      // Reuse storage for consecutive smoke runs, including previous test entries.
       for (let attempt = 0; attempt < runs; attempt++) {
         const manual = await seedManual(admin, 'suite-local');
         const report = await runSuite({
@@ -54,28 +105,21 @@ for (const { mode, writes, full, checks, runs } of modes)
           deployment: 'suite-local',
           admin,
           writes,
+          ...(pullRequest ? { pullRequest: 'feature/cache' } : {}),
           full,
           cron: full,
+          readLimit,
           cronTimeoutMs: 5000,
           pollMs: 1,
           token: (aud) =>
             h.token({
               aud,
-              ...(writes ? {} : { event_name: 'pull_request', ref: 'refs/pull/718/merge' }),
+              event_name: event,
+              ...(pullRequest
+                ? { ref: 'refs/pull/718/merge', head_ref: 'feature/cache', base_ref: 'main' }
+                : {}),
             }),
-          async request(url, init) {
-            // Serialize Node FormData before crossing Miniflare's fetch implementation.
-            const request = new Request(url, init);
-            const response = await h.mf.dispatchFetch(url, {
-              method: request.method,
-              headers: Object.fromEntries(request.headers),
-              ...(request.method === 'GET' ? {} : { body: await request.arrayBuffer() }),
-            });
-            return new Response(await response.arrayBuffer(), {
-              status: response.status,
-              headers: response.headers,
-            });
-          },
+          request: requests(h),
         });
         assert.equal(report.results.length, checks);
         assert.ok(report.results.every((result) => result.status === 'passed'));
@@ -83,22 +127,136 @@ for (const { mode, writes, full, checks, runs } of modes)
           report.results.some((result) => result.name.startsWith('real Cron')),
           full,
         );
+        // Retirement expires the suite's entries and keeps the manual fixture.
         await retireTestData(admin);
+        assert.deepEqual(
+          await admin.sql(
+            "SELECT count(*) AS live FROM entries WHERE scope_id IN ('e2e', 'other') AND used_at > 0",
+          ),
+          [{ live: 0 }],
+        );
         assert.ok(await admin.exists(manual.valueObject));
         assert.ok(await admin.exists(manual.blobObject));
-        assert.equal(
-          (
-            await admin.sql('SELECT state FROM generations WHERE generation_id = ?', [
-              manual.generation,
-            ])
-          )[0]?.['state'],
-          'ready',
+        assert.deepEqual(
+          await admin.sql('SELECT used_at > 0 AS live FROM entries WHERE value_object = ?', [
+            manual.valueObject,
+          ]),
+          [{ live: 1 }],
         );
+        // A repeated retirement leaves the retired rows alone: it writes no row.
+        const retired = written();
+        await retireTestData(admin);
+        assert.equal(written(), retired);
       }
+      // No store that the server refused left an upload behind.
+      assert.deepEqual(await admin.sql('SELECT count(*) AS left FROM uploads'), [{ left: 0 }]);
+      // Cron removes what the runs retired: each run takes a batch of entries with their value
+      // objects, and the blobs' objects once their grace period ends. The namespace then holds no
+      // object and is charged for nothing.
+      for (let run = 0; run < 8; run++) {
+        await h.db.prepare('UPDATE garbage SET delete_after = 0').run();
+        await h.cron();
+      }
+      assert.deepEqual(
+        await admin.sql("SELECT charged_bytes, entry_count FROM scopes WHERE scope_id = 'e2e'"),
+        [{ charged_bytes: 0, entry_count: 0 }],
+      );
+      assert.deepEqual((await h.bucket.list({ prefix: 'v2_/e2e/' })).objects, []);
     } finally {
       await h.close();
     }
   });
+
+test('the suite checks the read limit only of a deployment that has one, and fails when no read is refused', async () => {
+  // This deployment has no limit: its Worker has no `READS` binding.
+  const h = await harness({
+    deploymentId: 'suite-local',
+    namespaces: ['test', 'other', 'e2e', 'manual', 'limited'],
+  });
+  const check = 'anonymous reads past the limit get 429';
+  try {
+    await staging(h);
+    const { admin } = administrator(h);
+    await seedManual(admin, 'suite-local');
+    let recorded: Report | undefined;
+    let flood = 0;
+    const send = requests(h);
+    const run = (limit?: number) =>
+      runSuite({
+        origin: 'https://cache.example.com',
+        deployment: 'suite-local',
+        admin,
+        writes: false,
+        full: false,
+        cron: false,
+        ...(limit === undefined ? {} : { readLimit: limit }),
+        pollMs: 1,
+        token: (aud) => h.token({ aud, event_name: 'workflow_dispatch' }),
+        request(url, init) {
+          if (url.endsWith('/projects/limited/fetch')) flood++;
+          return send(url, init);
+        },
+        async record(report) {
+          recorded = report;
+        },
+      });
+    // Without a limit the suite has ten checks, and none of the limit.
+    const report = await run();
+    assert.equal(report.results.length, 10);
+    assert.ok(report.results.every((result) => result.status === 'passed'));
+    assert.ok(report.results.every((result) => !result.name.startsWith(check)));
+    assert.equal(flood, 0);
+    // Told of a limit of 128 keys that the deployment doesn't have, the suite sends its fetches
+    // of 64 keys 16 at a time, stops once they name seven times the limit, and fails.
+    await assert.rejects(run(128), new RegExp(`Cloudflare e2e failed: ${check}`));
+    assert.equal(flood, 16);
+    assert.deepEqual(
+      recorded!.results.filter((result) => result.status === 'failed').map((result) => result.name),
+      [
+        'anonymous reads past the limit get 429, and a read with a token of the repository is served',
+      ],
+    );
+    assert.equal(recorded!.results.at(-1)!.error, 'Assertion failed');
+  } finally {
+    await h.close();
+  }
+});
+
+test('retirement ends the lease of an upload in flight in the namespaces of the suite, and a repeat writes no row', async () => {
+  const h = await harness();
+  try {
+    const { admin, written } = administrator(h);
+    // An upload in flight and one whose lease ended long ago in a namespace of the suite, and an
+    // upload in flight in a namespace that the suite leaves alone.
+    for (const [id, scope, lease] of [
+      ['running', 'other', 'unixepoch() + 900'],
+      ['ended', 'other', '100'],
+      ['kept', 'test', 'unixepoch() + 900'],
+    ] as const)
+      await h.db
+        .prepare(`INSERT INTO uploads (upload_id, scope_id, policy_version, token_exp, lease_until, value_object, blob_object, charged_bytes)
+        SELECT ?1, scope_id, policy_version, unixepoch() + 300, ${lease}, ?1 || '/value', ?1 || '/blob', 0
+        FROM scopes WHERE scope_id = ?2`)
+        .bind(id, scope)
+        .run();
+    const leases = () =>
+      admin.sql(`SELECT upload_id, CASE WHEN lease_until > unixepoch() THEN 'runs'
+        WHEN lease_until > unixepoch() - 60 THEN 'ended now' ELSE 'ended long ago' END AS lease
+        FROM uploads ORDER BY upload_id`);
+    await retireTestData(admin);
+    assert.deepEqual(await leases(), [
+      { upload_id: 'ended', lease: 'ended long ago' },
+      { upload_id: 'kept', lease: 'runs' },
+      { upload_id: 'running', lease: 'ended now' },
+    ]);
+    // The one upload whose lease ran is the one row written.
+    assert.equal(written(), 1);
+    await retireTestData(admin);
+    assert.equal(written(), 1);
+  } finally {
+    await h.close();
+  }
+});
 
 test('CI shares persistent staging across events and only permits writes on default-branch pushes', () => {
   const env = {

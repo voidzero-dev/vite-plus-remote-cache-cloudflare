@@ -46,6 +46,12 @@
       "CACHE_PROFILE": {
         "description": "Use `free` by default. Choose `paid` for a larger cleanup batch on Workers Paid. This does not change your subscription."
       },
+      "CACHE_ANONYMOUS_READS": {
+        "description": "Keys a minute that one address may read without a GitHub token of the repository. Use `off` for no limit."
+      },
+      "READS": {
+        "description": "Rate limit on reads without a token. Setup replaces its limit with `CACHE_ANONYMOUS_READS`."
+      },
       "INDEX": {
         "description": "Dedicated D1 database for cache metadata and repository authorization."
       },

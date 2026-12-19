@@ -85,7 +85,7 @@ export function cloudflareAdmin(config: Config): Admin {
   // This is the authenticated object API behind `cf r2 objects`.
   // Binary responses cannot pass through the operator's JSON API adapter.
   async function object(key: string, method: string, value?: Uint8Array) {
-    if (!/^(e2e|other|manual)\/[a-f0-9-]{36}\/(value|blob)$/.test(key))
+    if (!/^v2_\/(e2e|other|manual)\/[a-f0-9-]{36}\/(value|blob)$/.test(key))
       throw new Error('Invalid fixture object key');
     const response = await fetch(
       `https://api.cloudflare.com/client/v4/accounts/${account}/r2/buckets/${bucket}/objects/${key}`,
@@ -165,16 +165,7 @@ async function deploy(settings: Settings): Promise<Deployment> {
       subdomain: settings.subdomain,
       profile: settings.profile,
       bindings: { e2e: settings.repository },
-      setupArgs: [
-        '--retention-days',
-        '1',
-        '--byte-limit',
-        '2000000000',
-        '--entry-limit',
-        '1000',
-        '--association-limit',
-        '2000',
-      ],
+      setupArgs: ['--retention-days', '1', '--byte-limit', '2000000000', '--entry-limit', '1000'],
       async prepare(config, io) {
         checkConfig(config, settings);
         const existing = await query(
@@ -185,7 +176,7 @@ async function deploy(settings: Settings): Promise<Deployment> {
         if (
           existing.some(
             (scope) =>
-              !['e2e', 'other', 'manual'].includes(String(scope['scope_id'])) ||
+              !['e2e', 'other', 'manual', 'limited'].includes(String(scope['scope_id'])) ||
               scope['repository_id'] !== settings.repositoryId ||
               scope['endpoint'] !== `${settings.origin}/projects/${String(scope['scope_id'])}`,
           )
@@ -193,24 +184,26 @@ async function deploy(settings: Settings): Promise<Deployment> {
           throw new Error(
             'CI resources must contain only this repository’s verification namespaces',
           );
-        for (const scope of ['other', 'manual'])
+        // `limited` holds no data: it takes the flood of the check of the read limit.
+        for (const scope of ['other', 'manual', 'limited'])
           await query(
             io,
             config,
             `INSERT INTO scopes
-    (scope_id, endpoint, repository, repository_id, repository_owner_id, branch, retention_seconds)
-    SELECT ?, ?, repository, repository_id, repository_owner_id, branch, 86400 FROM scopes WHERE scope_id = 'e2e'
+    (scope_id, endpoint, repository, repository_id, repository_owner_id, retention_seconds)
+    SELECT ?, ?, repository, repository_id, repository_owner_id, 86400 FROM scopes WHERE scope_id = 'e2e'
     ON CONFLICT(scope_id) DO NOTHING`,
             [scope, `${settings.origin}/projects/${scope}`],
           );
         // Recover policy changes left by an interrupted e2e run. These resources belong to CI only.
-        // PR runs check that pull request tokens cannot upload, so keep that opt-in off.
         await query(io, config, 'UPDATE deployment SET enabled = 1, writes_enabled = 1');
+        // A namespace takes no pull request uploads by default. PR runs check that a pull request
+        // token stores, and that it can't once the namespace turns them off, so turn them on.
         await query(
           io,
           config,
-          `UPDATE scopes SET enabled = 1, writes_enabled = 1, pull_requests = 0,
-    byte_limit = 2000000000, entry_limit = 1000, association_limit = 2000`,
+          `UPDATE scopes SET enabled = 1, writes_enabled = 1, pull_requests = 1,
+    byte_limit = 2000000000, entry_limit = 1000`,
         );
       },
     },
@@ -218,10 +211,7 @@ async function deploy(settings: Settings): Promise<Deployment> {
   );
   const fixture = await seedManual(cloudflareAdmin(result.config), settings.deployment);
   await mkdir(resultsDir, { recursive: true });
-  await writeFile(
-    new URL('manual-fetch.cbor', resultsDir),
-    encode({ key: fixture.key, secondary_key: fixture.secondary }),
-  );
+  await writeFile(new URL('manual-fetch.cbor', resultsDir), encode({ keys: [fixture.key] }));
   await writeFile(
     new URL('manual-manifest.json', resultsDir),
     JSON.stringify(
@@ -229,7 +219,7 @@ async function deploy(settings: Settings): Promise<Deployment> {
         deployment: settings.deployment,
         source_sha: settings.sha,
         endpoint: `${settings.origin}/projects/manual`,
-        blob_url: `${settings.origin}/projects/manual/blob/${fixture.blobId}`,
+        blob_url: `${settings.origin}/projects/manual/blob/${fixture.blobName}`,
         value_utf8: Buffer.from(fixture.value).toString(),
         blob_utf8: Buffer.from(fixture.blob!).toString(),
       },
@@ -250,6 +240,8 @@ async function verify(settings: Settings): Promise<void> {
   const config = await operatorIO.readConfig();
   checkConfig(config, settings);
   const admin = cloudflareAdmin(config);
+  // The limit that setup wrote for the deployed Worker. A deployment without one has no check.
+  const limit = config.ratelimits?.find((entry) => entry.name === 'READS')?.simple.limit;
   let report: Report | undefined;
   await mkdir(resultsDir, { recursive: true });
   try {
@@ -260,8 +252,12 @@ async function verify(settings: Settings): Promise<void> {
       request: fetch,
       token: githubTokens(process.env),
       writes: settings.writes,
+      ...(settings.event === 'pull_request' && process.env['GITHUB_HEAD_REF']
+        ? { pullRequest: process.env['GITHUB_HEAD_REF'] }
+        : {}),
       full: false,
       cron: false,
+      ...(limit === undefined ? {} : { readLimit: limit }),
       async record(value) {
         report = value;
         await writeFile(new URL('report.json', resultsDir), JSON.stringify(report, null, 2) + '\n');

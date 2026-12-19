@@ -70,23 +70,54 @@ export interface WriteIdentity {
   run_attempt?: string;
   sha?: string;
   event_name?: string;
+  ref?: string;
   head_ref?: string;
+  base_ref?: string;
 }
 
-export async function authorize(
-  request: Request,
-  scope: Scope,
-  keys: JWTVerifyGetKey,
-): Promise<WriteIdentity> {
+// Whether the write policy admits the run that the token signs. The event decides, with no list of
+// branches.
+// - A `push` to any branch of the repository stores.
+// - A `pull_request` run stores, whatever its base, in a namespace that takes pull requests. GitHub
+//   signs `ref` `refs/pull/<number>/merge` for it. The `closed` run of a merged pull request has the
+//   base branch in `ref` and is refused. A fork's pull request carries the base repository's IDs
+//   too: only GitHub withholding `id-token: write` from it keeps it out.
+// Every other event is refused: `pull_request_target` and `workflow_run` run on a branch's ref and
+// can build other code, a `merge_group` run builds a commit that may never reach its branch, and
+// scheduled and manual runs and runs on tags get nothing either. A merge queue's branch is a
+// branch, so a workflow that also runs on `push` for it stores, like a push to any branch that
+// nobody reads. A writer the policy admits is trusted with every key: the server never reads a
+// key, so it can't hold a run to its own branch's.
+function admitted(payload: JWTPayload, scope: Scope): boolean {
+  const { ref } = payload;
+  if (typeof ref !== 'string' || payload.ref_type !== 'branch') return false;
+  if (payload.event_name === 'push') return ref.startsWith('refs/heads/');
+  if (payload.event_name === 'pull_request')
+    return scope.pull_requests === 1 && /^refs\/pull\/[1-9][0-9]*\/merge$/.test(ref);
+  return false;
+}
+
+// What a namespace's row says about its repository. A token is checked against it.
+export type Repository = Pick<Scope, 'endpoint' | 'repository_id' | 'repository_owner_id'>;
+
+// The token a request carries, if it has the shape of one.
+function bearer(request: Request): string | null {
   const authorization = request.headers.get('Authorization');
   if (
     !authorization ||
     authorization.length > 16 * 1024 ||
     !/^Bearer [A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/i.test(authorization)
-  ) {
-    throw new HttpError(401, 'invalid_token');
-  }
-  const token = authorization.slice(7);
+  )
+    return null;
+  return authorization.slice(7);
+}
+
+// The claims of a token that GitHub signed and that is valid now. Anything else is a `401`, and
+// keys that can't be fetched are a `503`.
+async function verified(
+  token: string,
+  keys: JWTVerifyGetKey,
+): Promise<JWTPayload & { exp: number }> {
   let payload: JWTPayload;
   try {
     const header = decodeProtectedHeader(token);
@@ -142,29 +173,54 @@ export async function authorize(
   ) {
     throw new HttpError(401, 'invalid_token');
   }
-  // A `push` must update the registered branch. A namespace that opts in also accepts
-  // `pull_request` runs whose PR targets that branch. For those, GitHub signs `ref`
-  // `refs/pull/<number>/merge`, `ref_type` `branch`, and the target branch's short name (`main`)
-  // in `base_ref`. The `closed` run of a merged PR has the base branch in `ref` and is denied.
-  // Fork PR runs carry the base repository's IDs too; only GitHub withholding `id-token: write`
-  // from them keeps them out.
-  const event =
-    payload.event_name === 'push'
-      ? payload.ref === scope.branch
-      : payload.event_name === 'pull_request' &&
-        scope.pull_requests === 1 &&
-        typeof payload.ref === 'string' &&
-        /^refs\/pull\/[1-9][0-9]*\/merge$/.test(payload.ref) &&
-        typeof payload.base_ref === 'string' &&
-        `refs/heads/${payload.base_ref}` === scope.branch;
+  return { ...payload, exp };
+}
+
+// Whether the token is one of the namespace's repository, requested for the namespace's endpoint.
+// A workflow chooses its token's audience, so the audience alone proves nothing: a run in any
+// repository can ask GitHub for a token with this endpoint in it.
+function ofRepository(payload: JWTPayload, repository: Repository): boolean {
+  return (
+    payload.aud === repository.endpoint &&
+    payload.repository_id === repository.repository_id &&
+    payload.repository_owner_id === repository.repository_owner_id
+  );
+}
+
+// Whether a read carries a token of the namespace's repository: the time its token expires, or
+// `null`. Reads are public, so a token that fails any check makes the read an anonymous one, and
+// so do keys that can't be fetched. The write policy doesn't apply: a run of any event reads.
+// `repository` is asked only for a token that GitHub signed.
+export async function reader(
+  request: Request,
+  keys: JWTVerifyGetKey,
+  repository: () => Promise<Repository | null>,
+): Promise<number | null> {
+  const token = bearer(request);
+  if (!token) return null;
+  try {
+    const payload = await verified(token, keys);
+    const namespace = await repository();
+    return namespace && ofRepository(payload, namespace) ? payload.exp : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function authorize(
+  request: Request,
+  scope: Scope,
+  keys: JWTVerifyGetKey,
+): Promise<WriteIdentity> {
+  const token = bearer(request);
+  if (!token) throw new HttpError(401, 'invalid_token');
+  const payload = await verified(token, keys);
+  const { exp } = payload;
   if (
     !scope.writes_enabled ||
-    payload.aud !== scope.endpoint ||
-    payload.repository_id !== scope.repository_id ||
-    payload.repository_owner_id !== scope.repository_owner_id ||
+    !ofRepository(payload, scope) ||
     payload.repository_visibility !== 'public' ||
-    payload.ref_type !== 'branch' ||
-    !event
+    !admitted(payload, scope)
   ) {
     throw new HttpError(403, 'write_policy');
   }
@@ -175,7 +231,9 @@ export async function authorize(
     'run_attempt',
     'sha',
     'event_name',
+    'ref',
     'head_ref',
+    'base_ref',
   ] as const) {
     const value = payload[name];
     if (typeof value === 'string' && value && value.length <= 512) identity[name] = value;
