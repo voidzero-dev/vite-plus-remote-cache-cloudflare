@@ -426,7 +426,7 @@ Cron runs every five minutes, as before, and does three jobs. Each is safe to re
 **R2 lifecycle.** The operator installs:
 
 - one rule for the whole bucket that aborts unfinished multipart uploads after one day, the backstop for an upload whose ID was never recorded
-- one rule per namespace, with prefix `v2_/<namespace>/`, that deletes its objects at their age limit (section 6): 30 days, or the namespace's retention plus two days where that is longer
+- one rule per namespace, with prefix `v2_/<namespace>/`, that deletes its objects at their age limit (section 6): 30 days, or two days past a retention and a half where that is longer
 - one rule per namespace, with prefix `<namespace>/`, that deletes objects after one day. Version 1 objects sit under that prefix, and the migration deleted their records. No object of this version does.
 
 `setup`, `bind`, `upgrade` and a change of `--retention-days` write the rules. R2 takes up to a day to act on a rule.
@@ -437,22 +437,22 @@ Cron runs every five minutes, as before, and does three jobs. Each is safe to re
 
 ## 8. Limits
 
-| Resource                     | RFC 0001 and RFC 0003 | This RFC                          |
-| ---------------------------- | --------------------- | --------------------------------- |
-| Key                          | 16 KiB                | 1 KiB                             |
-| Fetch request                | 40 KiB                | 128 KiB                           |
-| Keys read by a fetch         | 1                     | 64                                |
-| Values in a fetch's answer   | N × 4 MiB             | 8 MiB past the first key          |
-| Entries in a fetch's answer  | N                     | 128                               |
-| Blob name                    |                       | 128 characters                    |
-| Store without a length       | reserves 72 MiB       | `411`                             |
-| Store that reserves nothing  |                       | up to 64 KiB                      |
-| Reads without a token        | unlimited             | 6,000 keys a minute               |
-| Stores at once, per isolate  | 2                     | 40 MiB of buffers, at most 32     |
-| Eviction rounds per store    |                       | 10 before, 4 after                |
-| Entries expired per Cron run |                       | 16 (`paid`: 256)                  |
-| Objects deleted per Cron run | 16 (`paid`: 256)      | 1,000                             |
-| An object's age              | retention plus 2 days | 30 days, or retention plus 2 days |
+| Resource                     | RFC 0001 and RFC 0003 | This RFC                                |
+| ---------------------------- | --------------------- | --------------------------------------- |
+| Key                          | 16 KiB                | 1 KiB                                   |
+| Fetch request                | 40 KiB                | 128 KiB                                 |
+| Keys read by a fetch         | 1                     | 64                                      |
+| Values in a fetch's answer   | N × 4 MiB             | 8 MiB past the first key                |
+| Entries in a fetch's answer  | N                     | 128                                     |
+| Blob name                    |                       | 128 characters                          |
+| Store without a length       | reserves 72 MiB       | `411`                                   |
+| Store that reserves nothing  |                       | up to 64 KiB                            |
+| Reads without a token        | unlimited             | 6,000 keys a minute                     |
+| Stores at once, per isolate  | 2                     | 40 MiB of buffers, at most 32           |
+| Eviction rounds per store    |                       | 10 before, 4 after                      |
+| Entries expired per Cron run |                       | 16 (`paid`: 256)                        |
+| Objects deleted per Cron run | 16 (`paid`: 256)      | 1,000                                   |
+| An object's age              | retention plus 2 days | 30 days, or 1.5 × retention plus 2 days |
 
 - **1 KiB keys** are the shared cache RFC's bound: a cache version, a 32-byte digest and a branch. A longer key is `413`.
 - **64 keys** fit one D1 statement, which takes 100 bound parameters. A fetch body of 64 keys of 1 KiB is 66 KiB.
