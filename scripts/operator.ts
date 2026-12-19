@@ -5,7 +5,7 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parse, type ParseError } from 'jsonc-parser';
-import { readJson } from './http.ts';
+import { readJson, readStart } from './http.ts';
 import { objectAge } from '../src/limits.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
@@ -618,17 +618,31 @@ export async function runOperator(
   if (retention !== null) await updateLifecycle(io, config);
 }
 
+// A failure message, followed by the response body when the response has one.
+function withResponse(message: string, body?: string): string {
+  return body ? `${message}\n${body}` : message;
+}
+
 export class ApiError extends Error {
-  constructor(public status: number) {
-    super(`Cloudflare API failed (HTTP ${status})`);
+  // `request` is the method and the path below the account, and `body` is the start of the
+  // response. CI logs are public, so the message leaves out resource IDs.
+  constructor(
+    public status: number,
+    request?: string,
+    body?: string,
+  ) {
+    const failed = `Cloudflare API failed (HTTP ${status})${request ? `: ${request}` : ''}`;
+    super(
+      withResponse(failed, body).replace(/[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}/gi, '<id>'),
+    );
   }
 }
 
-async function jsonResponse(response: Response): Promise<unknown> {
-  if (!response.ok) {
-    void response.body?.cancel();
-    throw new ApiError(response.status);
-  }
+async function jsonResponse(
+  response: Response,
+  failure: (status: number, body: string) => Error,
+): Promise<unknown> {
+  if (!response.ok) throw failure(response.status, await readStart(response));
   return readJson(response, 4 * 1024 * 1024, 'API response too large');
 }
 
@@ -650,21 +664,31 @@ export const operatorIO: OperatorIO = {
         redirect: 'error',
       },
     );
-    const result = object(await jsonResponse(response));
+    const result = object(
+      await jsonResponse(
+        response,
+        (status, body) => new ApiError(status, `${method} ${path}`, body),
+      ),
+    );
     if (result['success'] !== true) throw new Error('Cloudflare API operation failed');
     return result['result'];
   },
   async github(repository) {
+    // GitHub limits unauthenticated requests by client address, which CI runners share.
+    const token = process.env['GITHUB_TOKEN'];
     return jsonResponse(
       await fetch(`https://api.github.com/repos/${repository}`, {
         headers: {
           Accept: 'application/vnd.github+json',
           'X-GitHub-Api-Version': '2022-11-28',
           'User-Agent': 'vp-remote-cache-operator',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         redirect: 'error',
         signal: AbortSignal.timeout(15_000),
       }),
+      // ApiError is for Cloudflare: its 404 tells the operator to create the missing resource.
+      (status, body) => new Error(withResponse(`GitHub API failed (HTTP ${status})`, body)),
     );
   },
   async cf(args) {
