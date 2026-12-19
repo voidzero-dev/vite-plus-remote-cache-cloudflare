@@ -453,13 +453,17 @@ export async function runOperator(
     const scopes = await query(io, config, 'SELECT * FROM scopes');
     // Row counts of the cache tables, and what the deployment's namespaces hold in total. A
     // namespace's `entry_count` counts its entries, and its `entry_limit` bounds that number, so
-    // the sum equals `entries`. Both count the rows that Cron has yet to remove.
+    // the sum equals `entries`. Both count the rows that Cron has yet to remove. `charged_bytes`
+    // is what entries and blobs hold, and `reserved_bytes` what the uploads in flight reserve:
+    // the byte limits bound their sum.
     const usage = await query(
       io,
       config,
       `SELECT (SELECT count(*) FROM entries) AS entries, (SELECT count(*) FROM blobs) AS blobs,
       (SELECT count(*) FROM uploads) AS uploads, (SELECT count(*) FROM garbage) AS garbage,
-      coalesce(sum(charged_bytes), 0) AS charged_bytes, coalesce(sum(entry_count), 0) AS entry_count
+      coalesce(sum(charged_bytes), 0) AS charged_bytes,
+      (SELECT coalesce(sum(charged_bytes), 0) FROM uploads) AS reserved_bytes,
+      coalesce(sum(entry_count), 0) AS entry_count
       FROM scopes`,
     );
     const db = object(await io.api(`/d1/database/${config.d1_databases[0]!.database_id}`));

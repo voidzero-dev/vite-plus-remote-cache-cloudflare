@@ -61,6 +61,19 @@ export async function eventually(check: () => Promise<boolean>, what: string): P
   throw new Error(`Timed out waiting for ${what}`);
 }
 
+// The publication of a store counts what it adds: no trigger counts an inserted row. A test that
+// inserts entries or blobs itself brings every namespace's counters up to date with this.
+export async function recount(db: {
+  prepare(sql: string): { run(): Promise<unknown> };
+}): Promise<void> {
+  await db
+    .prepare(`UPDATE scopes SET
+      entry_count = (SELECT count(*) FROM entries e WHERE e.scope_id = scopes.scope_id),
+      charged_bytes = (SELECT coalesce(sum(value_size), 0) FROM entries e WHERE e.scope_id = scopes.scope_id)
+        + (SELECT coalesce(sum(size), 0) FROM blobs b WHERE b.scope_id = scopes.scope_id)`)
+    .run();
+}
+
 export async function harness(
   options: {
     jwksStatus?: number;

@@ -42,7 +42,8 @@ export interface Entry {
   stale: number;
   entries_per_key: number;
 }
-// What a namespace and its deployment hold, against their limits.
+// What a namespace and its deployment hold, against their limits. The bytes are what the counters
+// hold, entries' values and blobs, and what uploads in flight reserve.
 interface Usage {
   policy_version: number;
   writes: number;
@@ -259,9 +260,9 @@ const HELD = `EXISTS (SELECT 1 FROM blobs b
   WHERE b.scope_id = s.scope_id AND b.name = ?2 AND ${SHAREABLE})`;
 const USAGE = `SELECT s.policy_version,
     (s.enabled AND s.writes_enabled AND d.enabled AND d.writes_enabled) AS writes,
-    s.entry_count, s.entry_limit, s.charged_bytes, s.byte_limit,
+    s.entry_count, s.entry_limit, s.charged_bytes + u.own AS charged_bytes, s.byte_limit,
     t.entries AS deployment_entries, d.entry_limit AS deployment_entry_limit,
-    t.bytes AS deployment_bytes, d.byte_limit AS deployment_byte_limit,
+    t.bytes + u.every AS deployment_bytes, d.byte_limit AS deployment_byte_limit,
     u.own AS upload_bytes, u.every AS deployment_upload_bytes,
     ${HELD} AS blob_held,
     (d.near_limit_at <= unixepoch() - ${NEAR_LIMIT_SECONDS}
@@ -300,16 +301,14 @@ function overflow(scope: string, usage: Usage, bytes: number): Room | null {
 }
 
 // The namespace that holds the most: bytes in entries and blobs, or entries. Uploads in flight
-// don't count, since dropping entries frees none of their bytes. Null when no namespace holds an
-// entry.
+// are in no counter, and dropping entries frees none of their bytes. Null when no namespace holds
+// an entry.
 async function fullest(
   db: D1Database,
   bytes: boolean,
   stats?: Observations,
 ): Promise<string | null> {
-  const order = bytes
-    ? `s.charged_bytes - (SELECT coalesce(sum(u.charged_bytes), 0) FROM uploads u WHERE u.scope_id = s.scope_id)`
-    : `s.entry_count`;
+  const order = bytes ? `s.charged_bytes` : `s.entry_count`;
   const { results } = await measured(
     db
       .prepare(
@@ -440,8 +439,12 @@ export function unreserved(scope: Scope, writer: { exp: number }): Upload {
 // namespace or the deployment is full, the least recently used entries go to make room. A store
 // can still fail here when it alone is larger than a limit, or when uploads in flight hold the
 // room it needs: dropping entries wouldn't help then, so none is dropped.
-// `shares` is the blob a store names without sending bytes, when the caller knows it. A namespace
-// that holds no such blob answers `404` here, before the store reserves or writes anything.
+// - No counter holds a reservation. The statement sums the rows of `uploads`, a store in flight
+//   each, and adds them to the namespace's counter and to the deployment's. A charge in the
+//   counter would be two written rows per store, one to add it and one to take it back.
+// - `shares` is the blob a store names without sending bytes, when the caller knows it. A
+//   namespace that holds no such blob answers `404` here, before the store reserves or writes
+//   anything.
 export async function reserve(
   db: D1Database,
   scope: Scope,
@@ -459,11 +462,13 @@ export async function reserve(
         db.batch([
           db
             .prepare(`INSERT INTO uploads (upload_id, scope_id, policy_version, token_exp, lease_until, value_object, blob_object, charged_bytes)
-          SELECT ?1, s.scope_id, s.policy_version, ?3, unixepoch() + ?4, ?5, ?6, ?7 FROM scopes s, deployment d
+          SELECT ?1, s.scope_id, s.policy_version, ?3, unixepoch() + ?4, ?5, ?6, ?7 FROM scopes s, deployment d,
+            (SELECT coalesce(sum(CASE WHEN scope_id = ?2 THEN charged_bytes END), 0) AS own,
+              coalesce(sum(charged_bytes), 0) AS every FROM uploads) u
           WHERE s.scope_id = ?2 AND s.policy_version = ?8 AND ?3 > unixepoch()
             AND s.enabled = 1 AND s.writes_enabled = 1 AND d.enabled = 1 AND d.writes_enabled = 1
-            AND s.charged_bytes + ?7 <= s.byte_limit
-            AND (SELECT sum(charged_bytes) FROM scopes) + ?7 <= d.byte_limit
+            AND s.charged_bytes + u.own + ?7 <= s.byte_limit
+            AND (SELECT sum(charged_bytes) FROM scopes) + u.every + ?7 <= d.byte_limit
             AND (?9 IS NULL OR EXISTS (SELECT 1 FROM blobs b
               WHERE b.scope_id = s.scope_id AND b.name = ?9 AND ${SHAREABLE}))
           RETURNING upload_id`)
@@ -528,6 +533,11 @@ export async function recordMultipart(
 // the upload may still publish: its lease and token are valid, and the policy is the one it
 // reserved under. Every later statement acts only if that entry exists, so a guard that fails
 // changes nothing. No statement marks the upload first: that would be a written row per store.
+// - The second statement charges the namespace's counters for what the store adds: the entry, its
+//   value, and the bytes it sent for its blob, less the bytes that the name held before. One
+//   written row for all of it: a trigger on each insert would write the counters once for the
+//   entry and once for the blob. It runs before the blob's row changes, so it still reads the old
+//   size.
 // - `blobSize` is the size of the bytes the store sent for `blob`. They take the name, and the
 //   `replace_blob` trigger queues the object the name held before.
 // - Without bytes, the entry names a blob the namespace holds. The check and the entry share the
@@ -548,13 +558,21 @@ export async function publish(
 ): Promise<void> {
   const key = binary(entry.key);
   const direct = upload.unreserved;
-  // The entry this publication added: the one of the key that holds the upload's value object.
+  // 1 when this publication added its entry: the key's newest entry holds the upload's value
+  // object. The first statement gave the entry the key's highest `seq`, so the test reads one
+  // entry however many the key holds.
   const published = direct
-    ? `EXISTS (SELECT 1 FROM entries e
-    WHERE e.scope_id = ?1 AND e.key = ?2 AND e.value_object = ?3)`
-    : `EXISTS (SELECT 1 FROM uploads own JOIN entries e
-    ON e.scope_id = own.scope_id AND e.key = ?2 AND e.value_object = own.value_object
-    WHERE own.upload_id = ?1)`;
+    ? `(SELECT e.value_object FROM entries e WHERE e.scope_id = ?1 AND e.key = ?2
+      ORDER BY e.seq DESC LIMIT 1) = ?3`
+    : `EXISTS (SELECT 1 FROM uploads own WHERE own.upload_id = ?1 AND own.value_object = (
+      SELECT e.value_object FROM entries e WHERE e.scope_id = own.scope_id AND e.key = ?2
+      ORDER BY e.seq DESC LIMIT 1))`;
+  // Charge the namespace `scope`, a parameter, for the entry and for the blob's bytes. Parameters
+  // 4 to 6 are the value's size, the blob's name and the size of the bytes sent for it.
+  const charge = (scope: string) => `UPDATE scopes SET entry_count = entry_count + 1,
+        charged_bytes = charged_bytes + ?4 + CASE WHEN ?6 IS NULL THEN 0 ELSE ?6 - coalesce((
+          SELECT b.size FROM blobs b WHERE b.scope_id = scopes.scope_id AND b.name = ?5), 0) END
+      WHERE scope_id = ${scope} AND ${published}`;
   // The entries of the key past its limit, with the namespace as parameter `scope`.
   const extra = (scope: string) => `seq IN (
         SELECT seq FROM entries WHERE scope_id = ${scope} AND key = ?2
@@ -584,6 +602,16 @@ export async function publish(
             upload.value_object,
             direct.policy_version,
             direct.token_exp,
+          ),
+        db
+          .prepare(charge('?1'))
+          .bind(
+            upload.scope_id,
+            key,
+            upload.value_object,
+            entry.valueSize,
+            entry.blob,
+            entry.blobSize,
           ),
         ...(entry.blobSize === null
           ? []
@@ -625,6 +653,16 @@ export async function publish(
           WHERE b.scope_id = u.scope_id AND b.name = ?4 AND ${SHAREABLE}))
       RETURNING seq`)
           .bind(upload.upload_id, key, entry.valueSize, entry.blob, entry.blobSize),
+        db
+          .prepare(charge('?3'))
+          .bind(
+            upload.upload_id,
+            key,
+            upload.scope_id,
+            entry.valueSize,
+            entry.blob,
+            entry.blobSize,
+          ),
         ...(entry.blobSize === null
           ? []
           : [
@@ -698,7 +736,7 @@ export async function publish(
 }
 
 export async function abandon(db: D1Database, id: string): Promise<void> {
-  // The upload keeps its charge during the grace period, for R2 operations that finish late.
+  // The upload keeps its reservation during the grace period, for R2 operations that finish late.
   await db
     .prepare(`UPDATE uploads SET lease_until = min(lease_until, unixepoch()) WHERE upload_id = ?`)
     .bind(id)
@@ -796,8 +834,8 @@ export async function cleanup(
 
   // Stores that failed or stopped before publication. Each left up to two objects and a multipart
   // upload. A recorded multipart upload may already be complete, aborted, or gone: only an error
-  // that confirms this lets deletion go on. Any other failure keeps the upload, its charge and its
-  // multipart ID for the next run.
+  // that confirms this lets deletion go on. Any other failure keeps the upload, its reservation and
+  // its multipart ID for the next run.
   try {
     const abandoned = await measured(
       env.INDEX.prepare(`SELECT upload_id, value_object, blob_object, multipart_id FROM uploads

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'vite-plus/test';
 import { encode } from 'cborg';
-import { harness, bytes, blobName, decodeResponse, eventually } from './helpers.ts';
+import { harness, bytes, blobName, decodeResponse, eventually, recount } from './helpers.ts';
 import {
   binary,
   cleanup,
@@ -182,6 +182,7 @@ async function fill(
         ?4, ?5, unixepoch() - ?6 + i - 1 FROM numbers`)
     .bind(scope, count, prefix, size, blob, age)
     .run();
+  await recount(h.db);
 }
 
 // The keys a namespace holds entries of, as text.
@@ -195,7 +196,8 @@ async function keysOf(h: Harness, scope = 'test'): Promise<string[]> {
   return results.map((row) => row.key);
 }
 
-// The rows of each table, and the bytes charged to all namespaces.
+// The rows of each table, and the bytes that count against the limits of all namespaces: their
+// counters, and what the uploads in flight reserve.
 interface Counts {
   entries: number;
   blobs: number;
@@ -207,7 +209,8 @@ async function counts(h: Harness): Promise<Counts> {
   const row = await h.db
     .prepare(`SELECT (SELECT count(*) FROM entries) AS entries, (SELECT count(*) FROM blobs) AS blobs,
       (SELECT count(*) FROM uploads) AS uploads, (SELECT count(*) FROM garbage) AS garbage,
-      (SELECT sum(charged_bytes) FROM scopes) AS charged`)
+      (SELECT sum(charged_bytes) FROM scopes)
+        + (SELECT coalesce(sum(charged_bytes), 0) FROM uploads) AS charged`)
     .first<Counts>();
   return row!;
 }
@@ -465,6 +468,7 @@ test('a value stored under a higher value limit is fetched after the limit goes 
         VALUES ('test', CAST('big' AS BLOB), 1, 'v2_/test/big/value', 10, NULL, unixepoch()),
                ('test', CAST('small' AS BLOB), 1, 'v2_/test/small/value', 3, NULL, unixepoch())`)
       .run();
+    await recount(h.db);
     // The limit bounds what a store sends. A stored value is returned whole, and it fails no
     // fetch: a `503` would last until the entry expires, for every request that names its key.
     const response = await h.fetch([bytes('small'), bytes('big')]);
@@ -522,6 +526,7 @@ test('a blob stored under a higher blob limit is downloaded after the limit goes
         VALUES ('test', ?, 'v2_/test/big/blob', ?, unixepoch())`)
       .bind(name, archive.length)
       .run();
+    await recount(h.db);
     // The limit bounds the bytes a store sends. A download returns a stored blob whole: a `503`
     // would fail every download of the name for as long as an entry names the blob.
     const response = await h.blob(name);
@@ -1310,6 +1315,7 @@ test('a cleanup run of the paid batch size removes 256 expired entries, and dele
         SELECT 'test', CAST(printf('expired-%03d', i) AS BLOB), 1, 'v2_/test/' || i || '/value', 10, NULL, 0
         FROM numbers`)
       .run();
+    await recount(h.db);
     await addEntry(h, 'test', 'used', 1);
     // The objects each R2 delete names, and the rows that were there when it ran.
     const deleted: string[][] = [];
@@ -1758,6 +1764,7 @@ test('a reservation that needs more bytes than its first rounds free reads more 
         SELECT 'test', CAST(printf('entry-%03d', i) AS BLOB), 1, 'v2_/test/' || i || '/value', 10, NULL,
           unixepoch() - 1000 + i FROM numbers`)
       .run();
+    await recount(h.db);
     await h.db.prepare("UPDATE scopes SET byte_limit = 2000 WHERE scope_id = 'test'").run();
     assert.equal(await state(h), 'entries=200 blobs=0 uploads=0 garbage=0 charged=2000');
     // The store needs the bytes of 191 entries. A round reads few entries at first and more each

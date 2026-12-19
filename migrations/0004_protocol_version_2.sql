@@ -97,29 +97,21 @@ CREATE TABLE cleanup (
 );
 INSERT INTO cleanup (id) VALUES (1);
 
--- `charged_bytes` of a namespace covers its uploads in flight, its entries' values and its blobs.
--- `entry_count` counts its entries, which is what its rows in D1 and its value objects follow.
-CREATE TRIGGER charge_upload AFTER INSERT ON uploads WHEN NEW.charged_bytes > 0 BEGIN
-  UPDATE scopes SET charged_bytes = charged_bytes + NEW.charged_bytes WHERE scope_id = NEW.scope_id;
-END;
-CREATE TRIGGER release_upload AFTER DELETE ON uploads WHEN OLD.charged_bytes > 0 BEGIN
-  UPDATE scopes SET charged_bytes = charged_bytes - OLD.charged_bytes WHERE scope_id = OLD.scope_id;
-END;
-CREATE TRIGGER charge_blob AFTER INSERT ON blobs BEGIN
-  UPDATE scopes SET charged_bytes = charged_bytes + NEW.size WHERE scope_id = NEW.scope_id;
-END;
--- New bytes for a name: the old object goes after the grace period.
+-- `charged_bytes` of a namespace covers its entries' values and its blobs, and `entry_count`
+-- counts its entries, which is what its rows in D1 and its value objects follow.
+-- - The publication that adds an entry charges it and the bytes of its blob in one statement of
+--   its own, one written row. No trigger charges an inserted row.
+-- - The triggers below uncharge what leaves, whatever statement removes it.
+-- - An upload in flight is charged to no counter. A store adds what the uploads reserve to these
+--   counters when it checks a limit.
+-- New bytes for a name: the publication charged the difference in size, and the old object goes
+-- after the grace period.
 CREATE TRIGGER replace_blob AFTER UPDATE OF object ON blobs WHEN NEW.object != OLD.object BEGIN
-  UPDATE scopes SET charged_bytes = charged_bytes + NEW.size - OLD.size WHERE scope_id = NEW.scope_id;
   INSERT OR IGNORE INTO garbage (delete_after, object) VALUES (unixepoch() + 600, OLD.object);
 END;
 CREATE TRIGGER release_blob AFTER DELETE ON blobs BEGIN
   UPDATE scopes SET charged_bytes = charged_bytes - OLD.size WHERE scope_id = OLD.scope_id;
   INSERT OR IGNORE INTO garbage (delete_after, object) VALUES (unixepoch() + 600, OLD.object);
-END;
-CREATE TRIGGER charge_entry AFTER INSERT ON entries BEGIN
-  UPDATE scopes SET charged_bytes = charged_bytes + NEW.value_size, entry_count = entry_count + 1
-    WHERE scope_id = NEW.scope_id;
 END;
 -- Every way an entry leaves runs this: a store past the key's limit, a full namespace, expiry and
 -- a purge. Its value object goes after the grace period, unless cleanup deleted it already. Its

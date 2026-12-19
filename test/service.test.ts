@@ -79,32 +79,33 @@ async function count(h: Harness, table: string, where = '1'): Promise<number> {
   return (await rows<{ n: number }>(h, `SELECT count(*) AS n FROM ${table} WHERE ${where}`))[0]!.n;
 }
 
-// The counters that the triggers keep for a namespace.
+// What counts against a namespace's limits: its entries, and the bytes in its counter and in the
+// reservations of its uploads in flight.
 async function counters(h: Harness, scope = 'test') {
   return (
     await rows<{ charged_bytes: number; entry_count: number }>(
       h,
-      'SELECT charged_bytes, entry_count FROM scopes WHERE scope_id = ?',
+      `SELECT charged_bytes + (SELECT coalesce(sum(u.charged_bytes), 0) FROM uploads u
+        WHERE u.scope_id = scopes.scope_id) AS charged_bytes, entry_count
+      FROM scopes WHERE scope_id = ?`,
       scope,
     )
   )[0]!;
 }
 
-// Each namespace's counters equal what its rows hold: `charged_bytes` covers what its uploads
-// reserve, its entries' values and its blobs, and `entry_count` its entries, live or not.
+// Each namespace's counters equal what its rows hold: `charged_bytes` covers its entries' values
+// and its blobs, and `entry_count` its entries, live or not. An upload in flight is in neither.
 async function audit(h: Harness, step = ''): Promise<void> {
   const scopes = await rows<{
     scope_id: string;
     charged_bytes: number;
     entry_count: number;
-    uploads: number;
     entry_values: number;
     blobs: number;
     entries: number;
   }>(
     h,
     `SELECT s.scope_id, s.charged_bytes, s.entry_count,
-      (SELECT coalesce(sum(charged_bytes), 0) FROM uploads u WHERE u.scope_id = s.scope_id) AS uploads,
       (SELECT coalesce(sum(value_size), 0) FROM entries e WHERE e.scope_id = s.scope_id) AS entry_values,
       (SELECT coalesce(sum(size), 0) FROM blobs b WHERE b.scope_id = s.scope_id) AS blobs,
       (SELECT count(*) FROM entries e WHERE e.scope_id = s.scope_id) AS entries
@@ -112,7 +113,7 @@ async function audit(h: Harness, step = ''): Promise<void> {
   );
   for (const scope of scopes) {
     const where = `${scope.scope_id} ${step}`;
-    assert.equal(scope.charged_bytes, scope.uploads + scope.entry_values + scope.blobs, where);
+    assert.equal(scope.charged_bytes, scope.entry_values + scope.blobs, where);
     assert.equal(scope.entry_count, scope.entries, where);
   }
 }
@@ -2272,7 +2273,8 @@ test("the deployment's limits make the namespace that holds the most give up its
     );
     assert.ok((await counters(h)).charged_bytes > (await counters(h, 'other')).charged_bytes);
     await h.db
-      .prepare('UPDATE deployment SET byte_limit = (SELECT sum(charged_bytes) FROM scopes) + 100')
+      .prepare(`UPDATE deployment SET byte_limit = (SELECT sum(charged_bytes) FROM scopes)
+        + (SELECT sum(charged_bytes) FROM uploads) + 100`)
       .run();
     await ok(h.store(bytes('T2'), bytes('t2')));
     assert.deepEqual(await read(h, ['O1', 'O2'], 'other'), ['O2=o2']);
@@ -2517,7 +2519,8 @@ test('a failed store keeps its reservation and its objects until Cron removes th
     // Until then the reservation counts. A store that the reservation leaves no room for is
     // refused, and it drops no entry: that would free none of the reservation's bytes.
     await h.db
-      .prepare("UPDATE scopes SET byte_limit = charged_bytes + 10 WHERE scope_id = 'test'")
+      .prepare(`UPDATE scopes SET byte_limit = charged_bytes + (SELECT sum(charged_bytes) FROM uploads) + 10
+        WHERE scope_id = 'test'`)
       .run();
     const full = await h.store(bytes('A'), bytes('value'));
     assert.equal(full.status, 503);
@@ -2769,7 +2772,8 @@ test('an upload in flight that holds the room refuses a store that reserves with
     // A large store in flight reserves all but 10 bytes of what the namespace has left.
     await reserve(h.db, await getScope(h.db, 'test'), { exp }, 200_000);
     await h.db
-      .prepare("UPDATE scopes SET byte_limit = charged_bytes + 10 WHERE scope_id = 'test'")
+      .prepare(`UPDATE scopes SET byte_limit = charged_bytes + (SELECT sum(charged_bytes) FROM uploads) + 10
+        WHERE scope_id = 'test'`)
       .run();
     // No entry that leaves makes room for the reservation, so the store is refused and drops none.
     const refused = await long('A');
@@ -2794,7 +2798,8 @@ test('an upload in flight that holds the room refuses a store that reserves with
     // The same for the deployment's limit, which the upload in flight fills but for 10 bytes.
     await h.db.prepare("UPDATE scopes SET byte_limit = 1000000 WHERE scope_id = 'test'").run();
     await h.db
-      .prepare('UPDATE deployment SET byte_limit = (SELECT sum(charged_bytes) FROM scopes) + 10')
+      .prepare(`UPDATE deployment SET byte_limit = (SELECT sum(charged_bytes) FROM scopes)
+        + (SELECT sum(charged_bytes) FROM uploads) + 10`)
       .run();
     const full = await long('A');
     assert.equal(full.status, 503);

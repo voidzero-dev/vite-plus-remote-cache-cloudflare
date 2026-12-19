@@ -47,6 +47,15 @@ export async function seed(
   const blobObject = `v2_/${scope}/${id}/blob`;
   const name = blob === undefined ? null : blobName(blob);
   await admin.put(valueObject, value);
+  // No trigger charges an inserted row. Charge the namespace as a publication does: for the entry,
+  // its value, and the blob's bytes less the bytes that the name held before.
+  await admin.sql(
+    `UPDATE scopes SET entry_count = entry_count + 1,
+      charged_bytes = charged_bytes + ?2 + CASE WHEN ?4 IS NULL THEN 0 ELSE ?4 - coalesce((
+        SELECT b.size FROM blobs b WHERE b.scope_id = ?1 AND b.name = ?3), 0) END
+    WHERE scope_id = ?1`,
+    [scope, value.length, name, blob === undefined ? null : blob.length],
+  );
   if (blob !== undefined) {
     await admin.put(blobObject, blob);
     // New bytes for a name the namespace holds move the name to the new object.

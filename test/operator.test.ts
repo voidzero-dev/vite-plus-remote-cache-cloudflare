@@ -1118,15 +1118,17 @@ test('status reports the policies and what the cache tables hold', async () => {
           [scope['charged_bytes'], scope['entry_count']],
         ]),
       ),
-      { test: [2 + 3 + 4 + 7 + 100, 3], other: [1, 1] },
+      { test: [2 + 3 + 4 + 7, 3], other: [1, 1] },
     );
-    // The deployment's usage is the sum over its namespaces.
+    // The deployment's usage is the sum over its namespaces. What the upload in flight reserves
+    // is in no namespace's counter.
     assert.deepEqual(report.usage, {
       entries: 4,
       blobs: 1,
       uploads: 1,
       garbage: 1,
-      charged_bytes: 117,
+      charged_bytes: 17,
+      reserved_bytes: 100,
       entry_count: 4,
     });
     assert.equal(report.database_bytes, 123);

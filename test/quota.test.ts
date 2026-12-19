@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'vite-plus/test';
-import { bytes, harness } from './helpers.ts';
+import { bytes, harness, recount } from './helpers.ts';
 import {
   cleanup,
   getScope,
@@ -35,6 +35,7 @@ async function fill(h: Harness, count = ENTRIES, blobs = false): Promise<void> {
     SELECT 'test', CAST(printf('key-%06d', i) AS BLOB), 1, 'v2_/test/fill-' || i || '/value', 10,
       ${blobs ? `'blob-' || i` : 'NULL'}, unixepoch() - i FROM n`)
     .run();
+  await recount(h.db);
 }
 
 async function count(h: Harness, table: string): Promise<number> {
@@ -43,19 +44,21 @@ async function count(h: Harness, table: string): Promise<number> {
 
 // One store of a key, as the Worker runs it: read the namespace, reserve, publish. `reserved` is
 // what the Worker reserves for the store: the length of a request longer than `unreserved`. With
-// 0 it is a shorter request, which has no upload.
-async function store(h: Harness, key: string, reserved: number): Promise<Observations> {
+// 0 it is a shorter request, which has no upload. `blob` names the store's blob, and `blobSize` is
+// the size of the bytes it sends for it.
+async function store(
+  h: Harness,
+  key: string,
+  reserved: number,
+  blob: string | null = null,
+  blobSize: number | null = null,
+): Promise<Observations> {
   const stats = new Observations();
   const scope = await getScope(h.db, 'test', stats);
   const upload = reserved
     ? await reserve(h.db, scope, { exp }, reserved, stats)
     : unreserved(scope, { exp });
-  await publish(
-    h.db,
-    upload,
-    { key: bytes(key), valueSize: 10, blob: null, blobSize: null },
-    stats,
-  );
+  await publish(h.db, upload, { key: bytes(key), valueSize: 10, blob, blobSize }, stats);
   return stats;
 }
 
@@ -81,16 +84,51 @@ test('a store reads and writes a fixed number of rows in a namespace of thousand
     // by use, and the namespace's counters.
     const small = await store(h, 'small', 0);
     within(small, 30, 3, 'a small store with room');
-    // A store that reserves its length writes four more: its upload twice, and the namespace's
-    // counters twice, to charge the reservation and to release it.
+    // A store that reserves its length writes two more: its upload, when it reserves and when it
+    // publishes. The reservation is charged to no counter.
     const reserving = await store(h, 'reserving', 100);
-    within(reserving, 60, 7, 'a store that reserves, with room');
-    assert.equal(reserving.d1_rows_written - small.d1_rows_written, 4);
+    within(reserving, 60, 5, 'a store that reserves, with room');
+    assert.equal(reserving.d1_rows_written - small.d1_rows_written, 2);
     // A second entry for a key, which the per-key limit looks at.
     within(await store(h, 'small', 0), 30, 3, 'a small store for a key that holds an entry');
-    within(await store(h, 'reserving', 100), 60, 7, 'a store that reserves, for such a key');
+    within(await store(h, 'reserving', 100), 60, 5, 'a store that reserves, for such a key');
     assert.equal(await count(h, 'entries'), ENTRIES + 4);
     assert.equal(await count(h, 'uploads'), 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a store charges its entry and its blob in one written row', async () => {
+  const h = await harness();
+  try {
+    await fill(h);
+    const small = await store(h, 'small', 0);
+    // New bytes for a new name: the entry's row in the index by blob, and the blob. The namespace's
+    // counters take the entry and the blob in the one row that a store without a blob writes.
+    const fresh = await store(h, 'fresh', 0, 'archive', 400);
+    assert.equal(fresh.d1_rows_written, small.d1_rows_written + 2);
+    within(fresh, 40, 5, 'a small store with a new blob');
+    within(
+      await store(h, 'reserved', 1000, 'other', 400),
+      70,
+      7,
+      'a store that reserves, with a new blob',
+    );
+    // A store that names a blob the namespace holds, without bytes: the row in the index by blob.
+    within(await store(h, 'shares', 0, 'archive'), 40, 4, 'a small store that shares a blob');
+    // New bytes for a name the namespace holds: the blob's row moves to the new object, and the
+    // old object waits in `garbage`. The counters take the difference in size in the same row.
+    within(await store(h, 'again', 0, 'archive', 300), 40, 6, 'a small store that replaces a blob');
+    assert.deepEqual(
+      await h.db
+        .prepare(
+          `SELECT charged_bytes - ?1 AS bytes, entry_count - ?2 AS entries FROM scopes WHERE scope_id = 'test'`,
+        )
+        .bind(ENTRIES * 10, ENTRIES)
+        .first(),
+      { bytes: 5 * 10 + 300 + 400, entries: 5 },
+    );
   } finally {
     await h.close();
   }
@@ -127,7 +165,7 @@ test('a store in a full namespace drops what it must for a fixed number of rows'
     // blob.
     await h.db.prepare(`UPDATE scopes SET entry_limit = entry_count WHERE scope_id = 'test'`).run();
     // The entry that leaves takes six written rows with it, its blob's among them.
-    within(await store(h, 'at-entry-limit', 100), 150, 13, 'a store at the entry limit');
+    within(await store(h, 'at-entry-limit', 100), 150, 11, 'a store at the entry limit');
     assert.equal(await count(h, 'entries'), ENTRIES);
     assert.equal(await count(h, 'blobs'), ENTRIES - 1);
     within(await store(h, 'small-at-entry-limit', 0), 150, 9, 'a small store at the entry limit');
@@ -143,7 +181,7 @@ test('a store in a full namespace drops what it must for a fixed number of rows'
         .bind(room)
         .run();
     await tighten(50);
-    within(await store(h, 'at-byte-limit', 100), 400, 13, 'a store at the byte limit');
+    within(await store(h, 'at-byte-limit', 100), 400, 11, 'a store at the byte limit');
     assert.equal(await count(h, 'entries'), ENTRIES);
     // A small store's value is 5 bytes more than the namespace has left: an entry leaves after its
     // publication.
@@ -245,6 +283,7 @@ test("a fetch reads one row for each entry its keys hold, and returns a key's ne
       SELECT 'test', CAST(printf('key-%06d', i) AS BLOB), j, 'v2_/test/more-' || i || '-' || j || '/value', 10, NULL, unixepoch() - i
       FROM n, m`)
       .run();
+    await recount(h.db);
     // The request names the keys in another order than the index holds them.
     const keys = Array.from({ length: 64 }, (_, i) =>
       bytes(`key-${String(64 - i).padStart(6, '0')}`),

@@ -224,12 +224,11 @@ export async function runSuite(options: Options): Promise<Report> {
   function storeToken(): Promise<string> {
     return options.token(`${origin}/projects/e2e`);
   }
-  // A namespace is charged for what its uploads in flight reserve, its entries' values and its
-  // blobs, and counts its entries. Real Cron can delete older runs during a check, so the checks
-  // compare these invariants rather than totals.
+  // A namespace is charged for its entries' values and its blobs, and counts its entries. An
+  // upload in flight is charged to no counter. Real Cron can delete older runs during a check, so
+  // the checks compare these invariants rather than totals.
   const accounting = `SELECT
     (SELECT coalesce(sum(charged_bytes), 0) FROM scopes)
-      - (SELECT coalesce(sum(charged_bytes), 0) FROM uploads)
       - (SELECT coalesce(sum(value_size), 0) FROM entries)
       - (SELECT coalesce(sum(size), 0) FROM blobs) AS bytes_delta,
     (SELECT coalesce(sum(entry_count), 0) FROM scopes)
