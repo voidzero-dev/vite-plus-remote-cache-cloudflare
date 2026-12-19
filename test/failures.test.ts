@@ -592,13 +592,21 @@ test('a download that finds its object gone keeps a row that names newer bytes',
       .first<{ object: string }>())!;
     // New bytes arrive for the name while the row of the old object is being removed.
     assert.equal((await h.store(bytes('B'), bytes('value'), archive)).status, 200);
+    const charged = async () =>
+      (await h.db
+        .prepare("SELECT charged_bytes FROM scopes WHERE scope_id = 'test'")
+        .first<{ charged_bytes: number }>())!.charged_bytes;
+    const values = 2 * bytes('value').length;
     await dropBlob(h.db, 'test', name, object);
     const kept = await h.db.prepare('SELECT object FROM blobs').first<{ object: string }>();
     assert.ok(kept && kept.object !== object);
     assert.deepEqual(await download(h, name), archive);
-    // The row of the object it was asked about goes.
+    // The newer bytes stay charged.
+    assert.equal(await charged(), values + archive.length);
+    // The row of the object it was asked about goes, and its bytes are uncharged.
     await dropBlob(h.db, 'test', name, kept.object);
     assert.equal(await h.db.prepare('SELECT object FROM blobs').first(), null);
+    assert.equal(await charged(), values);
   } finally {
     await h.close();
   }

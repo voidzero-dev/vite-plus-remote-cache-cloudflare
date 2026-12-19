@@ -101,7 +101,10 @@ INSERT INTO cleanup (id) VALUES (1);
 -- counts its entries, which is what its rows in D1 and its value objects follow.
 -- - The publication that adds an entry charges it and the bytes of its blob in one statement of
 --   its own, one written row. No trigger charges an inserted row.
--- - The triggers below uncharge what leaves, whatever statement removes it.
+-- - `release_entry` uncharges an entry that leaves, whatever statement removes it, and the blob
+--   that leaves with it, in one written row.
+-- - A statement that deletes a blob's row itself uncharges the blob. The Worker has one, for a
+--   blob whose object R2 deleted.
 -- - An upload in flight is charged to no counter. A store adds what the uploads reserve to these
 --   counters when it checks a limit.
 -- New bytes for a name: the publication charged the difference in size, and the old object goes
@@ -109,16 +112,23 @@ INSERT INTO cleanup (id) VALUES (1);
 CREATE TRIGGER replace_blob AFTER UPDATE OF object ON blobs WHEN NEW.object != OLD.object BEGIN
   INSERT OR IGNORE INTO garbage (delete_after, object) VALUES (unixepoch() + 600, OLD.object);
 END;
+-- A blob's object goes after the grace period, whatever statement deletes its row. This trigger
+-- leaves the counters alone: a second trigger that wrote them would cost each entry that leaves
+-- with its blob a written row.
 CREATE TRIGGER release_blob AFTER DELETE ON blobs BEGIN
-  UPDATE scopes SET charged_bytes = charged_bytes - OLD.size WHERE scope_id = OLD.scope_id;
   INSERT OR IGNORE INTO garbage (delete_after, object) VALUES (unixepoch() + 600, OLD.object);
 END;
 -- Every way an entry leaves runs this: a store past the key's limit, a full namespace, expiry and
 -- a purge. Its value object goes after the grace period, unless cleanup deleted it already. Its
 -- blob goes with the last entry that names it, in the same transaction, so a blob that is leaving
--- gains no entry.
+-- gains no entry. The first statement uncharges the entry and, when the last statement is about
+-- to delete the blob, the blob's bytes.
 CREATE TRIGGER release_entry AFTER DELETE ON entries BEGIN
-  UPDATE scopes SET charged_bytes = charged_bytes - OLD.value_size, entry_count = entry_count - 1
+  UPDATE scopes SET entry_count = entry_count - 1,
+    charged_bytes = charged_bytes - OLD.value_size - coalesce((
+      SELECT b.size FROM blobs b WHERE b.scope_id = OLD.scope_id AND b.name = OLD.blob
+        AND NOT EXISTS (SELECT 1 FROM entries WHERE scope_id = OLD.scope_id AND blob = OLD.blob)
+    ), 0)
     WHERE scope_id = OLD.scope_id;
   INSERT OR IGNORE INTO garbage (delete_after, object)
     SELECT unixepoch() + 600, OLD.value_object

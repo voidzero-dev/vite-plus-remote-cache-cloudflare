@@ -70,6 +70,14 @@ const cron = async (h: Harness) => {
   return stats;
 };
 
+// What the counters of `test` hold.
+async function usage(h: Harness): Promise<{ entries: number; bytes: number }> {
+  return (await h.db
+    .prepare(`SELECT entry_count AS entries, charged_bytes AS bytes FROM scopes
+      WHERE scope_id = 'test'`)
+    .first<{ entries: number; bytes: number }>())!;
+}
+
 function within(stats: Observations, read: number, written: number, what: string): void {
   const cost = `${what}: ${stats.d1_rows_read} rows read, ${stats.d1_rows_written} written`;
   assert.ok(stats.d1_rows_read <= read, `${cost}, over ${read} read`);
@@ -229,15 +237,70 @@ test('a Cron run removes expired entries for two written rows each, and their va
   }
 });
 
-test('dropping an entry with a blob of its own reads a fixed number of rows', async () => {
+test('an entry that leaves with its blob writes its namespace once', async () => {
   const h = await harness();
   try {
     await fill(h, ENTRIES, true);
+    const before = await usage(h);
     const dropped = await h.db
       .prepare(`DELETE FROM entries WHERE scope_id = 'test' AND key = CAST('key-000042' AS BLOB)`)
       .run();
     assert.ok(dropped.meta.rows_read <= 20, `${dropped.meta.rows_read} rows read`);
+    // The entry, the blob, an object each in `garbage`, and the namespace's counters once.
+    assert.equal(dropped.meta.rows_written, 5);
     assert.equal(await count(h, 'blobs'), ENTRIES - 1);
+    assert.deepEqual(await usage(h), { entries: before.entries - 1, bytes: before.bytes - 110 });
+
+    // A blob that another entry names stays, and so do its bytes in the counters.
+    await h.db
+      .prepare(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
+        VALUES ('test', CAST('shares' AS BLOB), 1, 'v2_/test/shares/value', 10, 'blob-7', 1)`)
+      .run();
+    await recount(h.db);
+    const shared = await usage(h);
+    const held = () =>
+      h.db.prepare(`SELECT count(*) AS n FROM blobs WHERE name = 'blob-7'`).first<{ n: number }>();
+    const first = await h.db
+      .prepare(`DELETE FROM entries WHERE scope_id = 'test' AND key = CAST('key-000007' AS BLOB)`)
+      .run();
+    // The entry, its value object in `garbage`, and the counters.
+    assert.equal(first.meta.rows_written, 3);
+    assert.deepEqual(await usage(h), { entries: shared.entries - 1, bytes: shared.bytes - 10 });
+    assert.equal((await held())!.n, 1);
+    const last = await h.db
+      .prepare(`DELETE FROM entries WHERE scope_id = 'test' AND key = CAST('shares' AS BLOB)`)
+      .run();
+    assert.equal(last.meta.rows_written, 5);
+    assert.deepEqual(await usage(h), { entries: shared.entries - 2, bytes: shared.bytes - 120 });
+    assert.equal((await held())!.n, 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a Cron run removes expired entries with a blob of their own for four written rows each', async () => {
+  const h = await harness();
+  try {
+    await fill(h, ENTRIES, true);
+    const before = await usage(h);
+    const expired = await h.db
+      .prepare(
+        `UPDATE entries SET used_at = 0 WHERE scope_id = 'test' AND key > CAST(?1 AS BLOB)
+        RETURNING value_object`,
+      )
+      .bind(`key-${String(ENTRIES - 16).padStart(6, '0')}`)
+      .all<{ value_object: string }>();
+    assert.equal(expired.results.length, 16);
+    // Four rows per entry: the entry, its blob, the blob's object in `garbage`, and its
+    // namespace's counters once. Two for the run.
+    within(await cron(h), 600, 16 * 4 + 2, 'a Cron run that removes 16 entries with blobs');
+    assert.equal(await count(h, 'entries'), ENTRIES - 16);
+    assert.equal(await count(h, 'blobs'), ENTRIES - 16);
+    assert.equal(await count(h, 'garbage'), 16);
+    assert.deepEqual(await usage(h), {
+      entries: before.entries - 16,
+      bytes: before.bytes - 16 * 110,
+    });
   } finally {
     await h.close();
   }

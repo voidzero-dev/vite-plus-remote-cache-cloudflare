@@ -203,16 +203,23 @@ export async function recordUse(
 // Remove the row of a blob whose object R2 no longer holds: R2 deletes objects by age. No store
 // can share the blob then, and the next store that carries its bytes writes it again. The row may
 // name newer bytes by now, which stay.
+// - No trigger uncharges a blob whose row a statement deletes: the first statement does, and
+//   writes no row when the name holds other bytes. Entries still name the blob, so no
+//   `release_entry` runs for it.
 export async function dropBlob(
   db: D1Database,
   scope: string,
   name: string,
   object: string,
 ): Promise<void> {
-  await db
-    .prepare(`DELETE FROM blobs WHERE scope_id = ?1 AND name = ?2 AND object = ?3`)
-    .bind(scope, name, object)
-    .run();
+  const blob = `b.scope_id = ?1 AND b.name = ?2 AND b.object = ?3`;
+  await db.batch([
+    db
+      .prepare(`UPDATE scopes SET charged_bytes = charged_bytes - b.size FROM blobs b
+        WHERE scopes.scope_id = ?1 AND ${blob}`)
+      .bind(scope, name, object),
+    db.prepare(`DELETE FROM blobs AS b WHERE ${blob}`).bind(scope, name, object),
+  ]);
 }
 
 export async function dropEntries(

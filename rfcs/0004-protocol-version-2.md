@@ -229,7 +229,7 @@ erDiagram
 - **`entries` holds a key's entries,** numbered by `seq`. An entry names its blob by `(scope_id, blob)`, or has none.
 - **`blobs` maps a name to an object.** A blob has one entry or more, and leaves with the last one.
 - **`garbage` and `cleanup` refer to no table.** `garbage` holds the names of R2 objects that no other row names any more. `cleanup` is one row, a switch for Cron.
-- **`scopes.charged_bytes` and `scopes.entry_count`** equal what the namespace's entries and blobs hold. A publication charges what its store adds, and triggers uncharge what leaves. `deployment` is one row, and its limits bound the sum over `scopes`.
+- **`scopes.charged_bytes` and `scopes.entry_count`** equal what the namespace's entries and blobs hold. A publication charges what its store adds, and the trigger on `entries` uncharges what leaves. `deployment` is one row, and its limits bound the sum over `scopes`.
 
 ### R2 objects
 
@@ -341,14 +341,15 @@ CREATE TABLE cleanup (
 
 **Object names.** A store writes `v2_/<namespace>/<upload id>/value` and, with bytes, `v2_/<namespace>/<upload id>/blob`. Object names are never reused. A namespace's name can't contain `_`, so no object of this version sits under a prefix that a version 1 object uses (`<namespace>/`).
 
-**A publication charges, and triggers uncharge.** `scopes.charged_bytes` is the sum of the namespace's entries' values and its blobs, and `scopes.entry_count` the number of its entries. A blob that eight entries name is charged once.
+**A publication charges, and one trigger uncharges.** `scopes.charged_bytes` is the sum of the namespace's entries' values and its blobs, and `scopes.entry_count` the number of its entries. A blob that eight entries name is charged once.
 
 - **The publication charges what its store adds in one statement:** the entry, its value, and the bytes sent for its blob, less the bytes that the name held before. That is one written row. A trigger on each insert wrote the counters once for the entry and once more for the blob.
-- **Triggers uncharge what leaves,** because rows leave through many statements: a store past N, a full namespace, a fetch that found no value object, Cron.
+- **The trigger on `entries` uncharges what leaves,** because entries leave through many statements: a store past N, a full namespace, a fetch that found no value object, Cron. It uncharges the entry, its value, and the blob's bytes when the blob leaves with it. That is one written row. A second trigger, on `blobs`, wrote the counters once more for the blob.
 - **A reservation is charged to no counter.** A store that checks a limit adds the `charged_bytes` of the rows of `uploads` to the counters. It reads a row per store in flight. A charge in the counter was two written rows per store, one to add it and one to take it back.
 - **A statement that inserts an entry or a blob by hand charges the namespace itself.** The tests and the deployed suite's fixtures do.
+- **A statement that deletes a blob's row uncharges the blob itself.** The Worker has one: a download that finds its object gone removes the row and uncharges it in one batch (section 6).
 
-**Every way an entry leaves runs one trigger.** `release_entry` fires after a row of `entries` is deleted. It uncharges the value, queues the value object in `garbage`, and deletes the entry's blob when no other entry names it, which queues the blob's object too. A store past N, a full namespace, a fetch that found no value object and Cron's expiry are all a `DELETE FROM entries`. Cron deletes the value objects itself first and tells the trigger so (section 7).
+**Every way an entry leaves runs one trigger.** `release_entry` fires after a row of `entries` is deleted. It uncharges the value, and the blob's bytes when no other entry names the blob. It queues the value object in `garbage` and deletes that blob, whose own trigger queues the blob's object. A store past N, a full namespace, a fetch that found no value object and Cron's expiry are all a `DELETE FROM entries`. Cron deletes the value objects itself first and tells the trigger so (section 7).
 
 **The deployment keeps no counters.** Its usage is the sum over `scopes`, at most 100 rows. Every store reads it: 3 rows per registered namespace. RFC 0001 updated a deployment row on every store.
 
@@ -427,7 +428,7 @@ Cron runs every five minutes, as before, and does three jobs. Each is safe to re
 - **A run that stops between the two steps** leaves rows whose objects are gone. No reader sees those rows, and the next run deletes them.
 - **The delete names each row by namespace, key, `seq` and value object.** A key's `seq` comes back after its newest entry left, and a row that took a selected row's place keeps its object.
 
-`GC_BATCH_SIZE` stays 16 on the `free` profile and 256 on `paid`. It bounds what a run reads and writes: 2 rows written per entry, 5 when its blob leaves with it, and 2 per run for the switch. A run with nothing to do writes nothing and reads 2 or 3 rows per namespace, 7 in a deployment of two: its statement starts from `scopes` and looks for each namespace's oldest entry through `entries_used`. A run that removes entries reads about 4 rows to select each one, however long the backlogs are. At 16 entries a run, Cron expires 4,608 entries a day. A deployment that stores more than that reaches its entry limit whatever its retention, and its entries then leave through stores, 4 written rows each where Cron's expiry writes 2.
+`GC_BATCH_SIZE` stays 16 on the `free` profile and 256 on `paid`. It bounds what a run reads and writes: 2 rows written per entry, 4 when its blob leaves with it, and 2 per run for the switch. A run with nothing to do writes nothing and reads 2 or 3 rows per namespace, 7 in a deployment of two: its statement starts from `scopes` and looks for each namespace's oldest entry through `entries_used`. A run that removes entries reads about 4 rows to select each one, however long the backlogs are. At 16 entries a run, Cron expires 4,608 entries a day. A deployment that stores more than that reaches its entry limit whatever its retention, and its entries then leave through stores, 4 written rows each where Cron's expiry writes 2.
 
 **R2 lifecycle.** The operator installs:
 
@@ -512,7 +513,7 @@ Rows written and read per operation, measured in local workerd against a namespa
 | Store at the entry limit, which drops one entry        | 6               | 41                 |
 | Store at the byte limit, which drops one entry         | 6               | 146                |
 | A store of more than 64 KiB, which reserves its length | 2 more          | up to 21 more      |
-| A dropped entry whose blob leaves with it              | 3 more          | up to 20 more      |
+| A dropped entry whose blob leaves with it              | 2 more          | up to 20 more      |
 | Fetch of 1 key that returns 1 entry                    | 0               | 4                  |
 | Fetch of 3 keys that returns 10 entries                | 0               | 18                 |
 | Fetch of 64 keys that hold 512 entries, 128 returned   | 0               | 642                |
@@ -521,14 +522,14 @@ Rows written and read per operation, measured in local workerd against a namespa
 | The store that records a deployment near a limit       | 1 more          | 1 more             |
 | Cron run with nothing to do                            | 0               | 7                  |
 | Cron run that removes 16 expired entries               | 34              | 182                |
-| The same, each entry with a blob of its own            | 82, then 16     | 214, then about 65 |
+| The same, each entry with a blob of its own            | 66, then 16     | 214, then about 65 |
 | Purge                                                  | 1               | 1                  |
 
 - **No count grows with what a namespace holds.** `test/quota.test.ts` runs each operation against 5,000 entries and fails when one passes its bound. An earlier draft of this change read the whole namespace on every store and the whole deployment on every Cron run, and a table measured on an empty database didn't show it.
 - **A store reads 3 more rows per other registered namespace,** for the deployment's sums.
-- **The counts are local workerd's `rows_read` and `rows_written`,** which include index rows. A D1 database on Cloudflare reported the same counts for the statements of an earlier draft: 1 row written for a row of `uploads`, and 3 for an entry with its index row and the counters. The statement that charges a publication has run on local workerd only. Nobody has compared a day of traffic with a production bill.
+- **The counts are local workerd's `rows_read` and `rows_written`,** which include index rows. A D1 database on Cloudflare reported the same counts for the statements of an earlier draft: 1 row written for a row of `uploads`, and 3 for an entry with its index row and the counters. The statement that charges a publication and the trigger that uncharges an entry with its blob have run on local workerd only. Nobody has compared a day of traffic with a production bill.
 - **D1 Free allows 5 million rows read and 100,000 written a day.** The allowance belongs to [the account](https://developers.cloudflare.com/d1/platform/pricing/), so every D1 database of the account spends it. Past either number, every D1 query fails until midnight UTC, fetches included.
-- **Writes bound stores, and an entry is written twice: when it is stored and when it leaves.** A store of at most 64 KiB without a blob writes 3 rows and Cron's expiry of its entry 2, so a namespace in a steady state takes 20,000 such stores a day. A store of more than 64 KiB with a new blob writes 7, and the expiry of the entry with its blob 6: 7,700 a day. In a full namespace every store drops an entry too, and those stores cost 7 and 15 rows: 14,000 and 6,600 a day. Recorded uses spend the same allowance first.
+- **Writes bound stores, and an entry is written twice: when it is stored and when it leaves.** A store of at most 64 KiB without a blob writes 3 rows and Cron's expiry of its entry 2, so a namespace in a steady state takes 20,000 such stores a day. A store of more than 64 KiB with a new blob writes 7, and the expiry of the entry with its blob 5: 8,300 a day. In a full namespace every store drops an entry too, and those stores cost 7 and 14 rows: 14,000 and 7,100 a day. Recorded uses spend the same allowance first.
 - **Reads bound heavy fetches, and requests bound light ones.** 7,800 fetches of 64 keys with 8 entries each read the day's 5 million rows. Fetches of 3 keys read about 18 rows each, and 100,000 of them, the day's requests on Workers Free, read 1.8 million.
 - **Reads need no token, so the read allowance is open to anyone.** Keys of a public repository can be computed by running its build. The read limit of section 3 slows one address down and doesn't keep the allowance safe. At 6,000 keys a minute, fetches of 64 keys that hold 8 entries each read about 60,000 rows a minute, so one address needs an hour and a half for the day's 5 million. Keys that hold nothing read about 6,000 rows a minute. A reader with several addresses, or one that reaches several Cloudflare locations, has that much for each. An operator who needs a tighter bound lowers the limit, or adds a rate limiting rule on a custom domain. Each sampled request log and each Cron summary carries `d1_rows_read`, the number to watch.
 - **The limit counts addresses, and people share them.** Developers behind one office or VPN address share one count per namespace, and so do the jobs of a self-hosted runner pool behind one NAT whose workflows ask for no token. Their runs past the limit take misses and run their tasks. Cloudflare's documentation advises against limits by address for that reason. Anonymous readers have no other identity to count.
@@ -592,6 +593,7 @@ The shared cache RFC describes this server in its "Server changes" section. This
 - **Queueing every value object in `garbage`.** Cron's expiry then writes 4 rows per entry: the entry, the counters, and a `garbage` row in and out. Entries that expired ten minutes ago need no second wait.
 - **A `published` state on the upload.** An earlier draft marked the upload first and made every later statement of the publication depend on the mark: one written row per store. The inserted entry carries the same fact.
 - **Charging a reservation to the namespace's counter.** An earlier draft did, through triggers on `uploads`: two written rows per store that reserves, one to add the charge and one to take it back. The stores in flight are few, and a store that checks a limit reads their rows.
+- **A trigger on `blobs` that uncharges a deleted blob.** The same draft had one, so an entry that left with its blob wrote the counters' row twice: once for the entry and once for the blob. The trigger on `entries` uncharges both. The one statement that deletes a blob's row without an entry, for an object that R2 deleted, uncharges it by hand.
 - **A trigger that charges each inserted row.** The same draft charged an entry through one trigger and its blob through another, so a store with blob bytes wrote the counters' row twice. One statement of the publication charges both. A statement that inserts a row by hand now has to charge it too, which the tests and the deployed suite's fixtures do.
 - **An `uploads` row for every store.** A later draft gave a store of at most 64 KiB a row that reserved nothing, so that Cron found a failed store's objects: two written rows and one D1 round trip per store, 5 written rows where a store now writes 3. A failed store deletes its own objects instead, and the age limit removes what it couldn't.
 - **Reserving for no store.** A burst of 64 MiB blobs in flight could then take R2 far past a namespace's limit before any of them published.
