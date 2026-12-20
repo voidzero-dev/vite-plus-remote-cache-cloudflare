@@ -20,8 +20,9 @@ export interface AdmissionOptions {
 // A store buffers its metadata and one blob part, so the stores of an isolate share a budget of
 // bytes: two stores at every limit fit, which is what ran at once when an isolate admitted two
 // stores of any size, and what the release exercise tests. A store of a few KiB takes a few
-// hundred KiB of it. A read holds only its request body and the lookups it makes in D1 and R2:
-// values and blobs stream after its slot is released. Reads come in bursts, one lookup for every
+// hundred KiB of it. A read holds its request body and the rows of its lookup in D1: a fetch's
+// statement returns 129 rows at most, with the values that rows hold, 1 MiB of hex text. Values
+// and blobs in R2 stream after its slot is released. Reads come in bursts, one lookup for every
 // task of a build, so many run at once.
 const defaults: AdmissionOptions = {
   storeBytes: 40 * MiB,

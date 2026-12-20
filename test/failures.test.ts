@@ -20,6 +20,12 @@ import { Admission, storeBytes } from '../src/admission.ts';
 import { errorResponse, HttpError } from '../src/errors.ts';
 
 type Harness = Awaited<ReturnType<typeof harness>>;
+// Limits under which every value is an R2 object, however short. By default a value of at most
+// 4 KiB lives in its entry's row. The tests that use these limits fail, delay or delete value
+// objects: `inObjects` is for the Worker a harness runs, and `objectLimits` for a store that a
+// test runs itself.
+const objectLimits = { ...defaults, inline: 0 };
+const inObjects = { limits: { inline: 0 } };
 
 // An R2 binding with some of its methods replaced, to fail an operation or to act just before it.
 function replaced(bucket: R2Bucket, methods: Partial<Record<keyof R2Bucket, unknown>>): R2Bucket {
@@ -250,7 +256,7 @@ async function entriesOf(h: Harness, key: Uint8Array) {
 }
 
 test('a miss reads no object, and a value that is resized or unreadable fails the whole fetch', async () => {
-  const h = await harness();
+  const h = await harness(inObjects);
   try {
     const original = await h.mf.getBindings<Env>();
     const first = Uint8Array.of(0, 255),
@@ -326,7 +332,7 @@ test('a miss reads no object, and a value that is resized or unreadable fails th
 });
 
 test('a fetch whose only value R2 does not find is a miss, and it deletes the row at the next fetch when D1 fails', async () => {
-  const h = await harness();
+  const h = await harness(inObjects);
   try {
     const original = await h.mf.getBindings<Env>();
     assert.equal((await h.store(bytes('A'), bytes('one'), bytes('blob'))).status, 200);
@@ -397,7 +403,7 @@ async function objectOf(h: Harness, key: Uint8Array): Promise<string> {
 
 test('a fetch reads no value of a key its budget leaves out, so it neither misses that value nor drops its row', async () => {
   // The answer holds the values of the first two keys, 5 and 6 bytes.
-  const h = await harness({ limits: { answer: 11 } });
+  const h = await harness({ limits: { answer: 11, inline: 0 } });
   try {
     const [a, b, c] = [bytes('A'), bytes('B'), bytes('C')];
     for (const [key, value] of [
@@ -424,7 +430,7 @@ test('a fetch reads no value of a key its budget leaves out, so it neither misse
 });
 
 test('a value object of another size fails the fetch of every key, and a missing one beside it drops no row', async () => {
-  const h = await harness();
+  const h = await harness(inObjects);
   try {
     const [a, b, c] = [bytes('A'), bytes('B'), bytes('C')];
     for (const [key, value] of [
@@ -666,7 +672,7 @@ test('a store shares a blob by name until two days before R2 deletes its object'
 });
 
 test('R2 PUT, multipart creation, part, completion, and multipart-ID recording failures leave no entry and no blob: a small store deletes what it wrote, and Cron removes what a store that reserved wrote', async () => {
-  const h = await harness();
+  const h = await harness(inObjects);
   try {
     const archive = bytes('old archive');
     assert.equal(
@@ -732,7 +738,7 @@ test('R2 PUT, multipart creation, part, completion, and multipart-ID recording f
       );
       const length = Number(request.headers.get('Content-Length'));
       await assert.rejects(
-        runStore(h, { ...original, ARTIFACTS: bucket }, request),
+        runStore(h, { ...original, ARTIFACTS: bucket }, request, objectLimits),
         error,
         failure,
       );
@@ -810,7 +816,7 @@ test('R2 PUT, multipart creation, part, completion, and multipart-ID recording f
 });
 
 test('a failed R2 delete keeps the garbage rows, and the next run deletes their objects', async () => {
-  const h = await harness();
+  const h = await harness(inObjects);
   try {
     await h.db.prepare("UPDATE scopes SET entries_per_key = 1 WHERE scope_id = 'test'").run();
     assert.equal((await h.store(bytes('A'), bytes('old'), bytes('blob'))).status, 200);
@@ -846,7 +852,7 @@ test('a failed R2 delete keeps the garbage rows, and the next run deletes their 
 });
 
 test('cleanup leaves objects inside their grace period, an upload until 600 seconds after its lease, and an entry until 600 seconds after it ended', async () => {
-  const h = await harness();
+  const h = await harness(inObjects);
   try {
     await h.db.prepare("UPDATE scopes SET entries_per_key = 1 WHERE scope_id = 'test'").run();
     assert.equal((await h.store(bytes('A'), bytes('old'), bytes('blob'))).status, 200);
@@ -905,7 +911,7 @@ test('cleanup leaves objects inside their grace period, an upload until 600 seco
 });
 
 test('a store that arrives while cleanup deletes the old object of its blob name keeps its entry and its blob', async () => {
-  const h = await harness();
+  const h = await harness(inObjects);
   try {
     const archive = bytes('archive');
     const name = await blobName(archive);
@@ -943,7 +949,7 @@ test('a store that arrives while cleanup deletes the old object of its blob name
 });
 
 test('a key that gets its first entry anew while cleanup deletes the expired one keeps the new entry', async () => {
-  const h = await harness();
+  const h = await harness(inObjects);
   try {
     // The namespace takes one entry.
     await h.db.prepare("UPDATE scopes SET entry_limit = 1 WHERE scope_id = 'test'").run();
@@ -1189,7 +1195,7 @@ test('a failure in one cleanup step does not stop the other two', async () => {
 });
 
 test('a failed R2 delete keeps the rows of expired entries, and the next run removes them with their value objects', async () => {
-  const h = await harness();
+  const h = await harness(inObjects);
   try {
     assert.equal((await h.store(bytes('A'), bytes('old'), bytes('blob'))).status, 200);
     assert.equal((await h.store(bytes('B'), bytes('kept'))).status, 200);
@@ -1512,7 +1518,7 @@ test('a request whose body is shorter or longer than the length it states is ref
     // default it reserves nothing.
     const request = await misstated(1, bytes('bytes'));
     const stated = Number(request.headers.get('Content-Length'));
-    await assert.rejects(runStore(h, env, request, { ...defaults, unreserved: 1 }), {
+    await assert.rejects(runStore(h, env, request, { ...objectLimits, unreserved: 1 }), {
       status: 400,
       code: 'invalid_request',
     });
@@ -1683,7 +1689,7 @@ test('a reservation is refused when the policy changed after the request read it
 });
 
 test('a store whose namespace stops writes while it uploads publishes nothing, and Cron removes what it wrote', async () => {
-  const h = await harness();
+  const h = await harness(inObjects);
   try {
     const original = await h.mf.getBindings<Env>();
     const bucket = replaced(original.ARTIFACTS, {
@@ -1698,7 +1704,7 @@ test('a store whose namespace stops writes while it uploads publishes nothing, a
       new Uint8Array(5 * 1024 * 1024 + 1).fill(1),
     );
     const length = Number(request.headers.get('Content-Length'));
-    await assert.rejects(runStore(h, { ...original, ARTIFACTS: bucket }, request), {
+    await assert.rejects(runStore(h, { ...original, ARTIFACTS: bucket }, request, objectLimits), {
       status: 503,
       code: 'publication_guard',
     });
@@ -2123,7 +2129,7 @@ test('a D1 failure is a 503, and a publication that fails adds no entry', async 
 });
 
 test('a store that names a blob gets 404 when the last entry that named it was dropped before publication', async () => {
-  const h = await harness();
+  const h = await harness(inObjects);
   try {
     const original = await h.mf.getBindings<Env>();
     const archive = bytes('archive');
@@ -2147,6 +2153,7 @@ test('a store that names a blob gets 404 when the last entry that named it was d
           }),
         },
         await storeRequest({ key: bytes(key), value: bytes('new'), blob: name }),
+        objectLimits,
       );
 
     // Another entry still names the blob, so it stays and gains the store's entry.
@@ -2225,7 +2232,7 @@ test('a store with new bytes for a blob name leaves the old blob in place when i
   // A small store, whose publication a policy change refuses, and a store that reserves, whose
   // token expires.
   for (const small of [true, false]) {
-    const h = await harness();
+    const h = await harness(inObjects);
     try {
       const original = await h.mf.getBindings<Env>();
       const archive = bytes('old archive'),
@@ -2263,7 +2270,7 @@ test('a store with new bytes for a blob name leaves the old blob in place when i
             { key: bytes('B'), value: bytes('new'), blob: 'archive' },
             replacement,
           ),
-          { ...defaults, unreserved: small ? defaults.unreserved : 1 },
+          { ...objectLimits, unreserved: small ? defaults.unreserved : 1 },
         ),
         { status: 503, code: 'publication_guard' },
       );
@@ -2327,7 +2334,7 @@ test('a small store that fails while its value is on its way to R2 deletes the o
           { waitUntil: (promise) => pending.push(promise) },
           await getScope(h.db, 'test'),
           writer(),
-          defaults,
+          objectLimits,
           deadline,
           new Observations(),
         ),
@@ -2407,7 +2414,7 @@ test('a small store that fails while its blob is on its way to R2 deletes its va
 });
 
 test('a small store keeps its objects when it cannot know whether it published, and when their deletion fails', async () => {
-  const h = await harness();
+  const h = await harness(inObjects);
   try {
     const original = await h.mf.getBindings<Env>();
     const request = (key: string) =>
@@ -2424,10 +2431,13 @@ test('a small store keeps its objects when it cannot know whether it published, 
         return typeof value === 'function' ? value.bind(target) : value;
       },
     });
-    await assert.rejects(runStore(h, { ...original, INDEX: lost }, await request('A')), {
-      status: 503,
-      code: 'unavailable',
-    });
+    await assert.rejects(
+      runStore(h, { ...original, INDEX: lost }, await request('A'), objectLimits),
+      {
+        status: 503,
+        code: 'unavailable',
+      },
+    );
     // The entry exists, and names the objects the store wrote: deleting them would break it.
     assert.deepEqual(await entriesOf(h, bytes('A')), [{ value: bytes('value'), blob: 'archive' }]);
     assert.deepEqual(await download(h, 'archive'), bytes('archive'));
@@ -2439,10 +2449,13 @@ test('a small store keeps its objects when it cannot know whether it published, 
     const failing = failingStatements(original.INDEX, (sql) =>
       sql.startsWith('INSERT INTO entries'),
     );
-    await assert.rejects(runStore(h, { ...original, INDEX: failing }, await request('B')), {
-      status: 503,
-      code: 'unavailable',
-    });
+    await assert.rejects(
+      runStore(h, { ...original, INDEX: failing }, await request('B'), objectLimits),
+      {
+        status: 503,
+        code: 'unavailable',
+      },
+    );
     assert.equal(await entriesOf(h, bytes('B')), null);
     assert.equal(await state(h), 'entries=1 blobs=1 uploads=0 garbage=0 charged=12');
     assert.equal((await objects(h)).length, 4);
@@ -2457,7 +2470,7 @@ test('a small store keeps its objects when it cannot know whether it published, 
       },
     });
     const lacking = await storeRequest({ key: bytes('C'), value: bytes('value'), blob: 'unknown' });
-    await assert.rejects(runStore(h, { ...original, ARTIFACTS: bucket }, lacking), {
+    await assert.rejects(runStore(h, { ...original, ARTIFACTS: bucket }, lacking, objectLimits), {
       status: 404,
       code: 'blob_missing',
     });
@@ -2469,6 +2482,17 @@ test('a small store keeps its objects when it cannot know whether it published, 
     // The value it wrote stays.
     assert.equal((await objects(h)).length, 5);
     assert.ok((await objects(h)).includes(deletions[0]![0]!));
+    assert.equal(await state(h), 'entries=1 blobs=1 uploads=0 garbage=0 charged=12');
+
+    // Under the default limits the entry would hold a value this short, so the store wrote no
+    // object when it is refused, and sends no delete.
+    const short = await storeRequest({ key: bytes('C'), value: bytes('value'), blob: 'unknown' });
+    await assert.rejects(runStore(h, { ...original, ARTIFACTS: bucket }, short), {
+      status: 404,
+      code: 'blob_missing',
+    });
+    assert.equal(deletions.length, 1);
+    assert.equal((await objects(h)).length, 5);
     assert.equal(await state(h), 'entries=1 blobs=1 uploads=0 garbage=0 charged=12');
   } finally {
     await h.close();

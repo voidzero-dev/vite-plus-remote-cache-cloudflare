@@ -1,4 +1,4 @@
-import { cborString, decodeFetch, header, hex } from './cbor.ts';
+import { cborString, decodeFetch, header, hex, unhex } from './cbor.ts';
 import { dropEntries, recordUse, selectEntries, type Entry } from './database.ts';
 import { badRequest, HttpError, unavailable } from './errors.ts';
 import { FETCH_ENTRIES, type Limits } from './limits.ts';
@@ -55,14 +55,20 @@ export async function fetchEntries(
   stats.request_bytes = body.length;
   const { keys } = decodeFetch(body, limits);
   await admit(keys.length);
-  const rows = await deadline.run(selectEntries(env.INDEX, scope, keys, stats));
-  let results = answered(keys, rows, limits.answer);
+  // One row more than an answer holds: the statement stops at the key that the answer would stop
+  // before, and that key's rows show `answered` that it doesn't fit.
+  const { entries: rows, read } = await deadline.run(
+    selectEntries(env.INDEX, scope, keys, FETCH_ENTRIES + 1, stats),
+  );
+  let results = answered(keys.slice(0, read), rows, limits.answer);
   let entries = results.flatMap((result) => result.entries);
   if (!entries.length) throw new HttpError(404, 'miss');
 
-  stats.r2_operations += entries.length;
+  // An entry whose row holds its value came with it. The others each cost a read of R2.
+  const stored = entries.filter((entry) => entry.value === null);
+  stats.r2_operations += stored.length;
   const settled = await deadline
-    .run(Promise.allSettled(entries.map((entry) => env.ARTIFACTS.get(entry.value_object))))
+    .run(Promise.allSettled(stored.map((entry) => env.ARTIFACTS.get(entry.value_object))))
     .catch(() => unavailable());
   // Check every value before responding. A read that failed or an object of another size is a
   // fault, and the fetch fails as a whole: `503`.
@@ -74,7 +80,7 @@ export async function fetchEntries(
     settled.some(
       (result, i) =>
         result.status === 'rejected' ||
-        (result.value !== null && result.value.size !== entries[i]!.value_size),
+        (result.value !== null && result.value.size !== stored[i]!.value_size),
     )
   ) {
     for (const result of settled)
@@ -86,9 +92,9 @@ export async function fetchEntries(
   // the response. Left in place, it would fail every fetch that names its key.
   const objects = new Map<Entry, R2ObjectBody>();
   settled.forEach((result, i) => {
-    if (result.status === 'fulfilled' && result.value) objects.set(entries[i]!, result.value);
+    if (result.status === 'fulfilled' && result.value) objects.set(stored[i]!, result.value);
   });
-  const missing = entries.filter((entry) => !objects.has(entry));
+  const missing = stored.filter((entry) => !objects.has(entry));
   if (missing.length) {
     ctx.waitUntil(
       dropEntries(
@@ -101,7 +107,7 @@ export async function fetchEntries(
       }),
     );
     for (const result of results)
-      result.entries = result.entries.filter((entry) => objects.has(entry));
+      result.entries = result.entries.filter((entry) => entry.value !== null || objects.has(entry));
     results = results.filter((result) => result.entries.length);
     entries = results.flatMap((result) => result.entries);
     if (!entries.length) throw new HttpError(404, 'miss');
@@ -122,8 +128,9 @@ export async function fetchEntries(
       }),
     );
 
-  // { results: [{ key, entries: [{ value, blob }] }] }. Values stream from R2, so a response with
-  // many large values isn't held in memory.
+  // { results: [{ key, entries: [{ value, blob }] }] }. A value that is an object streams from R2,
+  // so a response with many large values isn't held in memory. The values that rows hold are 4 KiB
+  // each at most.
   const parts: (Uint8Array | ReadableStream<Uint8Array>)[] = [
     header(5, 1),
     ...cborString('results'),
@@ -134,15 +141,16 @@ export async function fetchEntries(
     parts.push(...cborString('entries'), header(4, result.entries.length));
     for (const entry of result.entries) {
       parts.push(header(5, 2), ...cborString('value'), header(2, entry.value_size));
-      parts.push(objects.get(entry)!.body);
+      parts.push(entry.value === null ? objects.get(entry)!.body : unhex(entry.value));
       parts.push(...cborString('blob'));
       if (entry.blob === null) parts.push(Uint8Array.of(246));
       else parts.push(...cborString(entry.blob));
     }
   }
+  // The parts held in memory, and the objects still to stream.
   const length =
     parts.reduce((sum, part) => sum + (part instanceof Uint8Array ? part.length : 0), 0) +
-    entries.reduce((sum, entry) => sum + entry.value_size, 0);
+    entries.reduce((sum, entry) => sum + (entry.value === null ? entry.value_size : 0), 0);
   const stream = new FixedLengthStream(length);
   ctx.waitUntil(pump(parts, stream.writable));
   return new Response(stream.readable, {

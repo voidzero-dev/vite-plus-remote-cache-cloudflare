@@ -436,7 +436,9 @@ test('lifecycle rules delete a namespace objects at their age limit, and the obj
   assert.equal(age('other/5f0c0a4e-6d0b-4c53-9a39-3f6f5b8e1c2d/blob'), day);
   // An object of a namespace without a rule stays.
   assert.equal(age('v2_/unknown/5f0c0a4e-6d0b-4c53-9a39-3f6f5b8e1c2d/value'), undefined);
-  const h = await harness();
+  // Every value is an R2 object here, so that the store writes one for its value too. By default
+  // an entry holds a value this short in its row.
+  const h = await harness({ limits: { inline: 0 } });
   try {
     assert.equal(await status(h.store(bytes('key'), bytes('value'), bytes('archive'))), 200);
     const objects = (await h.bucket.list()).objects.map((object) => object.key);
@@ -814,7 +816,9 @@ test('teardown resumes after a step failed', async () => {
 });
 
 test('purge withdraws one namespace by one written row, and Cron removes its entries, blobs and uploads', async () => {
-  const h = await harness();
+  // Every value is an R2 object here, as a value over 4 KiB is by default: the purge and Cron
+  // then have value objects to remove.
+  const h = await harness({ limits: { inline: 0 } });
   const { io, printed, written } = await deployedOperator(h);
   const rows = async (table: string, scope: string) =>
     (await h.db

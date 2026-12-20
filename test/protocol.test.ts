@@ -410,6 +410,21 @@ test('a deployment can lower the length a store sends without a reservation, and
   assert.equal(limitsFrom(JSON.stringify(short)).unreserved, defaults.unreserved);
 });
 
+test('a deployment can lower the longest value an entry holds in its row, down to 0, and not raise it', () => {
+  // A value of at most 4 KiB lives in its entry's row in D1, and a longer one in an R2 object.
+  assert.equal(defaults.inline, 4 * 1024);
+  assert.equal(limitsFrom('{}').inline, 4 * 1024);
+  // At 0 every value that has bytes is an object.
+  for (const inline of [0, 1, 2048, defaults.inline])
+    assert.deepEqual(limitsFrom(JSON.stringify({ inline })), { ...defaults, inline });
+  const refused = /Limits must be positive integers no larger than the tested defaults/;
+  for (const inline of [-1, 1.5, '1024', null, defaults.inline + 1])
+    assert.throws(() => limitsFrom(JSON.stringify({ inline })), refused, JSON.stringify(inline));
+  // No other limit takes 0.
+  for (const name of ['value', 'unreserved', 'answer'])
+    assert.throws(() => limitsFrom(JSON.stringify({ [name]: 0 })), refused, name);
+});
+
 test('a limit named like a property that every object inherits is refused as an unknown name', () => {
   const unknown = /Limits must be positive integers no larger than the tested defaults/;
   for (const name of ['toString', 'constructor', 'hasOwnProperty', 'valueOf', '__proto__'])
@@ -449,6 +464,7 @@ const row = (key: Uint8Array, seq: number, size: number, entriesPerKey = 8): Ent
   seq,
   value_object: `v2_/test/${seq}/value`,
   value_size: size,
+  value: null,
   blob: null,
   stale: 0,
   entries_per_key: entriesPerKey,
