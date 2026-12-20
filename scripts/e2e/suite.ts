@@ -179,7 +179,8 @@ export async function runSuite(options: Options): Promise<Report> {
   }
   // A blob part gets the name the client gives its bytes, unless `blobName` says otherwise: a
   // name of its own, or null for none. `blobName` without a blob part names a blob the namespace
-  // holds. `stream` sends the body as a stream, which states no `Content-Length`.
+  // holds. `stream` sends the body as a stream, which states no `Content-Length`. `blobFirst`
+  // sends the blob part before the metadata, which the server refuses.
   async function store(
     key: Uint8Array,
     value: Uint8Array,
@@ -581,7 +582,7 @@ export async function runSuite(options: Options): Promise<Report> {
       const value = Uint8Array.of(0, 255, 159, 255);
       const empty = new Uint8Array();
       assert.deepEqual(await envelope(await store(key, value)), {});
-      assert.deepEqual(await envelope(await store(key, value, empty, { blobFirst: true })), {});
+      assert.deepEqual(await envelope(await store(key, value, empty)), {});
       assert.equal((await body(await call('e2e', `blob/${blobName(empty)}`, 200))).length, 0);
       // An entry without a blob has `null`, and an empty blob has a name.
       assert.deepEqual(entries(await envelope(await lookup([key]))).slice(0, 2), [
@@ -644,11 +645,14 @@ export async function runSuite(options: Options): Promise<Report> {
         { entries: 3, blobs: 1, bytes: replaced.length },
       ]);
     });
-    await check('R2 multipart upload and download preserve bytes', async () => {
+    await check('an upload over 5 MiB and its download preserve bytes', async () => {
       const value = new Uint8Array(250000).fill(149),
         blob = new Uint8Array(5 * MiB + 17).fill(61);
       const key = bytes(`${prefix}-large`);
-      await body(await store(key, value, blob, { blobFirst: true }));
+      // The metadata comes first: a store learns from it what its blob is before it reserves.
+      await body(await store(key, value, blob, { blobFirst: true, status: 400 }));
+      await body(await lookup([key], 404));
+      await body(await store(key, value, blob));
       const stored = newest(await envelope(await lookup([key])));
       assert.deepEqual(stored.value, value);
       assert.equal(stored.blob, `sha256-${digest(blob)}`);
@@ -735,13 +739,15 @@ export async function runSuite(options: Options): Promise<Report> {
       assert.deepEqual(await admin.sql(accounting), [{ bytes_delta: 0, entries_delta: 0 }]);
     });
     if (options.full)
-      await check('maximum values and concurrent 64 MiB HTTP uploads', async () => {
+      await check('maximum values and four concurrent 64 MiB HTTP uploads', async () => {
+        // An isolate admits four stores at every limit at once. Their blobs go to R2 as they
+        // arrive, so the four hold 36 MiB of metadata and values, and no blob.
         await Promise.all(
-          [0, 1].map(async (i) => {
+          [0, 1, 2, 3].map(async (i) => {
             const key = bytes(`${prefix}-maximum-${i}`),
               value = new Uint8Array(defaults.value).fill(17 + i);
             const blob = new Uint8Array(defaults.blob).fill(29 + i);
-            await body(await store(key, value, blob, { blobFirst: i === 0 }));
+            await body(await store(key, value, blob));
             const stored = newest(await envelope(await lookup([key])));
             assert.equal(digest(stored.value), digest(value));
             assert.equal(

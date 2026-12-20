@@ -170,7 +170,8 @@ async function exists(io: OperatorIO, path: string): Promise<boolean> {
 
 // The bucket's rules, from each namespace's retention in seconds. This version's objects live
 // under `v2_/<namespace>/`, and `v2_` is no namespace's name.
-// - The bucket's rule aborts multipart uploads that a store left unfinished a day ago.
+// - The bucket's rule aborts multipart uploads left unfinished a day ago. A store starts none:
+//   the rule is for those of a Worker of an earlier version.
 // - A namespace's first rule deletes its objects at `objectAge`: 90 days after their creation, or
 //   two days past the time an unused entry exists when that is longer, which is a retention and a
 //   half: past 90 days from a retention of 59 days. Cron deletes the objects of entries that leave, and this

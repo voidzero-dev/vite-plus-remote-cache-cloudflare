@@ -74,6 +74,11 @@ export class Input {
     if (!body) badRequest();
     this.reader = body.getReader();
   }
+  // How many bytes of the body were taken: the offset of the next byte that `buffer` holds, or
+  // that the body gives.
+  get position(): number {
+    return this.bytes - (this.pending.length - this.offset) - this.buffer.length;
+  }
   async fill(): Promise<boolean> {
     if (this.ended) return false;
     if (this.offset === this.pending.length) {

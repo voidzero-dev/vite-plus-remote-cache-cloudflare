@@ -245,21 +245,35 @@ async function traces(h: Harness) {
   };
 }
 
-// The body of a store whose blob part comes first, framed by hand so that the request is exactly
-// `length` bytes: the blob is filler of that size. `name` names the blob. Null sends the bytes
-// without a name, which fails the store after it has its upload and has written its objects.
-function framed(length: number, key: string, name: string | null): Uint8Array {
+// The body of a store with a blob part, framed by hand so that the request is exactly `length`
+// bytes: the blob is filler of the size that takes. `name` names the blob. Null sends the bytes
+// without a name, which the store refuses before it reserves. `ending` replaces the closing
+// delimiter and its CRLF: another ending fails the store after it reserved and wrote its value.
+function framed(
+  length: number,
+  key: string,
+  name: string | null,
+  ending = '\r\n--x--\r\n',
+): Uint8Array {
   const part = (field: string, type: string) =>
     `--x\r\nContent-Disposition: form-data; name="${field}"\r\nContent-Type: ${type}\r\n\r\n`;
-  const head = Buffer.from(part('blob', 'application/octet-stream'));
-  const tail = Buffer.concat([
-    Buffer.from(`\r\n${part('metadata', 'application/cbor')}`),
+  const head = Buffer.concat([
+    Buffer.from(part('metadata', 'application/cbor')),
     encode({ key: bytes(key), value: bytes('value'), ...(name === null ? {} : { blob: name }) }),
-    Buffer.from('\r\n--x--\r\n'),
+    Buffer.from(`\r\n${part('blob', 'application/octet-stream')}`),
   ]);
+  const tail = Buffer.from(ending);
   const filler = length - head.length - tail.length;
   assert.ok(filler >= 0, `a framed store takes ${head.length + tail.length} bytes at least`);
   return new Uint8Array(Buffer.concat([head, Buffer.alloc(filler, 7), tail]));
+}
+
+// Bytes that differ from one position to the next, so that a chunk that is lost, repeated or moved
+// changes them.
+function patterned(size: number): Uint8Array {
+  const blob = new Uint8Array(size);
+  for (let i = 0; i < size; i++) blob[i] = (i * 31 + (i >>> 12)) & 255;
+  return blob;
 }
 
 // Send a framed store. With `pause`, the body stops after its first 1024 bytes, inside the blob,
@@ -332,10 +346,9 @@ test('a store, a fetch and a blob download return the value and the blob bytes u
     assert.equal(download.headers.get('Content-Length'), String(archive.length));
     assert.deepEqual(new Uint8Array(await download.arrayBuffer()), archive);
 
-    // The parts of a store come in either order, and a field this version doesn't know is ignored.
+    // A field this version doesn't know is ignored.
     await ok(
       h.store(bytes('B'), value, archive, {
-        blobFirst: true,
         fields: { secondary_key: bytes('S'), later: [1, { than: 2 }] },
       }),
     );
@@ -355,7 +368,7 @@ test('an empty key, an empty value and an empty blob are stored as they are', as
   try {
     const empty = new Uint8Array();
     const name = await blobName(empty);
-    for (const blobFirst of [false, true]) await ok(h.store(empty, empty, empty, { blobFirst }));
+    for (let i = 0; i < 2; i++) await ok(h.store(empty, empty, empty));
     assert.deepEqual(await decodeResponse(await h.fetch(empty)), {
       results: [
         {
@@ -1297,7 +1310,6 @@ test('a store with bytes writes them under the name its metadata gives', async (
       await ok(
         h.store(bytes(`K${i}`), bytes('value'), bytes(`bytes of ${name}`), {
           blobName: name,
-          blobFirst: i % 2 === 1,
         }),
       );
     for (const [i, name] of names.entries()) {
@@ -1464,12 +1476,10 @@ test('a small store that is refused leaves no row and no object: for a blob the 
     assert.deepEqual(await traces(h), before);
     assert.equal(await read(h, 'A'), null);
 
-    // The same bytes before the metadata: the store has written them when it learns that they
-    // have no name.
+    // Named bytes in a body that goes on after its closing delimiter: the store has written its
+    // value when it finds the blob shorter than the body stated.
     assert.equal(
-      await statusOf(
-        h.store(bytes('A'), bytes('value'), bytes('upload'), { blobName: null, blobFirst: true }),
-      ),
+      await statusOf(h.store(bytes('A'), bytes('value'), bytes('upload'), { epilogue: 'x' })),
       400,
     );
     await cleaned();
@@ -1486,15 +1496,10 @@ test('a store with bytes and no name, or with an invalid name, is 400', async ()
     await ok(h.store(bytes('held'), bytes('value'), bytes('archive'), { blobName: 'named' }));
     const store = (options: Parameters<Harness['store']>[3], blob?: Uint8Array) =>
       statusOf(h.store(bytes('K'), bytes('value'), blob, options));
-    // Bytes need a name, in either order of the parts.
-    for (const blobFirst of [false, true]) {
-      assert.equal(await store({ blobName: null, blobFirst }, bytes('upload')), 400);
-      assert.equal(await store({ blobName: null, blobFirst }, new Uint8Array()), 400);
-      assert.equal(
-        await store({ fields: { blob: null }, blobName: null, blobFirst }, bytes('upload')),
-        400,
-      );
-    }
+    // Bytes need a name.
+    assert.equal(await store({ blobName: null }, bytes('upload')), 400);
+    assert.equal(await store({ blobName: null }, new Uint8Array()), 400);
+    assert.equal(await store({ fields: { blob: null }, blobName: null }, bytes('upload')), 400);
     for (const name of [
       '',
       '.hidden',
@@ -1511,7 +1516,6 @@ test('a store with bytes and no name, or with an invalid name, is 400', async ()
       'x'.repeat(5000),
     ]) {
       assert.equal(await store({ blobName: name }, bytes('upload')), 400, name);
-      assert.equal(await store({ blobName: name, blobFirst: true }, bytes('upload')), 400, name);
       assert.equal(await store({ blobName: name }), 400, name);
     }
     // A name is text.
@@ -2320,16 +2324,11 @@ test("the deployment's limits make the namespace that holds the most give up its
     await used(h, 'O2', HOUR, 'other');
     // The storing namespace holds the entry used least recently of all, and far fewer bytes in
     // entries and blobs. The reservation of its failed store is larger than all of them, and it
-    // doesn't count: dropping entries frees none of it. The store sent its bytes before its
-    // metadata, so it had reserved when the server refused it.
+    // doesn't count: dropping entries frees none of it. The store's body went on after its closing
+    // delimiter, so it had reserved when the server refused it.
     await used(h, 'T1', 3 * HOUR);
     assert.equal(
-      await statusOf(
-        h.store(bytes('T0'), bytes('t0'), new Uint8Array(9000), {
-          blobName: null,
-          blobFirst: true,
-        }),
-      ),
+      await statusOf(h.store(bytes('T0'), bytes('t0'), new Uint8Array(9000), { epilogue: 'x' })),
       400,
     );
     assert.ok((await counters(h)).charged_bytes > (await counters(h, 'other')).charged_bytes);
@@ -2392,13 +2391,12 @@ test('the counters equal what the rows hold after stores, replacements, eviction
       ],
       [
         // Its request is longer than `unreserved`, so its upload holds a reservation.
-        'a store that fails after it reserved and wrote its objects',
+        'a store that fails after it reserved and wrote its value',
         async () =>
           assert.equal(
             await statusOf(
               h.store(bytes('K3'), bytes('x'), new Uint8Array(defaults.unreserved + 1), {
-                blobName: null,
-                blobFirst: true,
+                epilogue: 'x',
               }),
             ),
             400,
@@ -2541,12 +2539,11 @@ test('a failed store keeps its reservation and its objects until Cron removes th
   try {
     await ok(h.store(bytes('K'), bytes('kept')));
     const [kept] = await objects(h);
-    // Bytes without a name, sent before the metadata: the store reserved and wrote its blob and
-    // its value before it could know that it must fail.
+    // A body that goes on after its closing delimiter: the store reserved and wrote its value
+    // before it could know that it must fail. R2 keeps no object of the blob, whose write ended
+    // short of its stated length.
     assert.equal(
-      await statusOf(
-        h.store(bytes('A'), bytes('value'), bytes('archive'), { blobName: null, blobFirst: true }),
-      ),
+      await statusOf(h.store(bytes('A'), bytes('value'), bytes('archive'), { epilogue: 'x' })),
       400,
     );
     const [upload] = await rows<{
@@ -2558,8 +2555,8 @@ test('a failed store keeps its reservation and its objects until Cron removes th
     assert.equal(await count(h, 'uploads'), 1);
     // The upload published nothing: no entry names its value object.
     assert.equal(await count(h, 'entries', `value_object = '${upload!.value_object}'`), 0);
-    assert.deepEqual(await objects(h), [kept!, upload!.blob_object, upload!.value_object].sort());
-    // The reservation is the request's length, far more than the 12 bytes of the two objects.
+    assert.deepEqual(await objects(h), [kept!, upload!.value_object].sort());
+    // The reservation is the request's length, far more than the 5 bytes of the value.
     assert.ok(upload!.charged_bytes > 100);
     assert.deepEqual(await counters(h), {
       charged_bytes: 4 + upload!.charged_bytes,
@@ -2576,7 +2573,7 @@ test('a failed store keeps its reservation and its objects until Cron removes th
     await h.db.prepare('UPDATE uploads SET lease_until = unixepoch() - 300').run();
     await h.cron();
     assert.equal(await count(h, 'uploads'), 1);
-    assert.equal((await objects(h)).length, 3);
+    assert.equal((await objects(h)).length, 2);
     // Until then the reservation counts. A store that the reservation leaves no room for is
     // refused, and it drops no entry: that would free none of the reservation's bytes.
     await h.db
@@ -2620,9 +2617,9 @@ test('a small store has no upload: one that fails changes no row, and deletes th
     await ok(h.store(bytes('K'), bytes('kept')));
     const [kept] = await objects(h);
     const before = await traces(h);
-    // Bytes without a name, sent before the metadata: the store writes its blob and its value, and
-    // fails when the metadata shows that the bytes have no name.
-    const failed = await send(h, framed(4096, 'A', null));
+    // A body that goes on after its closing delimiter: the store writes its value, and fails when
+    // the blob ends short of its stated length.
+    const failed = await send(h, framed(4096, 'A', 'named', '\r\n--x--\r\nx'));
     assert.equal(failed.status, 400);
     assert.equal(await failed.text(), 'Invalid request');
     // A store that reserves leaves its upload for Cron. This one has none.
@@ -2645,19 +2642,20 @@ test('a store as long as `unreserved` has no upload, and a store one byte longer
   for (const unreserved of [defaults.unreserved, 512]) {
     const h = await harness({ limits: { unreserved } });
     try {
-      // Bytes without a name fail a store after it wrote them. The shorter store has no upload, and
-      // deletes its objects.
-      assert.equal(await statusOf(send(h, framed(unreserved, 'A', null))), 400);
+      // A body that goes on after its closing delimiter fails a store after it wrote its value. The
+      // shorter store has no upload, and deletes the object.
+      const ending = '\r\n--x--\r\nx';
+      assert.equal(await statusOf(send(h, framed(unreserved, 'A', 'named', ending))), 400);
       assert.equal(await count(h, 'uploads'), 0);
       await settled(h, 0);
       assert.deepEqual(await counters(h), { charged_bytes: 0, entry_count: 0 });
-      // The longer store reserved, and its upload stays with its objects to show what it reserved.
-      assert.equal(await statusOf(send(h, framed(unreserved + 1, 'A', null))), 400);
+      // The longer store reserved, and its upload stays with its value to show what it reserved.
+      assert.equal(await statusOf(send(h, framed(unreserved + 1, 'A', 'named', ending))), 400);
       assert.deepEqual(await rows(h, 'SELECT charged_bytes FROM uploads'), [
         { charged_bytes: unreserved + 1 },
       ]);
       assert.deepEqual(await counters(h), { charged_bytes: unreserved + 1, entry_count: 0 });
-      assert.equal((await objects(h)).length, 2);
+      assert.equal((await objects(h)).length, 1);
       await sweep(h);
       assert.deepEqual(await counters(h), { charged_bytes: 0, entry_count: 0 });
       assert.deepEqual(await objects(h), []);
@@ -2791,11 +2789,9 @@ test('a small store into a namespace over a lowered byte limit drops entries aft
     // The limit goes below what the namespace holds. Lowering it drops nothing by itself.
     await h.db.prepare("UPDATE scopes SET byte_limit = 2 WHERE scope_id = 'test'").run();
     assert.deepEqual(await read(h, ['A', 'B', 'C']), ['A=a', 'B=b', 'C=c']);
-    // A store that fails after it wrote its objects publishes nothing, so no entry leaves for it.
+    // A store that fails after it wrote its value publishes nothing, so no entry leaves for it.
     assert.equal(
-      await statusOf(
-        h.store(bytes('D'), bytes('d'), bytes('upload'), { blobName: null, blobFirst: true }),
-      ),
+      await statusOf(h.store(bytes('D'), bytes('d'), bytes('upload'), { epilogue: 'x' })),
       400,
     );
     assert.deepEqual(await read(h, ['A', 'B', 'C', 'D']), ['A=a', 'B=b', 'C=c']);
@@ -3223,16 +3219,32 @@ test('the publication of a small store is refused by an expired token, a changed
   }
 });
 
-test('a large blob is stored as an R2 multipart upload, and concurrent stores keep every entry', async () => {
-  const h = await harness();
+test('a blob of any size is one R2 write, and concurrent stores keep every entry', async () => {
+  const h = await harness({ log: true });
   try {
-    const blob = new Uint8Array(5 * 1024 * 1024 + 123).fill(37);
-    const name = await blobName(blob);
-    await ok(h.store(bytes('large'), bytes('large-value'), blob, { blobFirst: true }));
-    const download = await h.blob(name);
-    assert.equal(download.headers.get('Content-Length'), String(blob.length));
-    assert.deepEqual(new Uint8Array(await download.arrayBuffer()), blob);
-    assert.deepEqual(await counters(h), { charged_bytes: 11 + blob.length, entry_count: 1 });
+    // Sizes on both sides of 64 KiB, where a store starts to reserve, and of 5 MiB, the least
+    // that R2 takes as a part of a multipart upload.
+    const MiB = 1024 * 1024;
+    const costs = new Map<number, Record<string, unknown>>();
+    for (const size of [0, 1, 70_000, 5 * MiB - 1, 5 * MiB + 123, 11 * MiB + 7]) {
+      const blob = patterned(size);
+      const key = `blob-${size}`;
+      const stored = await h.store(bytes(key), bytes(`${key}-value`), blob);
+      assert.equal(stored.status, 200, key);
+      const { r2_operations, d1_rows_written, d1_queries } = await h.logged(stored);
+      costs.set(size, { r2_operations, d1_rows_written, d1_queries });
+      const download = await h.blob(await blobName(blob));
+      assert.equal(download.headers.get('Content-Length'), String(size), key);
+      assert.ok(Buffer.from(await download.arrayBuffer()).equals(blob), key);
+    }
+    // One write for the value and one for the blob, whatever its size.
+    for (const [size, cost] of costs) assert.equal(cost['r2_operations'], 2, String(size));
+    // A store that reserves costs the same rows and statements at every size.
+    for (const size of [5 * MiB - 1, 5 * MiB + 123, 11 * MiB + 7])
+      assert.deepEqual(costs.get(size), costs.get(70_000), String(size));
+    const large = patterned(5 * MiB + 123);
+    const name = await blobName(large);
+    await audit(h);
 
     // Concurrent stores to one key are all kept, each with its own blob.
     const stored = await Promise.all(
@@ -3262,23 +3274,156 @@ test('a large blob is stored as an R2 multipart upload, and concurrent stores ke
     );
     await audit(h);
 
-    // A large store that fails leaves a finished multipart upload. Cleanup takes it as gone and
-    // removes the objects.
+    // A large store that fails after it reserved leaves its upload, and the value it wrote, to
+    // Cron. R2 keeps no object of the blob: the write ended short of its stated length.
+    const before = await objects(h);
     assert.equal(
-      await statusOf(
-        h.store(bytes('failed'), bytes('value'), blob, { blobName: null, blobFirst: true }),
-      ),
+      await statusOf(h.store(bytes('failed'), bytes('value'), large, { epilogue: 'x' })),
       400,
     );
-    assert.equal(await count(h, 'uploads', 'multipart_id IS NOT NULL'), 1);
+    assert.equal(await count(h, 'uploads'), 1);
+    const left = (await objects(h)).filter((object) => !before.includes(object));
+    assert.equal(left.length, 1);
+    assert.match(left[0]!, /\/value$/);
     await sweep(h);
     assert.equal(await count(h, 'uploads'), 0);
     assert.deepEqual(await objects(h), await named(h));
     // The large blob leaves with its entry.
-    await used(h, 'large', 11 * DAY);
+    await used(h, `blob-${large.length}`, 11 * DAY);
     await sweep(h);
     assert.equal((await h.blob(name)).status, 404);
     assert.deepEqual(await objects(h), await named(h));
+    await audit(h);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a store whose blob bytes come before its metadata is 400, and reserves and writes nothing', async () => {
+  const h = await harness();
+  try {
+    await ok(h.store(bytes('K'), bytes('kept'), bytes('archive')));
+    const before = await traces(h);
+    // A small store, one that would reserve, and one with an empty blob part.
+    for (const blob of [bytes('upload'), new Uint8Array(70_000), new Uint8Array(0)]) {
+      const response = await h.store(bytes('A'), bytes('value'), blob, { blobFirst: true });
+      assert.equal(response.status, 400, String(blob.length));
+      assert.equal(version(response), '2');
+      await response.arrayBuffer();
+      assert.deepEqual(await traces(h), before, String(blob.length));
+    }
+    assert.equal(await read(h, 'A'), null);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a store whose body has no room for the closing delimiter after its blob part starts is 400, and reserves and writes nothing', async () => {
+  const h = await harness();
+  try {
+    await ok(h.store(bytes('K'), bytes('kept'), bytes('archive')));
+    const before = await traces(h);
+    const part = (field: string, type: string) =>
+      `--x\r\nContent-Disposition: form-data; name="${field}"\r\nContent-Type: ${type}\r\n\r\n`;
+    // A request that reserves nothing, and one whose value makes it long enough to reserve.
+    for (const value of [bytes('value'), new Uint8Array(defaults.unreserved + 1)]) {
+      const head = Buffer.concat([
+        Buffer.from(part('metadata', 'application/cbor')),
+        encode({ key: bytes('A'), value, blob: 'named' }),
+        Buffer.from(`\r\n${part('blob', 'application/octet-stream')}`),
+      ]);
+      for (const rest of [
+        // The body ends where the blob starts.
+        '',
+        // It ends inside the blob, and inside the closing delimiter.
+        'blob',
+        '\r\n--x',
+        // An empty blob and a blob of one byte, without the CRLF that ends the body.
+        '\r\n--x--',
+        'b\r\n--x--',
+      ]) {
+        const name = `${value.length} ${JSON.stringify(rest)}`;
+        const response = await send(h, new Uint8Array(Buffer.concat([head, Buffer.from(rest)])));
+        assert.equal(response.status, 400, name);
+        assert.equal(version(response), '2');
+        await response.arrayBuffer();
+        assert.deepEqual(await traces(h), before, name);
+      }
+    }
+    assert.equal(await read(h, 'A'), null);
+    assert.equal((await h.blob('named')).status, 404);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a store with blob bytes ends its body with the closing delimiter and one CRLF, and R2 keeps no blob of one that does not', async () => {
+  const h = await harness();
+  try {
+    await ok(h.store(bytes('K'), bytes('kept'), bytes('archive')));
+    const before = await traces(h);
+    // A request that reserves nothing, and one that reserves.
+    for (const length of [4096, defaults.unreserved + 4096]) {
+      for (const ending of [
+        // No CRLF after the closing delimiter.
+        '\r\n--x--',
+        // Padding before the CRLF.
+        '\r\n--x-- \r\n',
+        // Bytes after the CRLF.
+        '\r\n--x--\r\n\r\n',
+        '\r\n--x--\r\nepilogue',
+      ]) {
+        const response = await send(h, framed(length, 'A', 'named', ending));
+        assert.equal(response.status, 400, JSON.stringify(ending));
+        assert.equal(version(response), '2');
+        await response.arrayBuffer();
+      }
+    }
+    assert.equal(await read(h, 'A'), null);
+    assert.equal((await h.blob('named')).status, 404);
+    // The small stores deleted the values they wrote, and Cron removes those of the stores that
+    // reserved. None left a blob object.
+    assert.equal(await count(h, 'uploads'), 4);
+    assert.ok(
+      (await objects(h)).every(
+        (object) => !object.endsWith('/blob') || before.objects.includes(object),
+      ),
+    );
+    await sweep(h);
+    await settled(h, before.objects.length);
+    assert.deepEqual(await traces(h), before);
+
+    // The same bodies with the closing delimiter and one CRLF are stored: the blob holds the
+    // bytes between the part's headers and the delimiter.
+    for (const [key, length] of [
+      ['small', 4096],
+      ['long', defaults.unreserved + 4096],
+    ] as const) {
+      const body = framed(length, key, key);
+      await ok(send(h, body));
+      const download = new Uint8Array(await (await h.blob(key)).arrayBuffer());
+      assert.ok(download.length > length - 400 && download.length < length, key);
+      assert.ok(
+        download.every((byte) => byte === 7),
+        key,
+      );
+    }
+    // A preamble and padding on the first delimiter line move the blob in the request, and the
+    // blob still holds its own bytes.
+    const blob = Buffer.from('a\r\n--xY\r\n--x-\r\nb');
+    const body = Buffer.concat([
+      Buffer.from(
+        'preamble\r\n--x \t\r\nContent-Disposition: form-data; name="metadata"\r\nContent-Type: application/cbor\r\n\r\n',
+      ),
+      encode({ key: bytes('P'), value: bytes('value'), blob: 'padded' }),
+      Buffer.from(
+        '\r\n--x\r\nContent-Disposition: form-data; name="blob"\r\nContent-Type: application/octet-stream\r\n\r\n',
+      ),
+      blob,
+      Buffer.from('\r\n--x--\r\n'),
+    ]);
+    await ok(send(h, new Uint8Array(body)));
+    assert.ok(Buffer.from(await (await h.blob('padded')).arrayBuffer()).equals(blob));
     await audit(h);
   } finally {
     await h.close();
@@ -3647,7 +3792,6 @@ test('migration 0004 upgrades a populated version 1 database, keeps its policy a
         'lease_until',
         'value_object',
         'blob_object',
-        'multipart_id',
         'charged_bytes',
       ],
     );

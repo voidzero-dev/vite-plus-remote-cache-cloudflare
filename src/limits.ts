@@ -1,5 +1,4 @@
 export const MiB = 1024 * 1024;
-export const PART_SIZE = 5 * MiB;
 export const LEASE_SECONDS = 15 * 60;
 // How long an object outlives the record that named it, and an upload its lease. A fetch or a
 // download that selected the object can still read it. The triggers in the migration use the same

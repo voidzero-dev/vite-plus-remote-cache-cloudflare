@@ -1,86 +1,53 @@
 import { cborResponse, decodeStore, type StoreMetadata } from './cbor.ts';
-import {
-  abandon,
-  publish,
-  recordMultipart,
-  reserve,
-  unreserved,
-  type Scope,
-  type Upload,
-} from './database.ts';
+import { abandon, publish, reserve, unreserved, type Scope, type Upload } from './database.ts';
 import { badRequest, HttpError, tooLarge, unavailable } from './errors.ts';
-import { PART_SIZE, type Limits } from './limits.ts';
+import type { Limits } from './limits.ts';
 import { boundaryFrom, multipart } from './multipart.ts';
 import { collect, contentLength, Deadline, Input } from './streams.ts';
 import type { WriteIdentity } from './auth.ts';
 import type { Observations } from './observations.ts';
 
-// Write the blob part to the upload's object, and return its size. `most` is the request's length,
-// which the part can't pass: a blob smaller than one part gets a buffer of that size.
-// `writes` receives the `put` of a blob that takes no multipart upload, as R2 settles it: see
-// `store`. A small store's blob is always that `put`, since a multipart upload starts at
-// `PART_SIZE`.
+// Write the blob part to the upload's object in one `put`, as its bytes arrive: no part of the blob
+// waits in a buffer. R2 takes a stream only with its length, so `size` is stated before the first
+// byte: see `store`.
+// - A part that holds more or fewer bytes than `size` is `400`.
+// - R2 keeps no object of a write that ends before its stated length, so a store that fails or
+//   stops while its blob arrives leaves no blob.
+// - A part that runs past `size` can leave an object, when R2 had the stated bytes before the
+//   extra ones came. It belongs to a failed store, which removes it as it removes its value.
+// `writes` receives the `put`, as R2 settles it: see `store`.
 async function uploadBlob(
   env: Env,
   target: Upload,
   source: AsyncIterable<Uint8Array>,
-  limit: number,
-  most: number,
+  size: number,
   deadline: Deadline,
   stats: Observations,
   writes: Promise<unknown>[],
-): Promise<number> {
-  let size = 0;
-  let buffer = new Uint8Array(Math.min(PART_SIZE, most));
-  let used = 0;
-  let upload: R2MultipartUpload | undefined;
-  const parts: R2UploadedPart[] = [];
-  for await (const chunk of source) {
-    size += chunk.length;
-    if (size > limit) tooLarge();
-    let offset = 0;
-    while (offset < chunk.length) {
-      if (used === buffer.length) {
-        if (buffer.length < PART_SIZE) badRequest();
-        if (!upload) {
-          stats.r2_operations++;
-          upload = await deadline.run(env.ARTIFACTS.createMultipartUpload(target.blob_object));
-          try {
-            await deadline.run(recordMultipart(env.INDEX, target, upload.uploadId, stats));
-          } catch (error) {
-            // Also cover creation succeeding but D1 failing to record its ID.
-            try {
-              await deadline.run(upload.abort());
-            } catch {
-              /* Lifecycle is the final backstop. */
-            }
-            throw error;
-          }
-        }
-        stats.r2_operations++;
-        parts.push(await deadline.run(upload.uploadPart(parts.length + 1, buffer)));
-        buffer = new Uint8Array(PART_SIZE);
-        used = 0;
-      }
-      const taken = Math.min(buffer.length - used, chunk.length - offset);
-      buffer.set(chunk.subarray(offset, offset + taken), used);
-      used += taken;
-      offset += taken;
+): Promise<void> {
+  const stream = new FixedLengthStream(size);
+  const writer = stream.writable.getWriter();
+  stats.r2_operations++;
+  const put = env.ARTIFACTS.put(target.blob_object, stream.readable);
+  writes.push(put);
+  // A `put` that R2 fails stops the copy: the write in progress is rejected.
+  const stop = (error: unknown) => void writer.abort(error).catch(() => {});
+  put.catch(stop);
+  try {
+    let sent = 0;
+    for await (const chunk of source) {
+      sent += chunk.length;
+      await deadline.run(writer.write(chunk));
     }
+    // A longer part is longer by two bytes at most, those of the CRLF that the body lacks at its
+    // end. The stream takes them, and fails when it is closed.
+    if (sent !== size) badRequest();
+    await deadline.run(writer.close());
+  } catch (error) {
+    stop(error);
+    throw error;
   }
-  if (upload) {
-    stats.r2_operations += Number(used > 0) + 1;
-    if (used)
-      parts.push(await deadline.run(upload.uploadPart(parts.length + 1, buffer.subarray(0, used))));
-    await deadline.run(upload.complete(parts));
-  } else {
-    stats.r2_operations++;
-    const put = env.ARTIFACTS.put(target.blob_object, buffer.subarray(0, used));
-    writes.push(put);
-    const result = await deadline.run(put);
-    if (!result) unavailable();
-  }
-  return size;
+  if (!(await deadline.run(put))) unavailable();
 }
 
 // A store's metadata is `{ key, value, blob? }`, and its optional blob part holds bytes.
@@ -88,11 +55,14 @@ async function uploadBlob(
 // - `blob` without bytes names a blob the namespace holds: the entry shares it, and the store gets
 //   `404` when the namespace holds none.
 // - Without `blob`, the entry has no blob. Bytes without a name are refused.
-// A request longer than `unreserved` reserves room before it writes its first object, once it
-// knows which of these it is. A client sends the metadata first, so such a store that can't
-// succeed ends before it costs a row or an object: `404` for a blob the namespace lacks, `400` for
-// bytes without a name. When the bytes come first, the store reserves before it reads them, and
-// those refusals come after the upload.
+// The metadata part comes first, and a blob part before it is `400`. So a store knows what it is
+// before it reserves, and one that can't succeed ends before it costs a row or an object: `404`
+// for a blob the namespace lacks, `400` for bytes without a name, `413` for a blob over its limit.
+// The blob part is the body's last, and the body ends with the closing delimiter and one CRLF
+// right after the blob's bytes. That gives the blob's length before its first byte: the request's
+// length, less what came before the bytes and the `boundary.length + 8` bytes after them. A body
+// that ends another way holds a blob of another length, and the store is `400`.
+// A request longer than `unreserved` reserves room before it writes its first object.
 // A shorter request reserves nothing and writes no row before its entry. Its publication is what
 // finds that the namespace lacks the blob, after the store wrote its value, which it then deletes.
 export async function store(
@@ -128,7 +98,6 @@ export async function store(
   try {
     input = new Input(request.body, length, deadline);
     let metadata: StoreMetadata | undefined;
-    let valueWritten = false;
     let blobSize: number | null = null;
     const writeValue = async (target: Upload, value: Uint8Array) => {
       stats.r2_operations++;
@@ -136,32 +105,25 @@ export async function store(
       writes.push(put);
       const result = await deadline.run(put);
       if (!result) unavailable();
-      valueWritten = true;
     };
     for await (const part of multipart(input, boundary, limits.headers)) {
       if (part.name === 'metadata') {
         metadata = decodeStore(await collect(part.body, limits.metadata, length), limits);
-        if (upload) await writeValue(upload, metadata.value);
       } else {
-        if (metadata && metadata.blob === null) badRequest();
+        if (!metadata || metadata.blob === null) badRequest();
+        // The bytes from here to the closing delimiter that ends the body.
+        const size = length - input.position - (boundary.length + 8);
+        if (size < 0) badRequest();
+        if (size > limits.blob) tooLarge();
         const target = await reserved(null);
-        if (metadata && !valueWritten) await writeValue(target, metadata.value);
-        blobSize = await uploadBlob(
-          env,
-          target,
-          part.body,
-          limits.blob,
-          length,
-          deadline,
-          stats,
-          writes,
-        );
+        await writeValue(target, metadata.value);
+        await uploadBlob(env, target, part.body, size, deadline, stats, writes);
+        blobSize = size;
       }
     }
     if (!metadata || input.bytes !== length) badRequest();
-    if (blobSize !== null && metadata.blob === null) badRequest();
     const target = await reserved(blobSize === null ? metadata.blob : null);
-    if (!valueWritten) await writeValue(target, metadata.value);
+    if (blobSize === null) await writeValue(target, metadata.value);
     deadline.check();
     unpublished = false;
     try {

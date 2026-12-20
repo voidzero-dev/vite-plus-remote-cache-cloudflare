@@ -133,7 +133,6 @@ try {
           Array.from({ length: concurrency }, (_, i) =>
             h.store(bytes(`size-${blobSize}-${i}`), new Uint8Array(defaults.value), blob, {
               token,
-              blobFirst: i % 2 === 0,
               blobName: name,
             }),
           ),

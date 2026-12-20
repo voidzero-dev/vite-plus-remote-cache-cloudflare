@@ -217,7 +217,8 @@ export async function harness(
     // its bytes, unless `blobName` says otherwise: a name of its own, or null for none. `blobName`
     // without a blob part names a blob the namespace holds. `fields` adds other fields, and
     // `headers` replaces the protocol header. `unsized` sends the body as a stream, so the request
-    // states no `Content-Length`.
+    // states no `Content-Length`. `blobFirst` sends the blob part before the metadata, and
+    // `epilogue` sends that text after the closing delimiter: the server refuses both.
     async function store(
       key: Uint8Array,
       value: Uint8Array,
@@ -230,6 +231,7 @@ export async function harness(
         fields?: Record<string, unknown>;
         headers?: Record<string, string>;
         unsized?: boolean;
+        epilogue?: string;
       } = {},
     ) {
       const form = new FormData();
@@ -267,7 +269,12 @@ export async function harness(
         headers: Object.fromEntries(request.headers),
         ...(options.unsized
           ? { body: request.body, duplex: 'half' as const }
-          : { body: await request.arrayBuffer() }),
+          : {
+              body: Buffer.concat([
+                Buffer.from(await request.arrayBuffer()),
+                Buffer.from(options.epilogue ?? ''),
+              ]),
+            }),
       });
     }
     // A fetch names one key or several, the ones it wants most first.

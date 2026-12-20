@@ -77,11 +77,10 @@ const EVICTION_SCAN = [16, 64, 256, 1024, 4096];
 // - Ten rounds before a reservation look at 25,936 entries in all, more than the 20,000 that a
 //   namespace or the deployment holds by default. A store that needs more gets `503 (capacity)`.
 // - The rounds after a publication are best effort: the next store continues where they stopped.
-// D1 Free allows 50 queries an invocation, and a batch counts as one query. A store runs 47 at
+// D1 Free allows 50 queries an invocation, and a batch counts as one query. A store runs 46 at
 // most: 1 reads the namespace, 11 try to reserve, 10 rounds between them take 2 each (the fullest
-// namespace and the drop), 1 records a multipart upload, 1 publishes, 1 records that the
-// deployment is near a limit, and 4 rounds after it take 3 each (the fullest namespace, the drop
-// and the usage).
+// namespace and the drop), 1 publishes, 1 records that the deployment is near a limit, and 4
+// rounds after it take 3 each (the fullest namespace, the drop and the usage).
 const RESERVE_ROUNDS = 10;
 const PUBLISH_ROUNDS = 4;
 // How long an entry of namespace `s` exists after its recorded use: `keptSeconds` in SQL. The
@@ -549,24 +548,6 @@ export async function reserve(
   }
 }
 
-export async function recordMultipart(
-  db: D1Database,
-  upload: Upload,
-  multipartId: string,
-  stats?: Observations,
-): Promise<void> {
-  const result = await measured(
-    db
-      .prepare(
-        `UPDATE uploads SET multipart_id = ? WHERE upload_id = ? AND lease_until > unixepoch()`,
-      )
-      .bind(multipartId, upload.upload_id)
-      .run(),
-    stats,
-  );
-  if (result.meta.changes !== 1) unavailable();
-}
-
 // Add the upload's entry to its key, in one transaction. The first statement inserts the entry if
 // the upload may still publish: its lease and token are valid, and the policy is the one it
 // reserved under. Every later statement acts only if that entry exists, so a guard that fails
@@ -781,12 +762,6 @@ export async function abandon(db: D1Database, id: string): Promise<void> {
     .run();
 }
 
-// R2 binding errors read "<operation>: <message> (<code>)". Code 10024 (NoSuchUpload) means the
-// multipart upload no longer exists.
-function uploadGone(error: unknown): boolean {
-  return error instanceof Error && error.message.endsWith('(10024)');
-}
-
 // Cron's three jobs. Each is safe to repeat and to run twice at once: an R2 delete of an object
 // that is gone succeeds, and every row is removed after its objects.
 export async function cleanup(
@@ -870,32 +845,17 @@ export async function cleanup(
     failed('expiry');
   }
 
-  // Stores that failed or stopped before publication. Each left up to two objects and a multipart
-  // upload. A recorded multipart upload may already be complete, aborted, or gone: only an error
-  // that confirms this lets deletion go on. Any other failure keeps the upload, its reservation and
-  // its multipart ID for the next run.
+  // Stores that failed or stopped before publication. Each left up to two objects. A failed
+  // delete keeps the uploads and their reservations for the next run.
   try {
     const abandoned = await measured(
-      env.INDEX.prepare(`SELECT upload_id, value_object, blob_object, multipart_id FROM uploads
+      env.INDEX.prepare(`SELECT upload_id, value_object, blob_object FROM uploads
       WHERE lease_until <= unixepoch() - ?1 LIMIT ?2`)
         .bind(GRACE_SECONDS, limit)
-        .all<Upload & { multipart_id: string | null }>(),
+        .all<Upload>(),
       stats,
     );
-    const removable: Upload[] = [];
-    for (const upload of abandoned.results) {
-      try {
-        if (upload.multipart_id)
-          await env.ARTIFACTS.resumeMultipartUpload(upload.blob_object, upload.multipart_id)
-            .abort()
-            .catch((error: unknown) => {
-              if (!uploadGone(error)) throw error;
-            });
-        removable.push(upload);
-      } catch {
-        failed('abort');
-      }
-    }
+    const removable = abandoned.results;
     if (removable.length) {
       await env.ARTIFACTS.delete(
         removable.flatMap((upload) => [upload.value_object, upload.blob_object]),

@@ -32,15 +32,92 @@ function replaced(bucket: R2Bucket, methods: Partial<Record<keyof R2Bucket, unkn
   });
 }
 
-// An R2 binding whose multipart aborts reject with the given binding error message.
-function failingAbort(bucket: R2Bucket, message: string): R2Bucket {
-  return replaced(bucket, {
-    resumeMultipartUpload: () => ({
-      abort: async () => {
-        throw new Error(message);
+// These tests run `store` in Node, where workerd's stream of a stated length doesn't exist and the
+// bindings are Miniflare's proxies. The two pieces below stand in for what workerd gives a store's
+// blob. The service tests run the same code in workerd, against its own stream and R2.
+// - A write waits until the reader took its chunk.
+// - An abort, or a reader that cancels, rejects the write that waits and every later one.
+// - A close before the stated length fails the stream, and so does one after a write past it.
+class StatedLengthStream {
+  readable: ReadableStream<Uint8Array>;
+  writable: {
+    getWriter(): Pick<WritableStreamDefaultWriter<Uint8Array>, 'write' | 'close' | 'abort'>;
+  };
+  constructor(length: number) {
+    let seen = 0;
+    let failure: { reason: unknown } | undefined;
+    let controller!: ReadableStreamDefaultController<Uint8Array>;
+    let waiting: { resolve: () => void; reject: (reason: unknown) => void } | undefined;
+    const fail = (reason: unknown, readable = true) => {
+      if (failure) return;
+      failure = { reason };
+      waiting?.reject(reason);
+      waiting = undefined;
+      if (readable) controller.error(reason);
+    };
+    this.readable = new ReadableStream<Uint8Array>(
+      {
+        start(started) {
+          controller = started;
+        },
+        // The reader asks for more: it took the chunk of the write that waits.
+        pull() {
+          waiting?.resolve();
+          waiting = undefined;
+        },
+        cancel(reason) {
+          fail(reason, false);
+        },
+      },
+      { highWaterMark: 0 },
+    );
+    this.writable = {
+      getWriter: () => ({
+        write: (chunk?: Uint8Array) => {
+          if (failure) return Promise.reject(failure.reason);
+          seen += chunk!.length;
+          if (seen > length) {
+            fail(new TypeError('Attempt to write too many bytes through a FixedLengthStream.'));
+            return Promise.resolve();
+          }
+          controller.enqueue(chunk!.slice());
+          return new Promise<void>((resolve, reject) => (waiting = { resolve, reject }));
+        },
+        close: () => {
+          if (failure) return Promise.reject(failure.reason);
+          if (seen !== length) {
+            fail(new TypeError('FixedLengthStream did not see all expected bytes before close().'));
+            return Promise.reject(failure!.reason);
+          }
+          controller.close();
+          return Promise.resolve();
+        },
+        abort: (reason?: unknown) => {
+          fail(reason);
+          return Promise.resolve();
+        },
+      }),
+    };
+  }
+}
+(globalThis as Record<string, unknown>)['FixedLengthStream'] ??= StatedLengthStream;
+
+// The Worker's bindings, with a bucket whose `put` takes a blob's stream: a proxy sends a stream
+// without its length, which R2 refuses, so the stream is read here and R2 gets its bytes. A stream
+// that fails stores nothing, as in R2.
+async function bindings(h: Harness): Promise<Env> {
+  const env = await h.mf.getBindings<Env>();
+  return {
+    ...env,
+    ARTIFACTS: replaced(env.ARTIFACTS, {
+      put: async (key: string, value: ArrayBufferView | ReadableStream<Uint8Array>) => {
+        if (!(value instanceof ReadableStream)) return env.ARTIFACTS.put(key, value);
+        const chunks: Uint8Array[] = [];
+        for await (const chunk of value) chunks.push(chunk);
+        return env.ARTIFACTS.put(key, Buffer.concat(chunks));
       },
     }),
-  });
+  };
 }
 
 // A D1 binding that fails the statements `fails` picks, by their SQL and by whether they run in a
@@ -252,7 +329,7 @@ async function entriesOf(h: Harness, key: Uint8Array) {
 test('a miss reads no object, and a value that is resized or unreadable fails the whole fetch', async () => {
   const h = await harness();
   try {
-    const original = await h.mf.getBindings<Env>();
+    const original = await bindings(h);
     const first = Uint8Array.of(0, 255),
       second = new Uint8Array();
     assert.equal((await h.store(first, bytes('one'), bytes('blob'))).status, 200);
@@ -328,7 +405,7 @@ test('a miss reads no object, and a value that is resized or unreadable fails th
 test('a fetch whose only value R2 does not find is a miss, and it deletes the row at the next fetch when D1 fails', async () => {
   const h = await harness();
   try {
-    const original = await h.mf.getBindings<Env>();
+    const original = await bindings(h);
     assert.equal((await h.store(bytes('A'), bytes('one'), bytes('blob'))).status, 200);
     assert.equal((await h.store(bytes('B'), bytes('two'))).status, 200);
     const lost = await h.db
@@ -665,7 +742,7 @@ test('a store shares a blob by name until two days before R2 deletes its object'
   }
 });
 
-test('R2 PUT, multipart creation, part, completion, and multipart-ID recording failures leave no entry and no blob: a small store deletes what it wrote, and Cron removes what a store that reserved wrote', async () => {
+test('a failed R2 PUT of a value or a blob leaves no entry and no blob: a small store deletes what it wrote, and Cron removes what a store that reserved wrote', async () => {
   const h = await harness();
   try {
     const archive = bytes('old archive');
@@ -676,107 +753,80 @@ test('R2 PUT, multipart creation, part, completion, and multipart-ID recording f
     const blobs = async () =>
       (await h.db.prepare('SELECT name, object, size FROM blobs').all()).results;
     const held = await blobs();
-    const original = await h.mf.getBindings<Env>();
-    const multipartUploads: { key: string; uploadId: string }[] = [];
+    const original = await bindings(h);
     const uploads: Record<string, unknown>[] = [];
     let charged = 3 + archive.length;
-    // A store with one PUT for its blob sends new bytes for the name the namespace holds, and a
-    // store with a multipart upload sends a blob under a new name. `refused` is a PUT that R2
-    // answers with null.
-    for (const [failure, error] of [
-      ['value', { message: 'Injected PUT failure' }],
-      ['blob', { message: 'Injected PUT failure' }],
-      ['refused', { status: 503, code: 'unavailable' }],
-      ['create', { message: 'Injected multipart creation failure' }],
-      ['part', { message: 'Injected part failure' }],
-      ['complete', { message: 'Injected completion failure' }],
-      ['record', { status: 503, code: 'unavailable' }],
+    // The old value and blob.
+    let kept = 2;
+    // A small store sends new bytes for the name the namespace holds, and a store that reserves
+    // sends a blob under a new name.
+    // - `refused` is a PUT that R2 answers with null, after it read the bytes.
+    // - `midway` is a PUT that fails after it read the blob's first chunk.
+    for (const [failure, reserves, error] of [
+      ['value', false, { message: 'Injected PUT failure' }],
+      ['blob', false, { message: 'Injected PUT failure' }],
+      ['refused', false, { status: 503, code: 'unavailable' }],
+      ['midway', false, { message: 'Injected PUT failure' }],
+      ['value', true, { message: 'Injected PUT failure' }],
+      ['blob', true, { message: 'Injected PUT failure' }],
+      ['refused', true, { status: 503, code: 'unavailable' }],
+      ['midway', true, { message: 'Injected PUT failure' }],
     ] as const) {
+      const what = `${failure}, ${reserves ? 'reserved' : 'small'}`;
       const bucket = replaced(original.ARTIFACTS, {
-        put: async (key: string, value: ArrayBufferView) => {
+        put: async (key: string, value: ArrayBufferView | ReadableStream<Uint8Array>) => {
           if (key.endsWith(`/${failure}`)) throw new Error('Injected PUT failure');
-          if (failure === 'refused' && key.endsWith('/blob')) return null;
+          if (key.endsWith('/blob') && value instanceof ReadableStream) {
+            if (failure === 'refused') {
+              for await (const _ of value);
+              return null;
+            }
+            if (failure === 'midway') {
+              const reader = value.getReader();
+              assert.ok((await reader.read()).value!.length > 0);
+              throw new Error('Injected PUT failure');
+            }
+          }
           return original.ARTIFACTS.put(key, value);
         },
-        createMultipartUpload: async (key: string) => {
-          if (failure === 'create') throw new Error('Injected multipart creation failure');
-          const upload = await original.ARTIFACTS.createMultipartUpload(key);
-          multipartUploads.push({ key, uploadId: upload.uploadId });
-          // The store's lease ends before it records the multipart upload's ID.
-          if (failure === 'record')
-            await h.db
-              .prepare(
-                'UPDATE uploads SET lease_until = unixepoch() WHERE lease_until > unixepoch()',
-              )
-              .run();
-          return {
-            key: upload.key,
-            uploadId: upload.uploadId,
-            abort: () => upload.abort(),
-            uploadPart: async (number: number, value: ArrayBufferView) => {
-              if (failure === 'part') throw new Error('Injected part failure');
-              return upload.uploadPart(number, value);
-            },
-            complete: async (parts: R2UploadedPart[]) => {
-              if (failure === 'complete') throw new Error('Injected completion failure');
-              return upload.complete(parts);
-            },
-          };
-        },
       });
-      // A blob of more than one part takes a multipart upload.
-      const multipart = ['create', 'part', 'complete', 'record'].includes(failure);
       const request = await storeRequest(
-        { key: bytes('A'), value: bytes('new'), blob: multipart ? 'large' : 'archive' },
-        new Uint8Array(multipart ? 5 * 1024 * 1024 + 1 : 4).fill(1),
+        { key: bytes('A'), value: bytes('new'), blob: reserves ? 'large' : 'archive' },
+        new Uint8Array(reserves ? defaults.unreserved + 1 : 4).fill(1),
       );
       const length = Number(request.headers.get('Content-Length'));
-      await assert.rejects(
-        runStore(h, { ...original, ARTIFACTS: bucket }, request),
-        error,
-        failure,
-      );
+      await assert.rejects(runStore(h, { ...original, ARTIFACTS: bucket }, request), error, what);
 
       // The key keeps its one entry, the held name its old bytes, and no name is added.
       assert.deepEqual(
         await entriesOf(h, bytes('A')),
         [{ value: bytes('old'), blob: 'archive' }],
-        failure,
+        what,
       );
       assert.deepEqual(await blobs(), held);
       assert.deepEqual(await download(h, 'archive'), archive);
       assert.equal((await h.blob('large')).status, 404);
-      // A store with a multipart upload reserved its request's length, which stays charged. Its
-      // upload stays until Cron removes it, and published nothing: no entry names its value
-      // object. The lease has ended, and the upload keeps the ID of a multipart upload that it
-      // recorded.
-      // The request of a store with one PUT is a few hundred bytes. It has no upload, and deleted
-      // the objects it wrote.
-      if (multipart) {
+      // A store that reserved keeps its request's length charged. Its upload stays until Cron
+      // removes it, and published nothing: no entry names its value object. The lease has ended.
+      // It keeps the value it wrote, and no blob: R2 stores nothing of a write that failed.
+      // A small store has no upload, and deleted the objects it wrote.
+      if (reserves) {
         charged += length;
-        uploads.push({
-          published: 0,
-          charged_bytes: length,
-          ended: 1,
-          multipart: Number(failure === 'part' || failure === 'complete'),
-        });
+        uploads.push({ published: 0, charged_bytes: length, ended: 1 });
+        if (failure !== 'value') kept++;
       }
-      // The old value and blob, and the value of each store that reserved.
-      assert.equal((await objects(h)).length, 2 + uploads.length, failure);
-      // The table keeps no order of insertion, so the rows are compared as a set.
-      const rows = (list: unknown[]) => list.map((row) => JSON.stringify(row)).sort();
+      const objectsNow = await objects(h);
+      assert.equal(objectsNow.length, kept, what);
+      assert.equal(objectsNow.filter((key) => key.endsWith('/blob')).length, 1, what);
       assert.deepEqual(
-        rows(
-          (
-            await h.db
-              .prepare(`SELECT (SELECT count(*) FROM entries e WHERE e.value_object = uploads.value_object) AS published,
-              charged_bytes, lease_until <= unixepoch() AS ended,
-              multipart_id IS NOT NULL AS multipart FROM uploads`)
-              .all()
-          ).results,
-        ),
-        rows(uploads),
-        failure,
+        (
+          await h.db
+            .prepare(`SELECT (SELECT count(*) FROM entries e WHERE e.value_object = uploads.value_object) AS published,
+              charged_bytes, lease_until <= unixepoch() AS ended FROM uploads`)
+            .all()
+        ).results,
+        uploads,
+        what,
       );
       assert.equal(
         await state(h),
@@ -784,10 +834,9 @@ test('R2 PUT, multipart creation, part, completion, and multipart-ID recording f
       );
     }
     assert.equal(uploads.length, 4);
-    assert.equal(multipartUploads.length, 3);
 
     // Inside the grace period Cron leaves the uploads. After it, Cron removes them with their
-    // objects, and aborts the multipart uploads.
+    // objects.
     await h.cron();
     assert.equal((await counts(h)).uploads, 4);
     await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
@@ -797,11 +846,6 @@ test('R2 PUT, multipart creation, part, completion, and multipart-ID recording f
       `entries=1 blobs=1 uploads=0 garbage=0 charged=${3 + archive.length}`,
     );
     assert.equal((await objects(h)).length, 2);
-    for (const { key, uploadId } of multipartUploads)
-      await assert.rejects(
-        original.ARTIFACTS.resumeMultipartUpload(key, uploadId).uploadPart(2, new Uint8Array(1)),
-        /\(10024\)$/,
-      );
     assert.deepEqual(await entriesOf(h, bytes('A')), [{ value: bytes('old'), blob: 'archive' }]);
     assert.deepEqual(await download(h, 'archive'), archive);
   } finally {
@@ -821,7 +865,7 @@ test('a failed R2 delete keeps the garbage rows, and the next run deletes their 
     assert.equal((await objects(h)).length, 3);
     await h.db.prepare('UPDATE garbage SET delete_after = 0').run();
 
-    const original = await h.mf.getBindings<Env>();
+    const original = await bindings(h);
     await cleanup({
       ...original,
       ARTIFACTS: replaced(original.ARTIFACTS, {
@@ -917,7 +961,7 @@ test('a store that arrives while cleanup deletes the old object of its blob name
     await h.cron();
     assert.equal(await state(h), 'entries=0 blobs=0 uploads=0 garbage=1 charged=0');
     await h.db.prepare('UPDATE garbage SET delete_after = 0').run();
-    const original = await h.mf.getBindings<Env>();
+    const original = await bindings(h);
     await cleanup({
       ...original,
       ARTIFACTS: replaced(original.ARTIFACTS, {
@@ -950,7 +994,7 @@ test('a key that gets its first entry anew while cleanup deletes the expired one
     assert.equal((await h.store(bytes('A'), bytes('old'))).status, 200);
     const old = await objectOf(h, bytes('A'));
     await h.db.prepare('UPDATE entries SET used_at = 0').run();
-    const original = await h.mf.getBindings<Env>();
+    const original = await bindings(h);
     // What the first R2 delete names, and the stores that ran before it.
     const raced: unknown[] = [];
     await cleanup({
@@ -981,86 +1025,10 @@ test('a key that gets its first entry anew while cleanup deletes the expired one
   }
 });
 
-test('cleanup removes an upload whose recorded multipart upload R2 can no longer abort', async () => {
-  const h = await harness();
-  try {
-    // The store completed its multipart upload and then stopped before publication. R2 reports
-    // that the upload no longer exists.
-    const upload = await reserve(h.db, await getScope(h.db, 'test'), writer(), 100);
-    await h.bucket.put(upload.value_object, 'value');
-    await h.bucket.put(upload.blob_object, 'blob');
-    await h.db.prepare("UPDATE uploads SET multipart_id = 'completed', lease_until = 0").run();
-    assert.equal(await state(h), 'entries=0 blobs=0 uploads=1 garbage=0 charged=100');
-    const original = await h.mf.getBindings<Env>();
-    await cleanup({
-      ...original,
-      ARTIFACTS: failingAbort(
-        original.ARTIFACTS,
-        'abortMultipartUpload: The specified multipart upload does not exist. (10024)',
-      ),
-    });
-    assert.equal(await state(h), 'entries=0 blobs=0 uploads=0 garbage=0 charged=0');
-    assert.deepEqual(await objects(h), []);
-  } finally {
-    await h.close();
-  }
-});
-
-test('cleanup keeps an upload, its charge and its multipart ID when the abort fails transiently', async () => {
-  const h = await harness();
-  try {
-    const original = await h.mf.getBindings<Env>();
-    const part = 5 * 1024 * 1024;
-    const scope = await getScope(h.db, 'test');
-    const upload = await reserve(h.db, scope, writer(), part);
-    const multipartUpload = await original.ARTIFACTS.createMultipartUpload(upload.blob_object);
-    const uploaded = await multipartUpload.uploadPart(1, new Uint8Array(part));
-    await h.db
-      .prepare('UPDATE uploads SET multipart_id = ? WHERE upload_id = ?')
-      .bind(multipartUpload.uploadId, upload.upload_id)
-      .run();
-    // Another abandoned upload, without a multipart upload.
-    const other = await reserve(h.db, scope, writer(), 100);
-    await h.bucket.put(other.value_object, 'value');
-    await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
-    const remaining = async () =>
-      (await h.db.prepare('SELECT upload_id, multipart_id, charged_bytes FROM uploads').all())
-        .results;
-
-    await cleanup({
-      ...original,
-      ARTIFACTS: failingAbort(
-        original.ARTIFACTS,
-        'abortMultipartUpload: We encountered an internal error. Please try again. (10001)',
-      ),
-    });
-    assert.deepEqual(await remaining(), [
-      { upload_id: upload.upload_id, multipart_id: multipartUpload.uploadId, charged_bytes: part },
-    ]);
-    // The failed abort of one upload doesn't keep the other.
-    assert.equal(await h.bucket.head(other.value_object), null);
-    assert.equal((await counts(h)).charged, part);
-
-    // The multipart upload still exists, so a retry aborts it, removes the upload, and releases
-    // the charge.
-    await cleanup(original);
-    assert.deepEqual(await remaining(), []);
-    assert.equal((await counts(h)).charged, 0);
-    await assert.rejects(
-      original.ARTIFACTS.resumeMultipartUpload(
-        upload.blob_object,
-        multipartUpload.uploadId,
-      ).complete([uploaded]),
-    );
-  } finally {
-    await h.close();
-  }
-});
-
 test('a Cron run shares its batch among the namespaces that have entries to remove', async () => {
   const h = await harness();
   try {
-    const env = { ...(await h.mf.getBindings<Env>()), GC_BATCH_SIZE: '16' };
+    const env = { ...(await bindings(h)), GC_BATCH_SIZE: '16' };
     // Entries last used 11 days ago, past the 10 and a half days they exist: 40 in one namespace,
     // 5 in another.
     await fill(h, 'test', 'gone', 40, 1, null, 11 * 86400);
@@ -1089,7 +1057,7 @@ test('a Cron run shares its batch among the namespaces that have entries to remo
 test('a failure in one cleanup step does not stop the other two', async () => {
   const h = await harness();
   try {
-    const original = await h.mf.getBindings<Env>();
+    const original = await bindings(h);
     const due = 'v2_/test/due/value';
     // The value object of the round's expired entry.
     let expired = '';
@@ -1199,7 +1167,7 @@ test('a failed R2 delete keeps the rows of expired entries, and the next run rem
     const before = 'entries=2 blobs=1 uploads=0 garbage=0 charged=11';
     assert.equal(await state(h), before);
 
-    const original = await h.mf.getBindings<Env>();
+    const original = await bindings(h);
     await cleanup({
       ...original,
       ARTIFACTS: replaced(original.ARTIFACTS, {
@@ -1261,7 +1229,7 @@ test('a Cron run that D1 stops after the value objects are gone leaves hidden ro
 test('a cleanup run logs what it removed and the D1 rows it read and wrote', async () => {
   const h = await harness();
   try {
-    const original = await h.mf.getBindings<Env>();
+    const original = await bindings(h);
     // An expired entry, an abandoned upload, and an object past its grace period.
     await addEntry(h, 'test', 'expired', 1, 11 * 86400);
     await reserve(h.db, await getScope(h.db, 'test'), writer(), 100);
@@ -1315,7 +1283,7 @@ test('a cleanup run logs what it removed and the D1 rows it read and wrote', asy
 test('a cleanup run of the paid batch size removes 256 expired entries, and deletes their value objects first', async () => {
   const h = await harness();
   try {
-    const original = await h.mf.getBindings<Env>();
+    const original = await bindings(h);
     // 300 entries that expired long ago, and one in use.
     await h.db
       .prepare(`WITH RECURSIVE numbers(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM numbers WHERE i < 300)
@@ -1358,7 +1326,7 @@ test('a cleanup run of the paid batch size removes 256 expired entries, and dele
 test('a cleanup run expires and removes at most GC_BATCH_SIZE rows, and deletes at most 1000 objects', async () => {
   const h = await harness();
   try {
-    const original = await h.mf.getBindings<Env>();
+    const original = await bindings(h);
     const scope = await getScope(h.db, 'test');
     // 5 expired entries and 5 abandoned uploads, and an entry in use that stays.
     for (let i = 0; i < 5; i++) await addEntry(h, 'test', `expired-${i}`, 1, 11 * 86400);
@@ -1420,7 +1388,7 @@ async function cancelledStore(h: Harness, request: Request, signal: AbortSignal)
     await assert.rejects(
       store(
         request,
-        await h.mf.getBindings<Env>(),
+        await bindings(h),
         { waitUntil: (promise) => pending.push(promise) },
         await getScope(h.db, 'test'),
         writer(),
@@ -1453,7 +1421,7 @@ test('a store without a stated length is refused with 411 before it reads its bo
       await assert.rejects(
         store(
           request,
-          await h.mf.getBindings<Env>(),
+          await bindings(h),
           { waitUntil: (promise) => pending.push(promise) },
           await getScope(h.db, 'test'),
           writer(),
@@ -1479,7 +1447,7 @@ test('a store without a stated length is refused with 411 before it reads its bo
 test('a request whose body is shorter or longer than the length it states is refused, before it reserves when no blob came', async () => {
   const h = await harness();
   try {
-    const env = await h.mf.getBindings<Env>();
+    const env = await bindings(h);
     // A store of `A` whose stated length is `difference` more than its body.
     const misstated = async (difference: number, blob?: Uint8Array) => {
       const exact = await storeRequest(
@@ -1507,8 +1475,9 @@ test('a request whose body is shorter or longer than the length it states is ref
     assert.equal(await state(h), 'entries=0 blobs=0 uploads=0 garbage=0 charged=0');
     assert.deepEqual(await objects(h), []);
 
-    // With a blob, the store has reserved the stated length and written its objects when the body
-    // ends early. The upload waits for Cron. The limits make a request this short reserve: by
+    // With a blob, the store has reserved the stated length and written its value when the body
+    // ends early. R2 keeps no object of the blob, which ended a byte short of the length that the
+    // request gave it. The upload waits for Cron. The limits make a request this short reserve: by
     // default it reserves nothing.
     const request = await misstated(1, bytes('bytes'));
     const stated = Number(request.headers.get('Content-Length'));
@@ -1517,7 +1486,9 @@ test('a request whose body is shorter or longer than the length it states is ref
       code: 'invalid_request',
     });
     assert.equal(await state(h), `entries=0 blobs=0 uploads=1 garbage=0 charged=${stated}`);
-    assert.equal((await objects(h)).length, 2);
+    const [left, ...others] = await objects(h);
+    assert.match(left!, /\/value$/);
+    assert.deepEqual(others, []);
     await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
     await h.cron();
     assert.equal(await state(h), 'entries=0 blobs=0 uploads=0 garbage=0 charged=0');
@@ -1562,15 +1533,22 @@ test('a request cancelled while its blob arrives publishes nothing, and its uplo
     const controller = new AbortController();
     let cancelled = false;
     let pulls = 0;
-    // The blob part comes first, so the store reserves when the part starts.
+    // The store reserves and writes its value when the blob part starts. The request stops after
+    // the blob's first bytes.
     const request = streamedStore(
       {
         pull(stream) {
           if (pulls++ > 0) return controller.abort();
           stream.enqueue(
-            bytes(
-              '--x\r\nContent-Disposition: form-data; name="blob"\r\nContent-Type: application/octet-stream\r\n\r\nthe first bytes of an archive',
-            ),
+            Buffer.concat([
+              bytes(
+                '--x\r\nContent-Disposition: form-data; name="metadata"\r\nContent-Type: application/cbor\r\n\r\n',
+              ),
+              encode({ key: bytes('A'), value: bytes('value'), blob: 'archive' }),
+              bytes(
+                '\r\n--x\r\nContent-Disposition: form-data; name="blob"\r\nContent-Type: application/octet-stream\r\n\r\nthe first bytes of an archive',
+              ),
+            ]),
           );
         },
         cancel() {
@@ -1584,18 +1562,20 @@ test('a request cancelled while its blob arrives publishes nothing, and its uplo
     // The upload keeps its charge, and its lease ended when the store stopped.
     assert.deepEqual(
       await h.db
-        .prepare(
-          'SELECT charged_bytes, lease_until <= unixepoch() AS ended, multipart_id FROM uploads',
-        )
+        .prepare('SELECT charged_bytes, lease_until <= unixepoch() AS ended FROM uploads')
         .first(),
-      { charged_bytes: STATED, ended: 1, multipart_id: null },
+      { charged_bytes: STATED, ended: 1 },
     );
     assert.equal(await state(h), `entries=0 blobs=0 uploads=1 garbage=0 charged=${STATED}`);
-    assert.deepEqual(await objects(h), []);
+    // The value is written. The blob's write stopped with the request, and R2 keeps nothing of it.
+    const [left, ...others] = await objects(h);
+    assert.match(left!, /\/value$/);
+    assert.deepEqual(others, []);
 
     await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
     await h.cron();
     assert.equal(await state(h), 'entries=0 blobs=0 uploads=0 garbage=0 charged=0');
+    assert.deepEqual(await objects(h), []);
   } finally {
     await h.close();
   }
@@ -1685,17 +1665,17 @@ test('a reservation is refused when the policy changed after the request read it
 test('a store whose namespace stops writes while it uploads publishes nothing, and Cron removes what it wrote', async () => {
   const h = await harness();
   try {
-    const original = await h.mf.getBindings<Env>();
+    const original = await bindings(h);
     const bucket = replaced(original.ARTIFACTS, {
-      put: async (key: string, value: ArrayBufferView) => {
+      put: async (key: string, value: ArrayBufferView | ReadableStream<Uint8Array>) => {
         await h.db.prepare("UPDATE scopes SET writes_enabled = 0 WHERE scope_id = 'test'").run();
         return original.ARTIFACTS.put(key, value);
       },
     });
-    // The blob takes a multipart upload, which completes before publication is refused.
+    // The store reserves, and writes its value and its blob before publication is refused.
     const request = await storeRequest(
       { key: bytes('A'), value: bytes('new'), blob: 'archive' },
-      new Uint8Array(5 * 1024 * 1024 + 1).fill(1),
+      new Uint8Array(defaults.unreserved + 1).fill(1),
     );
     const length = Number(request.headers.get('Content-Length'));
     await assert.rejects(runStore(h, { ...original, ARTIFACTS: bucket }, request), {
@@ -1707,9 +1687,8 @@ test('a store whose namespace stops writes while it uploads publishes nothing, a
     assert.equal((await h.fetch(bytes('A'))).status, 404);
     assert.equal((await h.blob('archive')).status, 404);
     const upload = await h.db
-      .prepare('SELECT value_object, blob_object, multipart_id FROM uploads')
-      .first<{ value_object: string; blob_object: string; multipart_id: string | null }>();
-    assert.ok(upload!.multipart_id);
+      .prepare('SELECT value_object, blob_object FROM uploads')
+      .first<{ value_object: string; blob_object: string }>();
     assert.deepEqual(await objects(h), [upload!.blob_object, upload!.value_object].sort());
 
     await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
@@ -2085,7 +2064,7 @@ test('a store succeeds when recording that the deployment is near a limit fails,
 test('a D1 failure is a 503, and a publication that fails adds no entry', async () => {
   const h = await harness();
   try {
-    const original = await h.mf.getBindings<Env>();
+    const original = await bindings(h);
     const failing = failingStatements(h.db, () => true);
     const refused = { status: 503, code: 'unavailable' };
     assert.equal((await h.store(bytes('A'), bytes('value'))).status, 200);
@@ -2125,7 +2104,7 @@ test('a D1 failure is a 503, and a publication that fails adds no entry', async 
 test('a store that names a blob gets 404 when the last entry that named it was dropped before publication', async () => {
   const h = await harness();
   try {
-    const original = await h.mf.getBindings<Env>();
+    const original = await bindings(h);
     const archive = bytes('archive');
     const name = await blobName(archive);
     assert.equal((await h.store(bytes('A'), bytes('first'), archive)).status, 200);
@@ -2227,7 +2206,7 @@ test('a store with new bytes for a blob name leaves the old blob in place when i
   for (const small of [true, false]) {
     const h = await harness();
     try {
-      const original = await h.mf.getBindings<Env>();
+      const original = await bindings(h);
       const archive = bytes('old archive'),
         replacement = bytes('a new archive');
       assert.equal(
@@ -2308,7 +2287,7 @@ test('a store with new bytes for a blob name leaves the old blob in place when i
 test('a small store that fails while its value is on its way to R2 deletes the object once it is written', async () => {
   const h = await harness();
   try {
-    const original = await h.mf.getBindings<Env>();
+    const original = await bindings(h);
     // The write of the value takes longer than the store's deadline, and lands after it.
     let landed: Promise<unknown> | undefined;
     const bucket = replaced(original.ARTIFACTS, {
@@ -2350,23 +2329,26 @@ test('a small store that fails while its value is on its way to R2 deletes the o
 test('a small store that fails while its blob is on its way to R2 deletes its value and its blob once the blob is written', async () => {
   const h = await harness();
   try {
-    const original = await h.mf.getBindings<Env>();
+    const original = await bindings(h);
     const archive = bytes('archive');
-    // R2 writes the value at once. The write of the blob takes 400 ms, and the request is cancelled
-    // 100 ms into it, which stops the store as its deadline does.
+    // R2 writes the value at once. It takes the blob's bytes as they arrive, and the write lands
+    // 400 ms after the last of them. The request is cancelled 100 ms into that, which stops the
+    // store as its deadline does.
     const cancelled = new AbortController();
     let landed: Promise<unknown> | undefined;
     let written = false;
     const bucket = replaced(original.ARTIFACTS, {
       put: (...args: Parameters<R2Bucket['put']>) => {
         if (!args[0].endsWith('/blob')) return original.ARTIFACTS.put(...args);
-        setTimeout(() => cancelled.abort(), 100);
-        return (landed = new Promise((resolve) => setTimeout(resolve, 400))
-          .then(() => original.ARTIFACTS.put(...args))
-          .then((object) => {
-            written = true;
-            return object;
-          }));
+        return (landed = (async () => {
+          const chunks: Uint8Array[] = [];
+          for await (const chunk of args[1] as ReadableStream<Uint8Array>) chunks.push(chunk);
+          setTimeout(() => cancelled.abort(), 100);
+          await new Promise((resolve) => setTimeout(resolve, 400));
+          const object = await original.ARTIFACTS.put(args[0], Buffer.concat(chunks));
+          written = true;
+          return object;
+        })());
       },
     });
     const pending: Promise<unknown>[] = [];
@@ -2406,10 +2388,69 @@ test('a small store that fails while its blob is on its way to R2 deletes its va
   }
 });
 
+test('a store cancelled while R2 has yet to take its blob stops the write, and R2 keeps no blob', async () => {
+  const h = await harness();
+  try {
+    const original = await bindings(h);
+    const archive = bytes('archive');
+    // R2 writes the value at once, and starts to read the blob after 300 ms. The request is
+    // cancelled 100 ms in, which stops the store as its deadline does.
+    const cancelled = new AbortController();
+    let landed: Promise<unknown> | undefined;
+    let written = false;
+    const bucket = replaced(original.ARTIFACTS, {
+      put: (...args: Parameters<R2Bucket['put']>) => {
+        if (!args[0].endsWith('/blob')) return original.ARTIFACTS.put(...args);
+        setTimeout(() => cancelled.abort(), 100);
+        return (landed = new Promise((resolve) => setTimeout(resolve, 300))
+          .then(() => original.ARTIFACTS.put(...args))
+          .then((object) => {
+            written = true;
+            return object;
+          }));
+      },
+    });
+    const pending: Promise<unknown>[] = [];
+    const deadline = new Deadline(30000, cancelled.signal);
+    const started = Date.now();
+    try {
+      await assert.rejects(
+        store(
+          await storeRequest(
+            { key: bytes('K'), value: bytes('value'), blob: await blobName(archive) },
+            archive,
+          ),
+          { ...original, ARTIFACTS: bucket },
+          { waitUntil: (promise) => pending.push(promise) },
+          await getScope(h.db, 'test'),
+          writer(),
+          defaults,
+          deadline,
+          new Observations(),
+        ),
+        { status: 503, code: 'deadline' },
+      );
+      // The store answers when the request stops, before R2 read a byte of the blob.
+      assert.ok(Date.now() - started < 300);
+      assert.equal(pending.length, 1);
+      // The write it stopped fails in R2, and the cleanup that waited for it deletes the value.
+      await Promise.all(pending);
+      await assert.rejects(landed!);
+    } finally {
+      deadline.dispose();
+    }
+    assert.equal(written, false);
+    assert.deepEqual(await objects(h), []);
+    assert.equal(await state(h), 'entries=0 blobs=0 uploads=0 garbage=0 charged=0');
+  } finally {
+    await h.close();
+  }
+});
+
 test('a small store keeps its objects when it cannot know whether it published, and when their deletion fails', async () => {
   const h = await harness();
   try {
-    const original = await h.mf.getBindings<Env>();
+    const original = await bindings(h);
     const request = (key: string) =>
       storeRequest({ key: bytes(key), value: bytes('value'), blob: 'archive' }, bytes('archive'));
     // D1 commits the publication, and its answer is lost.
@@ -2527,22 +2568,21 @@ test('a store alone is admitted whatever it buffers', async () => {
 test('a store weighs what its request can make it buffer', () => {
   const KiB = 1024;
   const request = 128 * KiB;
-  // No buffer is larger than the request: metadata, a copy of the value, and one blob part.
+  // No buffer is larger than the request: metadata, and a copy of the value. A blob takes none.
   assert.equal(storeBytes(0, defaults), request);
-  assert.equal(storeBytes(64 * KiB, defaults), request + 3 * 64 * KiB);
-  assert.equal(storeBytes(MiB, defaults), request + 3 * MiB);
-  // Past the value and metadata limits, and past one part, each buffer stops at its bound.
-  assert.equal(storeBytes(4.5 * MiB, defaults), request + 4.5 * MiB + 4 * MiB + 4.5 * MiB);
-  assert.equal(storeBytes(5 * MiB, defaults), request + 5 * MiB + 4 * MiB + 5 * MiB);
-  // A blob longer than one part has a second part buffer.
-  assert.equal(storeBytes(5 * MiB + 1, defaults), request + 5 * MiB + 4 * MiB + 10 * MiB);
-  assert.equal(storeBytes(defaults.store, defaults), request + 19 * MiB);
+  assert.equal(storeBytes(64 * KiB, defaults), request + 2 * 64 * KiB);
+  assert.equal(storeBytes(MiB, defaults), request + 2 * MiB);
+  // Past the value and metadata limits each buffer stops at its bound.
+  assert.equal(storeBytes(4.5 * MiB, defaults), request + 4.5 * MiB + 4 * MiB);
+  assert.equal(storeBytes(5 * MiB, defaults), request + 5 * MiB + 4 * MiB);
+  assert.equal(storeBytes(5 * MiB + 1, defaults), request + 9 * MiB);
+  assert.equal(storeBytes(defaults.store, defaults), request + 9 * MiB);
   // Lowered limits lower the weight.
   const lowered = { ...defaults, metadata: MiB, value: 512 * KiB };
-  assert.equal(storeBytes(defaults.store, lowered), request + MiB + 512 * KiB + 10 * MiB);
+  assert.equal(storeBytes(defaults.store, lowered), request + MiB + 512 * KiB);
 });
 
-test('an isolate admits two stores at every limit, 12 of 1 MiB, or 32 of 64 KiB', async () => {
+test('an isolate admits four stores at every limit, 18 of 1 MiB, or 32 of 64 KiB', async () => {
   const filled = async (length: number) => {
     const admission = new Admission({ storeWaitMs: 0 });
     const held: (() => void)[] = [];
@@ -2556,8 +2596,8 @@ test('an isolate admits two stores at every limit, 12 of 1 MiB, or 32 of 64 KiB'
     for (const release of held) release();
     return held.length;
   };
-  assert.equal(await filled(defaults.store), 2);
-  assert.equal(await filled(MiB), 12);
+  assert.equal(await filled(defaults.store), 4);
+  assert.equal(await filled(MiB), 18);
   assert.equal(await filled(64 * 1024), 32);
   assert.equal(await filled(0), 32);
 });
@@ -2681,7 +2721,7 @@ test('a store that gives up waiting leaves the line', async () => {
   next();
 });
 
-test('a Worker admits small stores together, and makes a third store at the limits wait', async () => {
+test('a Worker admits small stores together, and makes a fifth store at the limits wait', async () => {
   const h = await harness({ log: true });
   try {
     const waits = async (stores: Promise<Awaited<ReturnType<Harness['store']>>>[]) => {
@@ -2708,16 +2748,16 @@ test('a Worker admits small stores together, and makes a third store at the limi
       Array.from({ length: 8 }, (_, i) => h.store(bytes(`small-${i}`), bytes('value'))),
     );
     assert.ok(small.at(-1)! < poll, `A small store waited ${small.at(-1)} ms`);
-    // A store with a blob of 6 MiB can buffer 19 MiB, so two run at once and the third waits for
-    // one of them to end.
+    // A store with a blob of 6 MiB can buffer 9 MiB of metadata and value, so four run at once and
+    // the fifth waits for one of them to end.
     const blob = new Uint8Array(6 * MiB);
-    const [first, second, third] = await waits(
-      Array.from({ length: 3 }, (_, i) =>
+    const waited = await waits(
+      Array.from({ length: 5 }, (_, i) =>
         h.store(bytes(`large-${i}`), bytes('value'), blob, { blobName: `large-${i}` }),
       ),
     );
-    assert.ok(second! < poll, `Two stores at the limits waited ${first} and ${second} ms`);
-    assert.ok(third! >= poll, `The third store waited ${third} ms`);
+    assert.ok(waited[3]! < poll, `Four stores at the limits waited ${waited.join(', ')} ms`);
+    assert.ok(waited[4]! >= poll, `The fifth store waited ${waited[4]} ms`);
   } finally {
     await h.close();
   }

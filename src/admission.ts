@@ -1,5 +1,5 @@
 import { HttpError } from './errors.ts';
-import { MiB, PART_SIZE, type Limits } from './limits.ts';
+import { MiB, type Limits } from './limits.ts';
 
 export interface AdmissionOptions {
   /** The bytes of buffers that the stores of an isolate hold at once. */
@@ -17,10 +17,9 @@ export interface AdmissionOptions {
   staleMs: number;
 }
 
-// A store buffers its metadata and one blob part, so the stores of an isolate share a budget of
-// bytes: two stores at every limit fit, which is what ran at once when an isolate admitted two
-// stores of any size, and what the release exercise tests. A store of a few KiB takes a few
-// hundred KiB of it. A read holds only its request body and the lookups it makes in D1 and R2:
+// A store buffers its metadata, so the stores of an isolate share a budget of bytes: four stores
+// at every limit fit. A blob is not buffered: its bytes go to R2 as they arrive. A store of a few
+// KiB takes a few hundred KiB of the budget. A read holds only its request body and the lookups it makes in D1 and R2:
 // values and blobs stream after its slot is released. Reads come in bursts, one lookup for every
 // task of a build, so many run at once.
 const defaults: AdmissionOptions = {
@@ -41,15 +40,10 @@ const REQUEST_BYTES = 128 * 1024;
 // the request:
 // - the metadata part, read whole
 // - the value, where the decoder joins a value sent in chunks into a copy of its own
-// - a blob part, and a second one for a blob longer than a part: the first waits to be collected
+// The blob takes no buffer: the window the body is read through holds its bytes on their way to
+// R2.
 export function storeBytes(length: number, limits: Limits): number {
-  return (
-    REQUEST_BYTES +
-    Math.min(length, limits.metadata) +
-    Math.min(length, limits.value) +
-    Math.min(length, PART_SIZE) +
-    (length > PART_SIZE ? PART_SIZE : 0)
-  );
+  return REQUEST_BYTES + Math.min(length, limits.metadata) + Math.min(length, limits.value);
 }
 
 // A store that waits for room: what it needs, and when it last checked.

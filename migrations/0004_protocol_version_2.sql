@@ -49,7 +49,6 @@ CREATE TABLE uploads (
   lease_until INTEGER NOT NULL,
   value_object TEXT NOT NULL,
   blob_object TEXT NOT NULL,
-  multipart_id TEXT,
   charged_bytes INTEGER NOT NULL CHECK (charged_bytes >= 0)
 ) WITHOUT ROWID;
 -- A blob under the name its store gave it. `object` is the R2 object that holds its bytes: a store

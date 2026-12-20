@@ -20,7 +20,9 @@ The endpoint is `https://<host>/projects/<namespace>`. Namespaces use 1–63 low
 
 Every request and every response carries `VP-Remote-Cache-Protocol: 2`, an error response included. A request without the header comes from a version 1 client, which this server no longer serves. It answers such a request, and one that states a version below 2, with `400`, `Content-Type: application/json`, and a body `{"error": "..."}` that tells the user to upgrade Vite+. A request that states a later version is served.
 
-`/store` requires one `metadata` part with content type `application/cbor` and fields `{ key: bytes, value: bytes }`, plus an optional `blob: string`, the [blob's name](#blobs). An optional `blob` part has content type `application/octet-stream`. Either part order works. Duplicate parts, unknown parts, duplicate envelope fields, invalid types, and truncated bodies are rejected.
+`/store` requires one `metadata` part with content type `application/cbor` and fields `{ key: bytes, value: bytes }`, plus an optional `blob: string`, the [blob's name](#blobs). An optional `blob` part has content type `application/octet-stream`. Duplicate parts, unknown parts, duplicate envelope fields, invalid types, and truncated bodies are rejected.
+
+The `metadata` part comes first, and a `blob` part before it is `400`. A `blob` part is the last part, and the body ends right after its bytes with the closing delimiter and one CRLF (`\r\n--boundary--\r\n`): no padding after the delimiter and no epilogue. A body that ends another way is `400`. The server needs the blob's length before its first byte, to send the bytes to R2 as they arrive, and it takes the length from `Content-Length` and this ending. reqwest's multipart form, which `vp run` uses, and the `FormData` of Node.js end a body this way. A store without a `blob` part may end as multipart allows.
 
 The server skips request fields it doesn't know, nested up to 16 levels, so a later version can add fields.
 
@@ -141,7 +143,6 @@ Fork PR workflows run in the base repository, so their tokens carry its reposito
 | Reads without a token, per address  | 6,000 keys a minute                  |
 | Multipart headers per part          | 8 KiB                                |
 | Multipart parts                     | 2                                    |
-| R2 upload part                      | 5 MiB, sequential                    |
 | Store request deadline              | 2 minutes                            |
 | Metadata / blob lookup deadline     | 15 seconds                           |
 | Upload lease                        | 15 minutes                           |
@@ -155,7 +156,7 @@ Fork PR workflows run in the base repository, so their tokens carry its reposito
 
 The `LIMITS` variable is a JSON object with optional keys `key`, `value`, `metadata`, `fetch`, `answer`, `blob`, `store`, `unreserved`, `headers`, and `deadlineMs`. `answer` is the bytes of values in a fetch response. `unreserved` is the longest store request that reserves no bytes. It can lower the tested ceilings. Envelope limits must accommodate their field limits and framing. Raising ceilings requires code changes and new memory, CPU, and account-limit measurements. A store longer than `unreserved` reserves its length in the namespace. Actual bytes replace that reservation at publication, and a failed upload stays charged until cleanup removes it.
 
-An isolate admits stores by the bytes they can buffer, which it knows from `Content-Length`: 128 KiB for the request, the metadata part, a copy of the value, and one 5 MiB blob part, or two for a longer blob. The stores of an isolate share 40 MiB, and at most 32 run at once. Two stores at every limit fit (19.1 MiB each), or 12 stores of 1 MiB, or 32 of 64 KiB. A store without room waits behind the stores that came before it, for up to 30 seconds, and then gets `503 (concurrency_limit)`. Reads are admitted by count, 32 at once, with a wait of up to 10 seconds.
+An isolate admits stores by the bytes they can buffer, which it knows from `Content-Length`: 128 KiB for the request, the metadata part and a copy of the value. A blob takes no buffer: the Worker writes it to R2 with one `put`, as its bytes arrive. The stores of an isolate share 40 MiB, and at most 32 run at once. Four stores at every limit fit (9.1 MiB each), or 18 stores of 1 MiB, or 32 of 64 KiB. A store without room waits behind the stores that came before it, for up to 30 seconds, and then gets `503 (concurrency_limit)`. Reads are admitted by count, 32 at once, with a wait of up to 10 seconds.
 
 GitHub authorization uses `jose`, `RS256`, the fixed issuer `https://token.actions.githubusercontent.com`, and its fixed HTTPS JWKS endpoint. The server checks exact string types for audience, repository/owner IDs, visibility, `ref`, ref type, and event. It requires integer `exp`, `nbf`, and `iat`, permits 30 seconds of skew for not-before/issued-at checks, accepts at most a 15-minute token lifetime, and never publishes after expiry. Token headers cannot supply signing-key URLs or embedded keys.
 
@@ -199,13 +200,13 @@ Sampled structured logs include request ID, namespace, operation, the protocol v
 
 ### Cleanup and withdrawal
 
-Every five minutes Cron does three bounded jobs. It removes entries that have been gone for ten minutes: those whose recorded use is a retention and a half old, and those a purge withdrew. It deletes their value objects first and their records after. It removes uploads that failed or stopped more than ten minutes after their lease, aborting known multipart uploads. And it deletes the R2 objects of entries that a store dropped, of blobs that left or were replaced, and of removed uploads, once their ten-minute grace period has passed. A failed job is retried on the next run and doesn't stop the others.
+Every five minutes Cron does three bounded jobs. It removes entries that have been gone for ten minutes: those whose recorded use is a retention and a half old, and those a purge withdrew. It deletes their value objects first and their records after. It removes uploads that failed or stopped more than ten minutes after their lease, with the objects they wrote. And it deletes the R2 objects of entries that a store dropped, of blobs that left or were replaced, and of removed uploads, once their ten-minute grace period has passed. A failed job is retried on the next run and doesn't stop the others.
 
 An entry leaves in one of three ways: it goes unused for the retention, seven days by default and up to half a retention more; its key gets more than `entries_per_key` entries; or its namespace needs room for a store. Each is one D1 transaction that releases the entry's charge, queues its value object for deletion, and drops its blob when no other entry names it. Object names are never reused, so a late delete can't remove a newer object.
 
 R2 lifecycle rules delete every cache object at an age limit: 90 days after its creation, or two days past a retention and a half where that is longer. Cron deletes the objects of entries that leave. The rule is the backstop for an object that no row names, which Cron never finds: after a D1 database is restored or recreated, after a row is edited by hand, or after a defect. It also takes objects that are still in use. A fetch that finds a value object gone drops the entry, and a download that finds a blob's object gone answers `404` and drops the blob's row. The client takes both as a miss and stores the result again, so an entry in constant use is stored once every 90 days. An object that no row names stays for that long too, and no limit counts it: empty the bucket before you recreate the D1 database. A store shares a blob by name until two days before R2 deletes its object.
 
-The operator writes one such rule per namespace, with prefix `v2_/<namespace>/`, on `setup`, `bind`, `upgrade` and a change of `--retention-days`. One more rule aborts unfinished multipart uploads after one day, which covers the crash window between multipart creation and recording its ID. One rule per namespace deletes the objects under `<namespace>/` after one day: those are objects of earlier versions, whose records migration `0004` removed.
+The operator writes one such rule per namespace, with prefix `v2_/<namespace>/`, on `setup`, `bind`, `upgrade` and a change of `--retention-days`. One more rule aborts unfinished multipart uploads after one day. This version starts none, so the rule removes what an earlier version left unfinished. One rule per namespace deletes the objects under `<namespace>/` after one day: those are objects of earlier versions, whose records migration `0004` removed.
 
 To withdraw and delete one namespace:
 
