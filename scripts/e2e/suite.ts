@@ -649,8 +649,12 @@ export async function runSuite(options: Options): Promise<Report> {
       const value = new Uint8Array(250000).fill(149),
         blob = new Uint8Array(5 * MiB + 17).fill(61);
       const key = bytes(`${prefix}-large`);
-      // The metadata comes first: a store learns from it what its blob is before it reserves.
-      await body(await store(key, value, blob, { blobFirst: true, status: 400 }));
+      // The metadata comes first: a store learns from it what its blob is before it reserves. The
+      // refused store is short, so the client has sent it whole when the answer comes: the write
+      // of a long body can fail once the server has answered and closed the connection.
+      await body(
+        await store(key, bytes('value'), bytes('first'), { blobFirst: true, status: 400 }),
+      );
       await body(await lookup([key], 404));
       await body(await store(key, value, blob));
       const stored = newest(await envelope(await lookup([key])));
