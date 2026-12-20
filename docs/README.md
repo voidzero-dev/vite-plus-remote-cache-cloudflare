@@ -147,8 +147,8 @@ Fork PR workflows run in the base repository, so their tokens carry its reposito
 | Upload lease                        | 15 minutes                           |
 | Entries per key                     | 8, at most 16                        |
 | Dropped-object/late-upload grace    | 10 minutes                           |
-| Object age limit                    | 30 days, or 1.5 × retention + 2 days |
-| Sharing a blob by name              | 28 days, or 1.5 × retention          |
+| Object age limit                    | 90 days, or 1.5 × retention + 2 days |
+| Sharing a blob by name              | 88 days, or 1.5 × retention          |
 | Store buffers per isolate           | 40 MiB, at most 32 stores            |
 | Concurrent reads per isolate        | 32                                   |
 | Wait for a store/read slot          | 30 / 10 seconds                      |
@@ -186,7 +186,7 @@ pnpm operator upgrade
 ### Limits and eviction
 
 - **The entry limit counts entries,** each key's several included. Version 1 counted keys.
-- **R2 deletes an object at its age limit,** 30 days after its creation, or two days past a retention and a half where that is longer (a retention of 19 days or more), whether or not runs still read its entry. The next run that asks for the entry misses and stores it again.
+- **R2 deletes an object at its age limit,** 90 days after its creation, or two days past a retention and a half where that is longer (a retention of 59 days or more), whether or not runs still read its entry. The next run that asks for the entry misses and stores it again.
 - **A full namespace drops entries to admit a store.** It drops its least recently used entries until the store fits. One store drops 25,936 at most: a store that needs more room than that gets `503 (capacity)`, and the next store goes on from there. Lowering a limit below current use drops entries at the next stores.
 - **A store request longer than 64 KiB reserves its length before it writes.** A namespace at its byte limit drops entries first to fit it. A shorter request reserves nothing: its bytes count once its entry exists, and the namespace then drops entries until it fits. R2 can hold 64 KiB more than the byte limit for each such store in flight. A failed one deletes its objects itself. The few it can't delete, after a lost answer from D1 or a Worker that stopped, stay until R2's age limit. `LIMITS.unreserved` lowers the 64 KiB.
 - **"Least recently used" goes by the recorded time,** which lags the last use by up to a day near a limit. A namespace whose limits hold more than a day of new entries never drops an entry that was read or stored within the day. Size `--entry-limit` and `--byte-limit` above what a day of stores adds.
@@ -203,7 +203,7 @@ Every five minutes Cron does three bounded jobs. It removes entries that have be
 
 An entry leaves in one of three ways: it goes unused for the retention, seven days by default and up to half a retention more; its key gets more than `entries_per_key` entries; or its namespace needs room for a store. Each is one D1 transaction that releases the entry's charge, queues its value object for deletion, and drops its blob when no other entry names it. Object names are never reused, so a late delete can't remove a newer object.
 
-R2 lifecycle rules delete every cache object at an age limit: 30 days after its creation, or two days past a retention and a half where that is longer. Cron deletes the objects of entries that leave. The rule is the backstop for an object that no row names, which Cron never finds: after a D1 database is restored or recreated, after a row is edited by hand, or after a defect. It also takes objects that are still in use. A fetch that finds a value object gone drops the entry, and a download that finds a blob's object gone answers `404` and drops the blob's row. The client takes both as a miss and stores the result again, so an entry in constant use is stored once every 30 days. A store shares a blob by name until two days before R2 deletes its object.
+R2 lifecycle rules delete every cache object at an age limit: 90 days after its creation, or two days past a retention and a half where that is longer. Cron deletes the objects of entries that leave. The rule is the backstop for an object that no row names, which Cron never finds: after a D1 database is restored or recreated, after a row is edited by hand, or after a defect. It also takes objects that are still in use. A fetch that finds a value object gone drops the entry, and a download that finds a blob's object gone answers `404` and drops the blob's row. The client takes both as a miss and stores the result again, so an entry in constant use is stored once every 90 days. An object that no row names stays for that long too, and no limit counts it: empty the bucket before you recreate the D1 database. A store shares a blob by name until two days before R2 deletes its object.
 
 The operator writes one such rule per namespace, with prefix `v2_/<namespace>/`, on `setup`, `bind`, `upgrade` and a change of `--retention-days`. One more rule aborts unfinished multipart uploads after one day, which covers the crash window between multipart creation and recording its ID. One rule per namespace deletes the objects under `<namespace>/` after one day: those are objects of earlier versions, whose records migration `0004` removed.
 

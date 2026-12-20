@@ -632,13 +632,13 @@ test('a store shares a blob by name until two days before R2 deletes its object'
       await response.arrayBuffer();
       return response.status;
     };
-    // R2 deletes a namespace's objects at 30 days. A blob of 28 days or more is no longer shared.
-    assert.equal(objectAge(7 * day), 30 * day);
-    await aged(27);
+    // R2 deletes a namespace's objects at 90 days. A blob of 88 days or more is no longer shared.
+    assert.equal(objectAge(7 * day), 90 * day);
+    await aged(87);
     assert.equal(await share(), 200);
-    await aged(28, -60);
+    await aged(88, -60);
     assert.equal(await share(), 200);
-    await aged(28, 60);
+    await aged(88, 60);
     assert.equal(await share(), 404);
     // Its download is served for as long as R2 holds the object.
     assert.deepEqual(await download(h, name), archive);
@@ -646,20 +646,20 @@ test('a store shares a blob by name until two days before R2 deletes its object'
     assert.equal((await h.store(bytes('B'), bytes('value'), archive)).status, 200);
     assert.equal(await share(), 200);
 
-    // A retention of 40 days keeps an entry for 60 days after its recorded use. The namespace's
-    // objects stay two days past that, and a blob is shared for the 60 days.
+    // A retention of 80 days keeps an entry for 120 days after its recorded use. The namespace's
+    // objects stay two days past that, and a blob is shared for the 120 days.
     await h.db
       .prepare("UPDATE scopes SET retention_seconds = ? WHERE scope_id = 'test'")
-      .bind(40 * day)
+      .bind(80 * day)
       .run();
-    assert.equal(objectAge(40 * day), 62 * day);
-    await aged(60, -60);
+    assert.equal(objectAge(80 * day), 122 * day);
+    await aged(120, -60);
     assert.equal(await share(), 200);
-    await aged(60, 60);
+    await aged(120, 60);
     assert.equal(await share(), 404);
-    // Up to a retention of 18 days, entries exist for 27 days at most and the 30 days hold.
-    assert.equal(objectAge(18 * day), 30 * day);
-    assert.equal(objectAge(19 * day), 30.5 * day);
+    // Up to a retention of 58 days, entries exist for 87 days at most and the 90 days hold.
+    assert.equal(objectAge(58 * day), 90 * day);
+    assert.equal(objectAge(59 * day), 90.5 * day);
   } finally {
     await h.close();
   }

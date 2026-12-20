@@ -16,7 +16,10 @@ export function keptSeconds(retentionSeconds: number): number {
 // rule for the object's namespace. The rule is the backstop for an object that no row names, which
 // Cron never finds. A namespace whose entries exist for longer keeps its objects two days past
 // that, so an entry that nothing uses expires before R2 takes its objects.
-export const OBJECT_AGE_SECONDS = 30 * 24 * 60 * 60;
+// - The rule also takes the objects of entries in use, and each such entry costs a store and a
+//   run of its task. 90 days make that once a quarter for an entry in constant use.
+// - An object that no row names stays for the 90 days, outside the byte limits.
+export const OBJECT_AGE_SECONDS = 90 * 24 * 60 * 60;
 export const OBJECT_AGE_MARGIN_SECONDS = 2 * 24 * 60 * 60;
 export function objectAge(retentionSeconds: number): number {
   return Math.max(OBJECT_AGE_SECONDS, keptSeconds(retentionSeconds) + OBJECT_AGE_MARGIN_SECONDS);

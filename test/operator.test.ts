@@ -219,11 +219,11 @@ test('operator setup validates before writes and preserves withdrawal on retries
     assert.equal(deeper!.entries_per_key, 16);
     // Retention counts from an entry's last use, and an entry exists for a retention and a half
     // after its recorded use. R2 deletes a namespace's objects two days past that from a retention
-    // of 19 days, so a longer retention installs the longer rule first.
+    // of 59 days, so a longer retention installs the longer rule first.
     const before = lifecycle.length;
-    await runOperator(['policy', '--namespace', 'new', '--retention-days', '30'], io);
+    await runOperator(['policy', '--namespace', 'new', '--retention-days', '60'], io);
     const longer = await h.db.prepare("SELECT * FROM scopes WHERE scope_id = 'new'").first();
-    assert.equal(longer!.retention_seconds, 30 * 86400);
+    assert.equal(longer!.retention_seconds, 60 * 86400);
     // Once before the policy changes, and once after it.
     assert.equal(lifecycle.length, before + 2);
     assert.deepEqual(lifecycle.at(-1), lifecycle.at(-2));
@@ -267,7 +267,7 @@ test('operator setup validates before writes and preserves withdrawal on retries
     await assert.rejects(runOperator(bind, io), /Deployment failed/);
     // A bound namespace gets the rule that deletes its objects by age before the deployment, so
     // the failed deployment left it installed.
-    assert.equal(aged(lifecycle.at(-1), 'retry'), 30 * 86400);
+    assert.equal(aged(lifecycle.at(-1), 'retry'), 90 * 86400);
     const attempts = commands.length;
     failDeploy = false;
     await runOperator(bind, io);
@@ -279,7 +279,7 @@ test('operator setup validates before writes and preserves withdrawal on retries
       .prepare("SELECT pull_requests FROM scopes WHERE scope_id = 'retry'")
       .first();
     assert.equal(bound!.pull_requests, 0);
-    assert.equal(aged(lifecycle.at(-1), 'retry'), 30 * 86400);
+    assert.equal(aged(lifecycle.at(-1), 'retry'), 90 * 86400);
 
     // A longer retention installs the longer rule before the policy holds it: under the old rule
     // R2 would take objects that the new retention keeps.
@@ -305,11 +305,11 @@ test('operator setup validates before writes and preserves withdrawal on retries
     await runOperator(['policy', '--namespace', 'retry', '--retention-days', '10'], watching);
     assert.deepEqual(retentionAt, [
       [60 * day, 92 * day],
-      [10 * day, 30 * day],
+      [10 * day, 90 * day],
     ]);
     // The other namespaces keep their rules, and a change of another setting installs none.
-    assert.equal(aged(lifecycle.at(-1), 'new'), 47 * day);
-    assert.equal(aged(lifecycle.at(-1), 'test'), 30 * day);
+    assert.equal(aged(lifecycle.at(-1), 'new'), 92 * day);
+    assert.equal(aged(lifecycle.at(-1), 'test'), 90 * day);
     retentionAt.length = 0;
     await runOperator(['policy', '--namespace', 'retry', '--entry-limit', '100'], watching);
     assert.deepEqual(retentionAt, []);
@@ -390,8 +390,8 @@ test('operator help names every command and says what the entry limit counts', a
 
 test('lifecycle rules delete a namespace objects at their age limit, and the objects of earlier versions after a day', async () => {
   const day = 86400;
-  // A retention of a week, and one whose entries exist for longer than the 30 days: 60 days.
-  const rules = lifecycleRules({ test: 7 * day, other: 40 * day });
+  // A retention of a week, and one whose entries exist for longer than the 90 days: 120 days.
+  const rules = lifecycleRules({ test: 7 * day, other: 80 * day });
   assert.deepEqual(rules, {
     rules: [
       {
@@ -404,13 +404,13 @@ test('lifecycle rules delete a namespace objects at their age limit, and the obj
         id: 'remote-cache-object-age-test',
         enabled: true,
         conditions: { prefix: 'v2_/test/' },
-        deleteObjectsTransition: { condition: { type: 'Age', maxAge: 30 * day } },
+        deleteObjectsTransition: { condition: { type: 'Age', maxAge: 90 * day } },
       },
       {
         id: 'remote-cache-object-age-other',
         enabled: true,
         conditions: { prefix: 'v2_/other/' },
-        deleteObjectsTransition: { condition: { type: 'Age', maxAge: 62 * day } },
+        deleteObjectsTransition: { condition: { type: 'Age', maxAge: 122 * day } },
       },
       {
         id: 'remote-cache-earlier-versions-test',
@@ -441,8 +441,8 @@ test('lifecycle rules delete a namespace objects at their age limit, and the obj
     assert.equal(await status(h.store(bytes('key'), bytes('value'), bytes('archive'))), 200);
     const objects = (await h.bucket.list()).objects.map((object) => object.key);
     assert.equal(objects.length, 2);
-    // What a store writes leaves 30 days later at the latest, and never after a day.
-    for (const object of objects) assert.equal(age(object), 30 * day, object);
+    // What a store writes leaves 90 days later at the latest, and never after a day.
+    for (const object of objects) assert.equal(age(object), 90 * day, object);
   } finally {
     await h.close();
   }
