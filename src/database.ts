@@ -38,8 +38,6 @@ export interface Entry {
   seq: number;
   value_object: string;
   value_size: number;
-  // The value in hex, when the entry's row holds it. Null when the R2 object `value_object` does.
-  value: string | null;
   blob: string | null;
   // 1 when the entry's recorded use is old enough to record this one: see `recordUse`.
   stale: number;
@@ -148,8 +146,7 @@ export async function getScope(db: D1Database, id: string, stats?: Observations)
 // purge is gone, whether or not cleanup removed its row.
 // The statement returns at most `limit` rows, and `read` says how many of `keys` it read in full.
 // A fetch passes one row more than its answer holds, so the statement stops where the answer
-// would: without the limit a fetch of 64 keys of 8 entries reads 642 rows and returns the values
-// of 512 entries, 4 MiB of hex text when rows hold them, to answer 128.
+// would: without the limit a fetch of 64 keys of 8 entries reads 642 rows to answer 128.
 // - When the statement stopped at its limit, the key of its last row may hold more rows. `read`
 //   leaves that key out, unless it is the only key with rows: a fetch answers its first key with
 //   entries whatever that key holds.
@@ -164,10 +161,6 @@ export async function getScope(db: D1Database, id: string, stats?: Observations)
 // - A key's entries are sorted here. `ORDER BY` costs a temporary index, one more row read per
 //   entry, and reads every row before the limit applies.
 // - One key is compared directly. A list of one key costs a row more.
-// - A value that its row holds comes back as hex text. D1 answers a BLOB as an array of numbers,
-//   which takes eleven times as long to parse: 14 ms against 1.3 ms for 512 values of 4 KiB.
-//   `hex` of null is an empty string, like `hex` of an empty value, so the statement tells them
-//   apart.
 export async function selectEntries(
   db: D1Database,
   scope: string,
@@ -183,7 +176,6 @@ export async function selectEntries(
       db
         .prepare(`${one ? '' : `WITH k(position, key) AS (VALUES ${list})`}
       SELECT ${one ? '0' : 'k.position'} AS position, e.seq, e.value_object, e.value_size, e.blob,
-        CASE WHEN e.value IS NOT NULL THEN hex(e.value) END AS value,
         (e.used_at <= unixepoch() - ${USE_AFTER}) AS stale, s.entries_per_key
       FROM deployment d CROSS JOIN scopes s ${one ? '' : 'CROSS JOIN k'} CROSS JOIN entries e
       WHERE s.scope_id = ?1 AND e.scope_id = s.scope_id AND e.key = ${one ? '?4' : 'k.key'}
@@ -237,6 +229,8 @@ export async function recordUse(
     .run();
 }
 
+// Drop the entries of `keys` whose value objects are `objects`: the ones a fetch found no object
+// for. The `release_entry` trigger settles the namespace's count and the entries' blobs.
 // Remove the row of a blob whose object R2 no longer holds: R2 deletes objects by age. No store
 // can share the blob then, and the next store that carries its bytes writes it again. The row may
 // name newer bytes by now, which stay.
@@ -259,8 +253,6 @@ export async function dropBlob(
   ]);
 }
 
-// Drop the entries of `keys` whose value objects are `objects`: the ones a fetch found no object
-// for. The `release_entry` trigger settles the namespace's count and the entries' blobs.
 export async function dropEntries(
   db: D1Database,
   scope: string,
@@ -595,23 +587,14 @@ export async function recordMultipart(
 //   walks the namespace's whole index by use to find one key.
 // - An upload that reserved nothing has no row. Its guard is the policy version and the token's
 //   expiry that it carries, and the batch has no row to delete.
-// - `value` is the value itself when the entry's row holds it: the store wrote no object for it
-//   then, and `value_object` only names the entry.
 // Afterwards the namespace's least recently used entries go until it fits its limits again.
 export async function publish(
   db: D1Database,
   upload: Upload,
-  entry: {
-    key: Uint8Array;
-    valueSize: number;
-    value?: Uint8Array | null;
-    blob: string | null;
-    blobSize: number | null;
-  },
+  entry: { key: Uint8Array; valueSize: number; blob: string | null; blobSize: number | null },
   stats?: Observations,
 ): Promise<void> {
   const key = binary(entry.key);
-  const value = entry.value ? binary(entry.value) : null;
   const direct = upload.unreserved;
   // 1 when this publication added its entry: the key's newest entry holds the upload's value
   // object. The first statement gave the entry the key's highest `seq`, so the test reads one
@@ -637,10 +620,10 @@ export async function publish(
   const statements = direct
     ? [
         db
-          .prepare(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at, value)
+          .prepare(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
       SELECT s.scope_id, ?2,
         (SELECT coalesce(max(seq), 0) + 1 FROM entries e WHERE e.scope_id = s.scope_id AND e.key = ?2),
-        ?6, ?3, ?4, ${NOW}, ?9
+        ?6, ?3, ?4, ${NOW}
       FROM deployment d CROSS JOIN scopes s
       WHERE s.scope_id = ?1 AND s.policy_version = ?7 AND ?8 > unixepoch()
         AND s.enabled = 1 AND s.writes_enabled = 1 AND d.enabled = 1 AND d.writes_enabled = 1
@@ -657,7 +640,6 @@ export async function publish(
             upload.value_object,
             direct.policy_version,
             direct.token_exp,
-            value,
           ),
         db
           .prepare(charge('?1'))
@@ -696,10 +678,10 @@ export async function publish(
       ]
     : [
         db
-          .prepare(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at, value)
+          .prepare(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
       SELECT u.scope_id, ?2,
         (SELECT coalesce(max(seq), 0) + 1 FROM entries e WHERE e.scope_id = u.scope_id AND e.key = ?2),
-        u.value_object, ?3, ?4, ${NOW}, ?6
+        u.value_object, ?3, ?4, ${NOW}
       FROM uploads u JOIN scopes s ON s.scope_id = u.scope_id CROSS JOIN deployment d
       WHERE u.upload_id = ?1 AND u.lease_until > unixepoch() AND u.token_exp > unixepoch()
         AND s.policy_version = u.policy_version AND s.enabled = 1 AND s.writes_enabled = 1
@@ -708,7 +690,7 @@ export async function publish(
           SELECT 1 FROM blobs b
           WHERE b.scope_id = u.scope_id AND b.name = ?4 AND ${SHAREABLE}))
       RETURNING seq`)
-          .bind(upload.upload_id, key, entry.valueSize, entry.blob, entry.blobSize, value),
+          .bind(upload.upload_id, key, entry.valueSize, entry.blob, entry.blobSize),
         db
           .prepare(charge('?3'))
           .bind(
@@ -821,8 +803,7 @@ export async function cleanup(
   // Entries that have been gone for the grace period: no fetch returned them for their namespace's
   // retention, or a purge withdrew them. No fetch that selected one still reads its value, so the
   // run deletes the value objects first and the rows after, and no row passes through `garbage`:
-  // an entry leaves for two written rows, its own and its namespace's count. An entry whose row
-  // holds its value has no object to delete.
+  // an entry leaves for two written rows, its own and its namespace's count.
   // - A run that stops between the two steps leaves rows whose objects are gone. Readers don't see
   //   those rows, and the next run finds them again.
   // - The rows are deleted by their value objects too. A key's `seq` can come back after its
@@ -840,8 +821,8 @@ export async function cleanup(
   //   namespace, however long the backlogs are.
   try {
     const gone = await measured(
-      env.INDEX.prepare(`WITH RECURSIVE turns(turn, scope_id, gone, used_at, key, seq, value_object, stored) AS (
-        SELECT 1, s.scope_id, s.gone, e.used_at, e.key, e.seq, e.value_object, e.value IS NULL
+      env.INDEX.prepare(`WITH RECURSIVE turns(turn, scope_id, gone, used_at, key, seq, value_object) AS (
+        SELECT 1, s.scope_id, s.gone, e.used_at, e.key, e.seq, e.value_object
         FROM (SELECT scope_id, max(unixepoch() - ?1 - (retention_seconds + retention_seconds / 2),
             CASE WHEN purged_at <= unixepoch() - ?1 THEN purged_at ELSE -1 END) AS gone
           FROM scopes) s
@@ -850,7 +831,7 @@ export async function cleanup(
           WHERE c.scope_id = s.scope_id AND c.used_at <= s.gone
           ORDER BY c.used_at, c.key, c.seq LIMIT 1)
         UNION ALL
-        SELECT t.turn + 1, t.scope_id, t.gone, e.used_at, e.key, e.seq, e.value_object, e.value IS NULL
+        SELECT t.turn + 1, t.scope_id, t.gone, e.used_at, e.key, e.seq, e.value_object
         FROM turns t
         CROSS JOIN entries e ON e.scope_id = t.scope_id AND (e.used_at, e.key, e.seq) = (
           SELECT c.used_at, c.key, c.seq FROM entries c INDEXED BY entries_used
@@ -858,21 +839,13 @@ export async function cleanup(
             AND (c.used_at, c.key, c.seq) > (t.used_at, t.key, t.seq)
           ORDER BY c.used_at, c.key, c.seq LIMIT 1)
         ORDER BY 1, 4, 2 LIMIT ?2)
-      SELECT scope_id, lower(hex(key)) AS key, seq, value_object, stored FROM turns`)
+      SELECT scope_id, lower(hex(key)) AS key, seq, value_object FROM turns`)
         .bind(GRACE_SECONDS, limit)
-        .all<{
-          scope_id: string;
-          key: string;
-          seq: number;
-          value_object: string;
-          // 1 when an R2 object holds the entry's value.
-          stored: number;
-        }>(),
+        .all<{ scope_id: string; key: string; seq: number; value_object: string }>(),
       stats,
     );
     if (gone.results.length) {
-      const stored = gone.results.filter((entry) => entry.stored);
-      if (stored.length) await env.ARTIFACTS.delete(stored.map((entry) => entry.value_object));
+      await env.ARTIFACTS.delete(gone.results.map((entry) => entry.value_object));
       const statements = [env.INDEX.prepare(`UPDATE cleanup SET objects_deleted = 1`)];
       for (let first = 0; first < gone.results.length; first += CLEANUP_ROWS) {
         const rows = gone.results.slice(first, first + CLEANUP_ROWS);

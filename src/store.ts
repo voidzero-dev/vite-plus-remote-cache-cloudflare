@@ -94,8 +94,7 @@ async function uploadBlob(
 // bytes without a name. When the bytes come first, the store reserves before it reads them, and
 // those refusals come after the upload.
 // A shorter request reserves nothing and writes no row before its entry. Its publication is what
-// finds that the namespace lacks the blob. A value that is an object was written by then, and the
-// store deletes it.
+// finds that the namespace lacks the blob, after the store wrote its value, which it then deletes.
 export async function store(
   request: Request,
   env: Env,
@@ -131,17 +130,12 @@ export async function store(
     let metadata: StoreMetadata | undefined;
     let valueWritten = false;
     let blobSize: number | null = null;
-    // A value of at most `limits.inline` bytes goes into its entry's row with the publication,
-    // and the store writes no object for it.
-    const inRow = (value: Uint8Array) => value.length <= limits.inline;
     const writeValue = async (target: Upload, value: Uint8Array) => {
-      if (!inRow(value)) {
-        stats.r2_operations++;
-        const put = env.ARTIFACTS.put(target.value_object, value);
-        writes.push(put);
-        const result = await deadline.run(put);
-        if (!result) unavailable();
-      }
+      stats.r2_operations++;
+      const put = env.ARTIFACTS.put(target.value_object, value);
+      writes.push(put);
+      const result = await deadline.run(put);
+      if (!result) unavailable();
       valueWritten = true;
     };
     for await (const part of multipart(input, boundary, limits.headers)) {
@@ -175,13 +169,7 @@ export async function store(
         publish(
           env.INDEX,
           target,
-          {
-            key: metadata.key,
-            valueSize: metadata.value.length,
-            value: inRow(metadata.value) ? metadata.value : null,
-            blob: metadata.blob,
-            blobSize,
-          },
+          { key: metadata.key, valueSize: metadata.value.length, blob: metadata.blob, blobSize },
           stats,
         ),
       );
@@ -206,8 +194,7 @@ export async function store(
       // finds nothing, and the `put` then leaves its object. The wait runs after the response.
       // A delete that fails, or a Worker that stops first, leaves the objects to the bucket's
       // lifecycle rule. A write that never settles does the same: the delete is never sent.
-      // A store that wrote no object, a short value without blob bytes, has none to delete.
-      if (unpublished && writes.length)
+      if (unpublished)
         ctx.waitUntil(
           Promise.allSettled(writes)
             .then(() => env.ARTIFACTS.delete([failed.value_object, failed.blob_object]))

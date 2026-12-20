@@ -130,8 +130,6 @@ Omitting `--profile` selects `free`, with a cleanup batch of 16 per run. Default
 --retention-days 30 --byte-limit 30000000000 --entry-limit 50000
 ```
 
-Values of 4 KiB or less are kept in the D1 database, where an entry takes up to 4.7 KiB. D1 Free allows a database 500 MB, which 100,000 such entries fill. Before you raise `--entry-limit` that far on D1 Free, lower `LIMITS.inline` (see [Limits and authorization](README.md#limits-and-authorization)).
-
 ### Limit reads without a token
 
 Anyone can read a namespace, and every read uses D1 rows. Setup deploys a limit on reads that carry no GitHub token of your repository: 6,000 keys a minute for each source address and namespace. A fetch counts as the keys it names and a blob download as 1. Past the limit the address gets `429` for the rest of the minute, and `vp run` runs the task as after a miss. Reads with a token of your repository are not counted, whatever event started the run.

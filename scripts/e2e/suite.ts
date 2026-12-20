@@ -590,13 +590,6 @@ export async function runSuite(options: Options): Promise<Report> {
       const old = blobName(bytes('old-blob'));
       await body(await store(a, bytes('old'), bytes('old-blob')));
       await body(await store(b, bytes('B')));
-      // A value this short lives in its entry's row, and R2 holds no object for it.
-      const [short] = await admin.sql(
-        `SELECT value_object, length(value) AS held FROM entries
-        WHERE scope_id = 'e2e' AND key = ${sqlBytes(b)}`,
-      );
-      assert.equal(short!['held'], 1);
-      assert.equal(await admin.exists(String(short!['value_object'])), false);
       assert.deepEqual(await envelope(await lookup([a])), {
         results: [item(a, [bytes('old'), old])],
       });
@@ -653,13 +646,6 @@ export async function runSuite(options: Options): Promise<Report> {
       await body(await store(key, value, blob, { blobFirst: true }));
       const stored = newest(await envelope(await lookup([key])));
       assert.deepEqual(stored.value, value);
-      // A value over 4 KiB is an R2 object, which the fetch read.
-      const [long] = await admin.sql(
-        `SELECT value_object, value IS NULL AS stored FROM entries
-        WHERE scope_id = 'e2e' AND key = ${sqlBytes(key)}`,
-      );
-      assert.equal(long!['stored'], 1);
-      assert.equal(await admin.exists(String(long!['value_object'])), true);
       assert.equal(stored.blob, `sha256-${digest(blob)}`);
       assert.equal(digest(await body(await call('e2e', `blob/${stored.blob}`, 200))), digest(blob));
     });

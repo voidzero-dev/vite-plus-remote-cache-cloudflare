@@ -46,27 +46,19 @@ async function count(h: Harness, table: string): Promise<number> {
 // what the Worker reserves for the store: the length of a request longer than `unreserved`. With
 // 0 it is a shorter request, which has no upload. `blob` names the store's blob, and `blobSize` is
 // the size of the bytes it sends for it.
-// `value` is a value that the entry's row holds. Without it the value is an R2 object of 10 bytes,
-// which the Worker wrote before.
 async function store(
   h: Harness,
   key: string,
   reserved: number,
   blob: string | null = null,
   blobSize: number | null = null,
-  value?: Uint8Array,
 ): Promise<Observations> {
   const stats = new Observations();
   const scope = await getScope(h.db, 'test', stats);
   const upload = reserved
     ? await reserve(h.db, scope, { exp }, reserved, stats)
     : unreserved(scope, { exp });
-  await publish(
-    h.db,
-    upload,
-    { key: bytes(key), valueSize: value?.length ?? 10, value, blob, blobSize },
-    stats,
-  );
+  await publish(h.db, upload, { key: bytes(key), valueSize: 10, blob, blobSize }, stats);
   return stats;
 }
 
@@ -286,69 +278,6 @@ test('an entry that leaves with its blob writes its namespace once', async () =>
   }
 });
 
-test('a value in its entry costs a store no row more, and the entry leaves for two written rows', async () => {
-  const h = await harness();
-  try {
-    await fill(h);
-    const value = new Uint8Array(4096).fill(7);
-    const object = await store(h, 'object', 0);
-    const row = await store(h, 'row', 0, null, null, value);
-    assert.equal(row.d1_rows_written, object.d1_rows_written);
-    within(row, 30, 3, 'a small store whose entry holds its value');
-    within(
-      await store(h, 'reserving-row', 100, null, null, value),
-      60,
-      5,
-      'a store that reserves, whose entry holds its value',
-    );
-    assert.equal(await count(h, 'entries WHERE length(value) = 4096'), 2);
-
-    // The entry and its namespace's counters. No object waits in `garbage`.
-    const before = await usage(h);
-    const dropped = await h.db
-      .prepare(`DELETE FROM entries WHERE scope_id = 'test' AND key = CAST('row' AS BLOB)`)
-      .run();
-    assert.equal(dropped.meta.rows_written, 2);
-    assert.ok(dropped.meta.rows_read <= 5, `${dropped.meta.rows_read} rows read`);
-    assert.equal(await count(h, 'garbage'), 0);
-    assert.deepEqual(await usage(h), { entries: before.entries - 1, bytes: before.bytes - 4096 });
-    // An entry whose value is an object takes one row more, the object's in `garbage`.
-    const other = await h.db
-      .prepare(`DELETE FROM entries WHERE scope_id = 'test' AND key = CAST('object' AS BLOB)`)
-      .run();
-    assert.equal(other.meta.rows_written, 3);
-    assert.equal(await count(h, 'garbage'), 1);
-
-    // A store past its key's limit: three rows for the store and two for the entry it drops.
-    await h.db.prepare(`UPDATE scopes SET entries_per_key = 1 WHERE scope_id = 'test'`).run();
-    await store(h, 'k', 0, null, null, value);
-    within(await store(h, 'k', 0, null, null, value), 40, 5, 'a store that drops such an entry');
-    assert.equal(await count(h, 'garbage'), 1);
-
-    // A fetch reads the value with the entry's row, as hex: no row more.
-    const stats = new Observations();
-    const { entries } = await selectEntries(
-      h.db,
-      'test',
-      [bytes('k'), bytes('key-000001')],
-      129,
-      stats,
-    );
-    assert.deepEqual(
-      entries.map((entry) => entry.value),
-      ['07'.repeat(4096), null],
-    );
-    within(
-      stats,
-      2 + 2 * 2 + 2,
-      0,
-      'a fetch of an entry that holds its value and one that does not',
-    );
-  } finally {
-    await h.close();
-  }
-});
-
 test('a Cron run removes expired entries with a blob of their own for four written rows each', async () => {
   const h = await harness();
   try {
@@ -415,14 +344,12 @@ test("a fetch reads its keys in the request's order, stops after its limit of ro
   const h = await harness();
   try {
     await fill(h);
-    // Seven more entries for each of the first 64 keys, each with a value of 4 KiB in its row: 512
-    // entries in all.
+    // Seven more entries for each of the first 64 keys: 512 entries in all.
     await h.db
       .prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 64),
         m(j) AS (SELECT 2 UNION ALL SELECT j + 1 FROM m WHERE j < 8)
-      INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at, value)
-      SELECT 'test', CAST(printf('key-%06d', i) AS BLOB), j, 'v2_/test/more-' || i || '-' || j || '/value', 4096, NULL, unixepoch() - i,
-        randomblob(4096)
+      INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
+      SELECT 'test', CAST(printf('key-%06d', i) AS BLOB), j, 'v2_/test/more-' || i || '-' || j || '/value', 10, NULL, unixepoch() - i
       FROM n, m`)
       .run();
     await recount(h.db);
@@ -448,10 +375,6 @@ test("a fetch reads its keys in the request's order, stops after its limit of ro
     // A statement that sorts in SQLite, or that joins the deployment last, reads a row more per
     // entry for each: 1,665 rows where this reads 642.
     within(whole, 64 * 2 + 512 + 8, 0, 'a statement that reads 64 keys of 8 entries each');
-    // The 448 newer entries hold values of 4 KiB in their rows, which the statement returns as
-    // hex.
-    assert.equal(all.entries.filter((entry) => entry.value?.length === 2 * 4096).length, 448);
-    assert.equal(all.entries.filter((entry) => entry.value === null).length, 64);
     assert.deepEqual(
       all.entries.map((entry) => `${entry.key}:${entry.seq}`),
       named(64),
@@ -459,16 +382,12 @@ test("a fetch reads its keys in the request's order, stops after its limit of ro
 
     // A fetch asks for 129 rows, one more than its answer holds. The statement reads the keys in
     // the request's order and stops there: 16 keys, and one row of the 17th, which it didn't
-    // finish. It reads 164 rows where it read 642, and returns 1 MiB of hex text at most where
-    // it returned 3.5 MiB.
+    // finish. It reads 164 rows where it read 642.
     const stats = new Observations();
     const { entries, read } = await selectEntries(h.db, 'test', keys, 129, stats);
     assert.equal(entries.length, 129);
     assert.equal(read, 16);
     within(stats, 17 * 2 + 129 + 8, 0, 'a fetch of 64 keys that hold 8 entries each');
-    assert.ok(
-      entries.reduce((sum, entry) => sum + (entry.value?.length ?? 0), 0) <= 129 * 2 * 4096,
-    );
     assert.deepEqual(
       entries.slice(0, 128).map((entry) => `${entry.key}:${entry.seq}`),
       named(16),

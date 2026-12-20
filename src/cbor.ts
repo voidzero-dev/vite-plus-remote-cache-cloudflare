@@ -1,4 +1,3 @@
-import { Buffer } from 'node:buffer';
 import { badRequest, tooLarge } from './errors.ts';
 import { BLOB_NAME, FETCH_KEYS, type Limits } from './limits.ts';
 
@@ -26,12 +25,6 @@ export function hex(bytes: Uint8Array): string {
   let text = '';
   for (const byte of bytes) text += byte.toString(16).padStart(2, '0');
   return text;
-}
-
-// The bytes that `text` spells in hex, in an array of their own: a small `Buffer` is a view of a
-// pool that other buffers share.
-export function unhex(text: string): Uint8Array<ArrayBuffer> {
-  return new Uint8Array(Buffer.from(text, 'hex'));
 }
 
 function text(bytes: Uint8Array): string {

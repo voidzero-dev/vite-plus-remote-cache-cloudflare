@@ -31,11 +31,6 @@ const HOUR = 3600;
 // reservation: the room made before an upload, a request larger than a limit, and the bytes a
 // failed store holds.
 const reserving = { limits: { unreserved: 1 } };
-// Limits under which every value is an R2 object, however short. By default a value of at most
-// 4 KiB lives in its entry's row, and the tests that use these limits are about value objects: the
-// grace period before one is deleted, a fetch that finds one gone, and what a failed store leaves
-// in the bucket.
-const inObjects = { limits: { inline: 0 } };
 const otherEndpoint = 'https://cache.example.com/projects/other';
 const text = (value: Uint8Array) => Buffer.from(value).toString();
 
@@ -138,11 +133,11 @@ function settled(h: Harness, count: number): Promise<void> {
   );
 }
 
-// The objects that entries and blobs name. An entry whose row holds its value has none.
+// The objects that entries and blobs name.
 async function named(h: Harness): Promise<string[]> {
   const results = await rows<{ object: string }>(
     h,
-    'SELECT value_object AS object FROM entries WHERE value IS NULL UNION SELECT object FROM blobs',
+    'SELECT value_object AS object FROM entries UNION SELECT object FROM blobs',
   );
   return results.map((row) => row.object).sort();
 }
@@ -396,205 +391,17 @@ test('an entry stored without a blob answers a null blob', async () => {
       ],
     });
     assert.equal(await count(h, 'blobs'), 0);
-    // Neither store wrote an object: each entry's row holds its value.
-    assert.deepEqual(await objects(h), []);
+    // Each store wrote its value and nothing else.
+    const stored = await objects(h);
+    assert.equal(stored.length, 2);
+    for (const object of stored) assert.match(object, /\/value$/);
   } finally {
     await h.close();
-  }
-});
-
-test('a value of at most 4 KiB lives in its entry, a larger one in R2, and a fetch answers both', async () => {
-  const h = await harness({ log: true });
-  try {
-    const most = Uint8Array.from({ length: defaults.inline }, (_, i) => (i * 13) % 256);
-    const more = Uint8Array.from({ length: defaults.inline + 1 }, (_, i) => (i * 17) % 256);
-    const inRow = await h.store(bytes('row'), most);
-    assert.equal(inRow.status, 200, await inRow.clone().text());
-    // The store wrote no object: its entry holds the bytes.
-    assert.equal((await h.logged(inRow))['r2_operations'], 0);
-    assert.deepEqual(await objects(h), []);
-    const inObject = await h.store(bytes('object'), more);
-    assert.equal(inObject.status, 200, await inObject.clone().text());
-    assert.equal((await h.logged(inObject))['r2_operations'], 1);
-    assert.deepEqual(
-      await rows(
-        h,
-        `SELECT CAST(key AS TEXT) AS key, value_size, length(value) AS held FROM entries ORDER BY key`,
-      ),
-      [
-        { key: 'object', value_size: defaults.inline + 1, held: null },
-        { key: 'row', value_size: defaults.inline, held: defaults.inline },
-      ],
-    );
-    assert.deepEqual(await objects(h), await named(h));
-    assert.equal((await objects(h)).length, 1);
-    // Both values count against the byte limit.
-    assert.deepEqual(await counters(h), { charged_bytes: 2 * defaults.inline + 1, entry_count: 2 });
-
-    const found = await h.fetch([bytes('object'), bytes('row'), bytes('absent')]);
-    assert.equal(found.status, 200);
-    assert.deepEqual(await decodeResponse(found), {
-      results: [
-        { key: bytes('object'), entries: [{ value: more, blob: null }] },
-        { key: bytes('row'), entries: [{ value: most, blob: null }] },
-      ],
-    });
-    // The fetch read one object, the larger value.
-    assert.equal((await h.logged(found))['r2_operations'], 1);
-    const alone = await h.fetch(bytes('row'));
-    assert.deepEqual(await decodeResponse(alone), {
-      results: [{ key: bytes('row'), entries: [{ value: most, blob: null }] }],
-    });
-    assert.equal((await h.logged(alone))['r2_operations'], 0);
-    await audit(h);
-  } finally {
-    await h.close();
-  }
-});
-
-test('a fetch that finds a value object gone still answers the entries whose rows hold their values, and drops the one row', async () => {
-  const h = await harness({ log: true });
-  try {
-    const long = (fill: number) => new Uint8Array(defaults.inline + 1).fill(fill);
-    await ok(h.store(bytes('A'), bytes('in a row')));
-    await ok(h.store(bytes('A'), long(1)));
-    await ok(h.store(bytes('B'), long(2)));
-    await ok(h.store(bytes('C'), bytes('alone')));
-    const [lost] = await rows<{ value_object: string }>(
-      h,
-      "SELECT value_object FROM entries WHERE key = CAST('A' AS BLOB) AND seq = 2",
-    );
-    await h.bucket.delete(lost!.value_object);
-    const found = await h.fetch([bytes('A'), bytes('B'), bytes('C')]);
-    assert.equal(found.status, 200);
-    assert.deepEqual(await decodeResponse(found), {
-      results: [
-        { key: bytes('A'), entries: [{ value: bytes('in a row'), blob: null }] },
-        { key: bytes('B'), entries: [{ value: long(2), blob: null }] },
-        { key: bytes('C'), entries: [{ value: bytes('alone'), blob: null }] },
-      ],
-    });
-    // The fetch asked R2 for the two values that are objects, and for no other.
-    assert.equal((await h.logged(found))['r2_operations'], 2);
-    // The row whose object is gone leaves after the response. The rows that hold their values
-    // stay: R2 never had an object for them.
-    await eventually(async () => (await count(h, 'entries')) === 3, 'the removal of the entry');
-    assert.deepEqual(await held(h), ['A#1', 'B#1', 'C#1']);
-    assert.deepEqual(await counters(h), {
-      charged_bytes: 8 + defaults.inline + 1 + 5,
-      entry_count: 3,
-    });
-    // A fetch of keys whose entries all hold their values reads no object and misses none.
-    assert.deepEqual(await read(h, ['A', 'C']), ['A=in a row', 'C=alone']);
-    assert.equal(await count(h, 'entries'), 3);
-    await audit(h);
-  } finally {
-    await h.close();
-  }
-});
-
-test('a store that reserves keeps a short value in its entry and writes its blob alone', async () => {
-  const h = await harness({ log: true });
-  try {
-    const archive = Uint8Array.from({ length: 70_000 }, (_, i) => (i * 7) % 251);
-    const name = await blobName(archive);
-    for (const [key, blobFirst] of [
-      ['A', false],
-      ['B', true],
-    ] as const) {
-      const stored = await h.store(bytes(key), bytes('value'), archive, { blobFirst });
-      assert.equal(stored.status, 200, await stored.clone().text());
-      // One write to R2, the blob: the value went into the entry with the publication.
-      assert.equal((await h.logged(stored))['r2_operations'], 1, key);
-    }
-    assert.equal(await count(h, 'uploads'), 0);
-    assert.equal(await count(h, 'entries', 'length(value) = 5'), 2);
-    for (const object of await objects(h)) assert.match(object, /\/blob$/);
-    assert.deepEqual(await decodeResponse(await h.fetch([bytes('A'), bytes('B')])), {
-      results: [
-        { key: bytes('A'), entries: [{ value: bytes('value'), blob: name }] },
-        { key: bytes('B'), entries: [{ value: bytes('value'), blob: name }] },
-      ],
-    });
-    assert.deepEqual(new Uint8Array(await (await h.blob(name)).arrayBuffer()), archive);
-    // Cron finds no object to delete for a value that had none.
-    await sweep(h);
-    assert.deepEqual(await objects(h), await named(h));
-    assert.equal((await objects(h)).length, 1);
-    await audit(h);
-  } finally {
-    await h.close();
-  }
-});
-
-test('an entry whose row holds its value leaves no object to delete: dropped by a store, expired or purged', async () => {
-  const h = await harness();
-  try {
-    await h.db.prepare("UPDATE scopes SET entries_per_key = 1 WHERE scope_id = 'test'").run();
-    await ok(h.store(bytes('A'), bytes('a1')));
-    // The key's limit drops the first entry. Nothing waits in `garbage`.
-    await ok(h.store(bytes('A'), bytes('a2')));
-    assert.deepEqual(await held(h), ['A#2']);
-    assert.equal(await count(h, 'garbage'), 0);
-    assert.deepEqual(await read(h, 'A'), ['A=a2']);
-    // Expiry: Cron deletes the row once the grace period is over.
-    await used(h, 'A', 10 * DAY + 12 * HOUR + 600);
-    await h.cron();
-    assert.equal(await count(h, 'entries'), 0);
-    assert.equal(await count(h, 'garbage'), 0);
-    // A purge: the same.
-    await ok(h.store(bytes('B'), bytes('b')));
-    await purge(h);
-    await h.db
-      .prepare("UPDATE scopes SET purged_at = unixepoch() - 601 WHERE scope_id = 'test'")
-      .run();
-    await h.db.prepare('UPDATE entries SET used_at = unixepoch() - 700').run();
-    await h.cron();
-    assert.equal(await count(h, 'entries'), 0);
-    assert.equal(await count(h, 'garbage'), 0);
-    assert.deepEqual(await objects(h), []);
-    assert.deepEqual(await counters(h), { charged_bytes: 0, entry_count: 0 });
-    await audit(h);
-  } finally {
-    await h.close();
-  }
-});
-
-test('LIMITS.inline sets the longest value an entry holds, and 0 puts every value with bytes in R2', async () => {
-  // An empty value has no bytes to keep out of the database, and stays in its row at 0 too.
-  for (const [inline, held] of [
-    [0, [0, null, null]],
-    [3, [0, 3, null]],
-  ] as const) {
-    const h = await harness({ limits: { inline } });
-    try {
-      const values = [new Uint8Array(), bytes('abc'), bytes('abcd')];
-      for (const [i, value] of values.entries()) await ok(h.store(bytes(`k${i}`), value));
-      assert.deepEqual(
-        (
-          await rows<{ held: number | null }>(
-            h,
-            'SELECT length(value) AS held FROM entries ORDER BY key',
-          )
-        ).map((row) => row.held),
-        held,
-        `inline ${inline}`,
-      );
-      assert.equal((await objects(h)).length, held.filter((size) => size === null).length);
-      assert.deepEqual(await decodeResponse(await h.fetch(values.map((_, i) => bytes(`k${i}`)))), {
-        results: values.map((value, i) => ({
-          key: bytes(`k${i}`),
-          entries: [{ value, blob: null }],
-        })),
-      });
-    } finally {
-      await h.close();
-    }
   }
 });
 
 test("a namespace sees neither another namespace's entries nor its blobs", async () => {
-  const h = await harness(inObjects);
+  const h = await harness();
   try {
     const otherToken = await h.token({ aud: otherEndpoint });
     await ok(
@@ -789,7 +596,7 @@ test('a client that states a version above 2 is served', async () => {
 });
 
 test('every response states protocol version 2, an error included', async () => {
-  const h = await harness(inObjects);
+  const h = await harness();
   try {
     const key = bytes('A');
     const states = async (what: string, status: number, pending: Promise<Reply>) => {
@@ -1056,18 +863,19 @@ test('a fetch answers with at most 128 entries', async () => {
 test("a fetch reads its keys in the request's order and stops after 129 rows", async () => {
   const h = await harness({ log: true });
   try {
-    // 64 keys of 8 entries each, whose rows hold their values: `07#3` is the third entry of key 7.
+    // 64 keys of 8 entries each: `07#3` is the value of the third entry of key 7.
+    const name = (i: number) => `key-${String(i).padStart(2, '0')}`;
+    const tag = (i: number, j: number) => `${String(i).padStart(2, '0')}#${j}`;
     await h.db
       .prepare(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 64),
         m(j) AS (SELECT 1 UNION ALL SELECT j + 1 FROM m WHERE j < 8)
-      INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at, value)
-      SELECT 'test', CAST(printf('key-%02d', i) AS BLOB), j, 'v2_/test/fill-' || i || '-' || j || '/value', 4, NULL, unixepoch(),
-        CAST(printf('%02d#%d', i, j) AS BLOB)
+      INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
+      SELECT 'test', CAST(printf('key-%02d', i) AS BLOB), j, 'v2_/test/fill-' || i || '-' || j || '/value', 4, NULL, unixepoch()
       FROM n, m`)
       .run();
     await recount(h.db);
-    const name = (i: number) => `key-${String(i).padStart(2, '0')}`;
-    const tag = (i: number, j: number) => `${String(i).padStart(2, '0')}#${j}`;
+    for (let i = 1; i <= 64; i++)
+      for (let j = 1; j <= 8; j++) await h.bucket.put(`v2_/test/fill-${i}-${j}/value`, tag(i, j));
     // The request names the keys in another order than the index holds them.
     const keys = Array.from({ length: 64 }, (_, i) => name(64 - i));
     const whole = (i: number) =>
@@ -1087,7 +895,8 @@ test("a fetch reads its keys in the request's order and stops after 129 rows", a
     const line = await h.logged(found);
     const rowsRead = line['d1_rows_read'] as number;
     assert.ok(rowsRead <= 17 * 2 + 129 + 8, `${rowsRead} rows`);
-    assert.equal(line['r2_operations'], 0);
+    // One R2 read for each entry of the answer, and none for the row past it.
+    assert.equal(line['r2_operations'], 128);
     // The keys it left out answer a fetch that names them first.
     assert.deepEqual(
       await read(h, keys.slice(16, 20)),
@@ -1162,7 +971,7 @@ test('a key lists its entries newest first, and each of them counts in entry_cou
 });
 
 test("a store past entries_per_key drops the key's least recently used entry", async () => {
-  const h = await harness(inObjects);
+  const h = await harness();
   try {
     await h.db.prepare("UPDATE scopes SET entries_per_key = 2 WHERE scope_id = 'test'").run();
     for (const value of ['one', 'two'])
@@ -2033,7 +1842,7 @@ test('a late record of a use revives no entry that expired, was purged or was di
 });
 
 test('an entry is hidden from fetch one and a half retentions after its recorded use, and Cron deletes it with its value object 600 seconds later', async () => {
-  const h = await harness(inObjects);
+  const h = await harness();
   try {
     const otherToken = await h.token({ aud: otherEndpoint });
     await ok(h.store(bytes('A'), bytes('a'), bytes('archive'), { blobName: 'named' }));
@@ -2129,7 +1938,7 @@ test('Cron expires at most GC_BATCH_SIZE entries a run', async () => {
 });
 
 test('an entry that a store drops leaves its value object to garbage, also when it expired long before', async () => {
-  const h = await harness(inObjects);
+  const h = await harness();
   try {
     await h.db
       .prepare("UPDATE scopes SET entries_per_key = 1, entry_limit = 2 WHERE scope_id = 'test'")
@@ -2256,7 +2065,7 @@ test('a store that the clock puts in the second of a purge, or before it, is vis
 });
 
 test('Cron removes what a purge withdrew once the purge is 600 seconds old', async () => {
-  const h = await harness(inObjects);
+  const h = await harness();
   try {
     await ok(h.store(bytes('A'), bytes('a'), bytes('archive'), { blobName: 'named' }));
     await ok(h.store(bytes('B'), bytes('b')));
@@ -2373,7 +2182,7 @@ test('a namespace at its entry limit drops exactly its least recently used entry
 });
 
 test('a store into a namespace over a lowered entry limit drops exactly the excess, least recently used first', async () => {
-  const h = await harness(inObjects);
+  const h = await harness();
   try {
     const keys = ['A', 'B', 'C', 'D', 'E'];
     for (const key of keys) await ok(h.store(bytes(key), bytes(key.toLowerCase())));
@@ -2560,7 +2369,7 @@ test("the deployment's limits make the namespace that holds the most give up its
 });
 
 test('the counters equal what the rows hold after stores, replacements, evictions, a purge and Cron runs, and the bucket holds the objects they name', async () => {
-  const h = await harness(inObjects);
+  const h = await harness();
   try {
     const otherToken = await h.token({ aud: otherEndpoint });
     await h.db
@@ -2727,7 +2536,7 @@ test('the counters equal what the rows hold after stores, replacements, eviction
 });
 
 test('a failed store keeps its reservation and its objects until Cron removes them after the lease and the grace period', async () => {
-  const h = await harness({ limits: { ...reserving.limits, ...inObjects.limits } });
+  const h = await harness(reserving);
   const exp = Math.floor(Date.now() / 1000) + 300;
   try {
     await ok(h.store(bytes('K'), bytes('kept')));
@@ -2806,7 +2615,7 @@ test('a failed store keeps its reservation and its objects until Cron removes th
 });
 
 test('a small store has no upload: one that fails changes no row, and deletes the objects it wrote', async () => {
-  const h = await harness(inObjects);
+  const h = await harness();
   try {
     await ok(h.store(bytes('K'), bytes('kept')));
     const [kept] = await objects(h);
@@ -2834,7 +2643,7 @@ test('a small store has no upload: one that fails changes no row, and deletes th
 test('a store as long as `unreserved` has no upload, and a store one byte longer reserves its whole length', async () => {
   // The default, 64 KiB, and a limit that a deployment lowered.
   for (const unreserved of [defaults.unreserved, 512]) {
-    const h = await harness({ limits: { unreserved, ...inObjects.limits } });
+    const h = await harness({ limits: { unreserved } });
     try {
       // Bytes without a name fail a store after it wrote them. The shorter store has no upload, and
       // deletes its objects.
@@ -2869,7 +2678,7 @@ test('a store as long as `unreserved` has no upload, and a store one byte longer
 });
 
 test('a small store into a namespace at its byte limit is taken, and the namespace then drops its least recently used entries until it fits, never the new entry', async () => {
-  const h = await harness(inObjects);
+  const h = await harness();
   // The namespace holds exactly what its limit allows.
   const fill = () =>
     h.db.prepare("UPDATE scopes SET byte_limit = charged_bytes WHERE scope_id = 'test'").run();
@@ -3202,7 +3011,7 @@ test('the publication guard refuses an upload whose lease, token or policy ended
 });
 
 test('a publication that its guard refuses adds no entry, moves no blob name, drops no entry of its key and keeps its upload', async () => {
-  const h = await harness(inObjects);
+  const h = await harness();
   const exp = Math.floor(Date.now() / 1000) + 300;
   try {
     // The key holds two entries, and the first of them names a blob. Its namespace then keeps one
@@ -3297,7 +3106,7 @@ test('a publication that its guard refuses adds no entry, moves no blob name, dr
 });
 
 test('the publication of a small store is refused by an expired token, a changed policy or a closed switch, and changes no row', async () => {
-  const h = await harness(inObjects);
+  const h = await harness();
   const now = Math.floor(Date.now() / 1000);
   try {
     // The key holds two entries, and the first of them names a blob. Its namespace then keeps one
@@ -3594,7 +3403,7 @@ test('malformed stores reserve and publish nothing', async () => {
 });
 
 test('a fetch leaves out an entry whose value object is gone, and deletes its row after the response', async () => {
-  const h = await harness(inObjects);
+  const h = await harness();
   try {
     await ok(h.store(bytes('A'), bytes('one')));
     await ok(h.store(bytes('A'), bytes('two'), bytes('archive'), { blobName: 'named' }));
@@ -3637,7 +3446,7 @@ test('a fetch leaves out an entry whose value object is gone, and deletes its ro
 });
 
 test('a fetch is 404 when no entry it finds has a value object', async () => {
-  const h = await harness(inObjects);
+  const h = await harness();
   try {
     for (const key of ['A', 'B', 'C']) await ok(h.store(bytes(key), bytes(key.toLowerCase())));
     for (const { value_object } of await rows<{ value_object: string }>(

@@ -69,11 +69,6 @@ CREATE TABLE blobs (
 -- foreign key ties it to `blobs`: deleting a blob would then search the namespace's entries for
 -- rows that name it, by a plan that reads all of them. The publication's guard and the
 -- `release_entry` trigger keep every entry's blob in place inside their transactions.
--- `value` holds a value of at most 4 KiB, and R2 then has no object for it. `value_object` names
--- the entry either way: a key's `seq` can come back after its newest entry left, and the name
--- tells the entry that holds it from the one that held it before. With `value` null, the name is
--- the R2 object that holds the value. `value` comes last, so that a statement which reads the
--- other columns leaves the value's pages alone.
 CREATE TABLE entries (
   scope_id TEXT NOT NULL REFERENCES scopes(scope_id),
   key BLOB NOT NULL CHECK (typeof(key) = 'blob'),
@@ -82,7 +77,6 @@ CREATE TABLE entries (
   value_size INTEGER NOT NULL CHECK (value_size >= 0),
   blob TEXT,
   used_at INTEGER NOT NULL,
-  value BLOB CHECK (value IS NULL OR (typeof(value) = 'blob' AND length(value) = value_size)),
   PRIMARY KEY (scope_id, key, seq)
 ) WITHOUT ROWID;
 CREATE INDEX entries_used ON entries(scope_id, used_at);
@@ -125,10 +119,10 @@ CREATE TRIGGER release_blob AFTER DELETE ON blobs BEGIN
   INSERT OR IGNORE INTO garbage (delete_after, object) VALUES (unixepoch() + 600, OLD.object);
 END;
 -- Every way an entry leaves runs this: a store past the key's limit, a full namespace, expiry and
--- a purge. Its value object goes after the grace period, unless cleanup deleted it already or the
--- row held the value, which has no object then. Its blob goes with the last entry that names it,
--- in the same transaction, so a blob that is leaving gains no entry. The first statement
--- uncharges the entry and, when the last statement is about to delete the blob, the blob's bytes.
+-- a purge. Its value object goes after the grace period, unless cleanup deleted it already. Its
+-- blob goes with the last entry that names it, in the same transaction, so a blob that is leaving
+-- gains no entry. The first statement uncharges the entry and, when the last statement is about
+-- to delete the blob, the blob's bytes.
 CREATE TRIGGER release_entry AFTER DELETE ON entries BEGIN
   UPDATE scopes SET entry_count = entry_count - 1,
     charged_bytes = charged_bytes - OLD.value_size - coalesce((
@@ -138,7 +132,7 @@ CREATE TRIGGER release_entry AFTER DELETE ON entries BEGIN
     WHERE scope_id = OLD.scope_id;
   INSERT OR IGNORE INTO garbage (delete_after, object)
     SELECT unixepoch() + 600, OLD.value_object
-    WHERE OLD.value IS NULL AND coalesce((SELECT objects_deleted FROM cleanup), 0) = 0;
+    WHERE coalesce((SELECT objects_deleted FROM cleanup), 0) = 0;
   DELETE FROM blobs WHERE scope_id = OLD.scope_id AND name = OLD.blob
     AND NOT EXISTS (SELECT 1 FROM entries WHERE scope_id = OLD.scope_id AND blob = OLD.blob);
 END;

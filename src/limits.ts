@@ -31,8 +31,8 @@ export const PROTOCOL_HEADER = 'VP-Remote-Cache-Protocol';
 // D1 statement, which takes 100.
 export const FETCH_KEYS = 64;
 // A fetch answers with at most this many entries, unless its first key with entries holds more.
-// Each entry whose value is an R2 object costs an R2 read. The statement that reads a fetch's keys
-// returns one row more and stops, so it holds 129 values of `inline` bytes at most.
+// Each entry costs an R2 read. The statement that reads a fetch's keys returns one row more and
+// stops.
 export const FETCH_ENTRIES = 128;
 // A fetch that returns an entry counts as a use of it. In a namespace within a fifth of a limit,
 // the use is recorded when the recorded time is this old, or a seventh of a retention under a
@@ -62,15 +62,6 @@ export const defaults = {
   // entry, which saves two written rows and a round trip to D1. Until it publishes, its bytes are
   // outside the namespace's byte limit.
   unreserved: 64 * 1024,
-  // A value of at most this many bytes lives in its entry's row in D1, and a longer one in an R2
-  // object. A store of such a value writes no object for it, a fetch reads it with the row, and
-  // the entry leaves without an object to delete.
-  // - 4 KiB holds an index entry, whose selector is 2 KiB at most, and D1 bills a row the same
-  //   whatever its size.
-  // - The database holds the bytes: up to 4.7 KiB an entry, 95 MB for 20,000 entries. A deployment
-  //   whose database nears its size limit lowers this, and 0 puts every value that has bytes in
-  //   R2. An entry keeps its value where its store put it.
-  inline: 4 * 1024,
   headers: 8 * 1024,
   deadlineMs: 120_000,
 };
@@ -85,8 +76,7 @@ export function limitsFrom(raw: string): Limits {
     if (
       !Object.hasOwn(defaults, name) ||
       !Number.isSafeInteger(value) ||
-      // `inline` alone takes 0, which keeps the bytes of every value out of the database.
-      value < (name === 'inline' ? 0 : 1) ||
+      value <= 0 ||
       value > defaults[name as keyof Limits]
     ) {
       throw new Error('Limits must be positive integers no larger than the tested defaults');
