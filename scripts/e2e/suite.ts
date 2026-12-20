@@ -65,6 +65,28 @@ function newest(result: Record<string, unknown>): Entry {
   return entries(result)[0]!;
 }
 
+const FAILED = 'Cloudflare e2e failed: ';
+
+// What a failed check tells the job log beyond its name. A log carries no request header, token
+// or server body, as a report carries none, so the detail is:
+// - the message of an assertion, when the suite wrote it: an unexpected status, for example,
+// - the name of the comparison otherwise, since Node writes that message from the two values,
+// - the name of another error and the code of its cause, such as a request that failed,
+// each with the lines of this file that the failure passed through.
+export function failureDetail(error: unknown): string {
+  if (!(error instanceof Error) || !error.message.startsWith(FAILED)) return '';
+  const cause = error.cause;
+  if (!(cause instanceof Error)) return '';
+  const lines = new Set(
+    [...(cause.stack ?? '').matchAll(/suite\.ts:(\d+)/g)].map((match) => `suite.ts:${match[1]}`),
+  );
+  const at = lines.size ? ` at ${[...lines].slice(0, 3).join(' < ')}` : '';
+  if (cause instanceof assert.AssertionError)
+    return (cause.generatedMessage ? `assertion ${cause.operator}` : cause.message) + at;
+  const code = (cause.cause as { code?: unknown } | undefined)?.code;
+  return `${cause.name}${typeof code === 'string' ? ` ${code}` : ''}${at}`;
+}
+
 export async function runSuite(options: Options): Promise<Report> {
   const { origin, admin, deployment } = options;
   const report: Report = {
@@ -97,7 +119,7 @@ export async function runSuite(options: Options): Promise<Report> {
             : 'Request or administration failed',
       });
       await options.record?.(report);
-      throw new Error(`Cloudflare e2e failed: ${name}`, { cause: error });
+      throw new Error(`${FAILED}${name}`, { cause: error });
     }
     await options.record?.(report);
     return result;

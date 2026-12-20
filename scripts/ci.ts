@@ -13,7 +13,7 @@ import { productionTarget } from './ci/production.ts';
 import { removeDeployment, type Objects } from './ci/remove.ts';
 import { ApiError, operatorIO, query, type Config } from './operator.ts';
 import { retireTestData, seedManual, type Admin } from './e2e/fixtures.ts';
-import { runSuite, type Report } from './e2e/suite.ts';
+import { failureDetail, runSuite, type Report } from './e2e/suite.ts';
 import { readJson, readStart } from './http.ts';
 
 const resultsDir = new URL('../e2e-results/', import.meta.url);
@@ -386,6 +386,9 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     else throw new Error('Use deploy staging, deploy production, test, or remove');
   } catch (error) {
     console.error(error instanceof Error ? error.message : 'Cloudflare CI failed');
+    // What a failed check of the deployed suite got, and where.
+    const detail = failureDetail(error);
+    if (detail) console.error(detail);
     process.exitCode = 1;
   }
 }

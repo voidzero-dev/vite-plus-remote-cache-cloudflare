@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { test } from 'vite-plus/test';
 import { harness } from './helpers.ts';
-import { runSuite, type Report } from '../scripts/e2e/suite.ts';
+import { failureDetail, runSuite, type Report } from '../scripts/e2e/suite.ts';
 import { retireTestData, seedManual, type Admin } from '../scripts/e2e/fixtures.ts';
 import { githubTokens, settingsFrom } from '../scripts/ci.ts';
 
@@ -232,6 +232,73 @@ test('the suite checks the read limit only of a deployment that has one, and fai
       ],
     );
     assert.equal(recorded!.results.at(-1)!.error, 'Assertion failed');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a failed check tells the job log the status it got and where the suite failed, and no header or body', async () => {
+  const h = await harness({
+    deploymentId: 'suite-local',
+    namespaces: ['test', 'other', 'e2e', 'manual', 'limited'],
+  });
+  try {
+    await staging(h);
+    const { admin } = administrator(h);
+    await seedManual(admin, 'suite-local');
+    const send = requests(h);
+    // The suite against a deployment whose answer to the manual fixture's fetch is replaced.
+    const failure = async (answer: (response: Response) => Response | Promise<Response>) => {
+      try {
+        await runSuite({
+          origin: 'https://cache.example.com',
+          deployment: 'suite-local',
+          admin,
+          writes: false,
+          full: false,
+          cron: false,
+          pollMs: 1,
+          token: (aud) => h.token({ aud, event_name: 'workflow_dispatch' }),
+          async request(url, init) {
+            const response = await send(url, init);
+            return url.endsWith('/projects/manual/fetch') ? answer(response) : response;
+          },
+        });
+      } catch (error) {
+        assert.match((error as Error).message, /^Cloudflare e2e failed: manual verification/);
+        return failureDetail(error);
+      }
+      return assert.fail('The suite passed');
+    };
+    const secret = 'secret-body-and-header';
+    // An unexpected status: the suite's own message names the route and the status.
+    const status = await failure(
+      (response) =>
+        new Response(secret, { status: 503, headers: [...response.headers, ['X-Secret', secret]] }),
+    );
+    assert.match(
+      status,
+      /^manual\/fetch: unexpected HTTP status 503, expected 200 at suite\.ts:\d+( < suite\.ts:\d+)*$/,
+    );
+    // A header that differs: Node writes that message from the two values, so the log gets the
+    // comparison's name and its place alone.
+    const header = await failure((response) => {
+      const headers = new Headers(response.headers);
+      headers.set('Cache-Control', secret);
+      return new Response(response.body, { status: response.status, headers });
+    });
+    assert.match(header, /^assertion strictEqual at suite\.ts:\d+( < suite\.ts:\d+)*$/);
+    // A request that fails: the error's name and the code of its cause.
+    const network = await failure(() => {
+      throw new TypeError(`fetch failed ${secret}`, {
+        cause: Object.assign(new Error(secret), { code: 'EPIPE' }),
+      });
+    });
+    assert.match(network, /^TypeError EPIPE( at suite\.ts:\d+( < suite\.ts:\d+)*)?$/);
+    for (const detail of [status, header, network]) assert.ok(!detail.includes(secret), detail);
+    // Another error tells nothing.
+    assert.equal(failureDetail(new Error('Use deploy staging', { cause: new Error(secret) })), '');
+    assert.equal(failureDetail('text'), '');
   } finally {
     await h.close();
   }
