@@ -15,6 +15,7 @@
     "operator": "vpx scripts/operator.ts",
     "benchmark": "vpx scripts/benchmark.ts",
     "ci:deploy": "vpx scripts/ci.ts deploy",
+    "ci:remove": "vpx scripts/ci.ts remove",
     "e2e": "vpx scripts/ci.ts test"
   },
   "dependencies": {

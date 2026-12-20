@@ -11,6 +11,8 @@ permissions:
   contents: read
 
 # All PRs and main share staging. Finish deployment, smoke tests, and notification before replacing it.
+# A pull request that deploys to resources of its own waits in the same group, so two runs of one
+# pull request never use those resources at once.
 concurrency:
   group: remote-cache-staging
   cancel-in-progress: false
@@ -31,32 +33,35 @@ jobs:
       contents: read
       pull-requests: read
     outputs:
-      staging: ${{ steps.staging.outputs.allowed }}
+      own: ${{ steps.staging.outputs.own }}
     steps:
       # Staging has one database, and main's code must keep working with it. A migration reaches
-      # staging from main only: a pull request that changes one runs the local checks alone.
-      # The deploy job runs only when this step says `true`, so a failure here deploys nothing.
-      - name: Decide whether this run may deploy to shared staging
+      # staging from main only: a pull request that changes one deploys to a Worker, a database and
+      # a bucket of its own, which its run removes.
+      # The deploy job runs only when this step says `true` or `false`, so a failure here deploys
+      # nothing.
+      - name: Decide whether this run deploys to shared staging or to resources of its own
         id: staging
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
           script: |
-            let allowed = true;
+            let own = false;
             if (context.eventName === 'pull_request') {
               const files = await github.paginate(github.rest.pulls.listFiles, {
                 ...context.repo, pull_number: context.issue.number, per_page: 100,
               });
               // GitHub lists at most 3000 files of a pull request. Past that the list may be cut.
-              allowed = files.length < 3000 && !files.some((file) =>
+              own = files.length >= 3000 || files.some((file) =>
                 [file.filename, file.previous_filename].some((name) => name?.startsWith('migrations/')));
-              if (!allowed) {
+              if (own) {
                 await core.summary.addHeading('Remote cache staging').addRaw(
                   'This pull request changes migrations/. Staging has one database, shared by main and every pull request, ' +
-                  'so a migration reaches it from main only. No live deployment passed verification for this PR.'
+                  'so a migration reaches it from main only. This run deploys to a Worker, a database and a bucket of its own, ' +
+                  'runs the smoke tests there and removes them.'
                 ).write();
               }
             }
-            core.setOutput('allowed', String(allowed));
+            core.setOutput('own', String(own));
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.REMOTE_CACHE_SOURCE_SHA }}
@@ -90,18 +95,22 @@ jobs:
     # the Cloudflare credentials, like fork PRs.
     if: >-
       vars.REMOTE_CACHE_DEPLOY_ENABLED == 'true' &&
-      needs.check.outputs.staging == 'true' &&
+      (needs.check.outputs.own == 'true' || needs.check.outputs.own == 'false') &&
       github.event.pull_request.user.type != 'Bot' &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
       (github.event_name != 'workflow_dispatch' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 25
     permissions:
       contents: read
       id-token: write
       pull-requests: read
     outputs:
       endpoint: ${{ steps.deploy.outputs.endpoint }}
+    env:
+      # The number of a pull request that deploys to resources of its own, named after it. Empty
+      # for every other run, which uses shared staging.
+      REMOTE_CACHE_ISOLATED_PR: ${{ needs.check.outputs.own == 'true' && github.event.pull_request.number || '' }}
     steps:
       - name: Check that the PR still selects this commit
         if: github.event_name == 'pull_request'
@@ -123,7 +132,7 @@ jobs:
           cache-save: ${{ github.ref_name == (github.event.repository.default_branch || 'main') }}
           run-install: |
             - args: ['--frozen-lockfile', '--ignore-scripts']
-      - name: Create or update persistent staging resources
+      - name: Create or update the deployment's resources
         id: deploy
         run: vp run ci:deploy staging
         env:
@@ -132,8 +141,15 @@ jobs:
           # Setup looks up each bound repository on the GitHub API. Unauthenticated requests share
           # the runner address's rate limit. Reading a public repository needs no job permission.
           GITHUB_TOKEN: ${{ github.token }}
-      - name: Run smoke tests against the staging Worker, D1, and R2
+      - name: Run smoke tests against the deployed Worker, D1, and R2
         run: vp run e2e
+        env:
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+      # Also after a failed deployment or failed smoke tests: the resources exist either way.
+      - name: Remove the pull request's own deployment
+        if: always() && env.REMOTE_CACHE_ISOLATED_PR != '' && steps.deploy.outcome != 'skipped'
+        run: vp run ci:remove
         env:
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
@@ -161,7 +177,7 @@ jobs:
         env:
           DEPLOY_RESULT: ${{ needs.deploy.result }}
           CHECK_RESULT: ${{ needs.check.result }}
-          STAGING_ALLOWED: ${{ needs.check.outputs.staging }}
+          OWN_DEPLOYMENT: ${{ needs.check.outputs.own }}
           DEPLOY_ENDPOINT: ${{ needs.deploy.outputs.endpoint }}
         with:
           script: |
@@ -172,8 +188,16 @@ jobs:
             const run = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/actions/runs/${context.runId}`;
             const docs = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/blob/${pr.head.sha}/docs/e2e-plan.md`;
             const passed = process.env.DEPLOY_RESULT === 'success';
+            const own = process.env.OWN_DEPLOYMENT === 'true';
+            const why = `This pull request changes \`migrations/\`. Staging has one database, shared by main and every pull request, ` +
+              `so a migration reaches it from main only. `;
             let status;
-            if (passed) {
+            if (passed && own) {
+              status = why + `This run deployed to a Worker, a database and a bucket of its own, and removed them after the smoke tests passed there. ` +
+                `The tests cover public reads, rejected writes, authorized HTTP stores with the pull request's own token, and maximum payloads. ` +
+                `Nothing is left to verify by hand: download the **remote-cache-e2e-${context.runId}-${process.env.GITHUB_RUN_ATTEMPT}** artifact ` +
+                `from the [workflow run](${run}) for \`report.json\`. Shared staging is unchanged.`;
+            } else if (passed) {
               const endpoint = process.env.DEPLOY_ENDPOINT;
               const expected = `https://${process.env.REMOTE_CACHE_RESOURCE_PREFIX}-staging.${process.env.REMOTE_CACHE_WORKERS_SUBDOMAIN}.workers.dev/projects/manual`;
               if (endpoint !== expected) throw new Error('Unexpected deployment endpoint');
@@ -186,12 +210,12 @@ jobs:
                 `Compare the deployment ID in the response with the artifact before manual verification. Closing this PR does not remove staging.`;
             } else if (process.env.CHECK_RESULT !== 'success') {
               status = `The source checks did not pass. No verified Cloudflare staging deployment is ready. See the [workflow run](${run}).`;
-            } else if (process.env.STAGING_ALLOWED !== 'true') {
-              status = `This pull request changes \`migrations/\`. Staging has one database, shared by main and every pull request, ` +
-                `so a migration reaches it from main only. The local checks passed. No live deployment passed verification.`;
             } else if (process.env.DEPLOY_RESULT === 'skipped') {
               status = `Cloudflare deployment is disabled. Configure the repository secrets and variables described in the [e2e plan](${docs}), ` +
                 `then set \`REMOTE_CACHE_DEPLOY_ENABLED=true\` and rerun this workflow. No live deployment passed verification.`;
+            } else if (own) {
+              status = why + `This run deployed to a Worker, a database and a bucket of its own. The deployment, the smoke tests or the removal of those resources failed. ` +
+                `See the [workflow run](${run}): its summary says what the removal left. Shared staging is unchanged.`;
             } else {
               status = `Cloudflare deployment or e2e verification failed. The staging deployment is not marked ready. See the [workflow run](${run}).`;
             }

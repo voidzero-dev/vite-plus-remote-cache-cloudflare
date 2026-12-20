@@ -497,7 +497,7 @@ Cron runs every five minutes, as before, and does three jobs. Each is safe to re
 - **Version 1 objects** leave a day or two after the upgrade, through the per-namespace lifecycle rules.
 - **Version 1 clients** get the `400` of section 3 from then on. Repositories upgrade Vite+ before or after the server: a version 2 client falls back to version 1 requests against a version 1 server.
 - **No rollback past the migration.** A Worker bundle from before it can't run on the new schema.
-- **Staging is one database, shared by `main` and every pull request.** A pull request's run that applies a migration changes the schema under `main`'s Worker. The staging workflow therefore runs a pull request that changes `migrations/` through the local checks and deploys nothing. The migration reaches staging when it merges.
+- **Staging is one database, shared by `main` and every pull request.** A pull request's run that applies a migration changes the schema under `main`'s Worker. The staging workflow therefore deploys a pull request that changes `migrations/` to a Worker, a database and a bucket of its own, runs the deployed suite there with the pull request's token, and removes them. The migration reaches staging when it merges.
 - **The migration file changes in place until it merges.** A database that applied an earlier draft of it has to be recreated. Shared staging did, once, before the workflow had that rule.
 
 ## 11. Costs and risks

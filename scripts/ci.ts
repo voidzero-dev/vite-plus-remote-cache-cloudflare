@@ -10,6 +10,7 @@ import {
   type RunContext,
 } from './ci/deploy.ts';
 import { productionTarget } from './ci/production.ts';
+import { removeDeployment, type Objects } from './ci/remove.ts';
 import { ApiError, operatorIO, query, type Config } from './operator.ts';
 import { retireTestData, seedManual, type Admin } from './e2e/fixtures.ts';
 import { runSuite, type Report } from './e2e/suite.ts';
@@ -21,8 +22,15 @@ interface Settings extends RunContext {
   name: string;
   subdomain: string;
   origin: string;
+  // Whether the run's own token stores: a push to the default branch, or a pull request on a
+  // deployment of its own.
   writes: boolean;
   profile: 'free' | 'paid';
+  // The number of the pull request whose run deploys to a Worker, a database and a bucket of its
+  // own, and removes them. The workflow sets it for a pull request that changes `migrations/`:
+  // staging has one database, shared by the default branch and every pull request, so such a
+  // pull request must not migrate it.
+  isolated?: number;
 }
 
 export function settingsFrom(env: Record<string, string | undefined>): Settings {
@@ -39,7 +47,6 @@ export function settingsFrom(env: Record<string, string | undefined>): Settings 
     throw new Error(
       'Set REMOTE_CACHE_WORKERS_SUBDOMAIN to the account subdomain, without workers.dev',
     );
-  const name = `${prefix}-staging`;
   const context = runContext(env);
   const defaultBranch = env['REMOTE_CACHE_DEFAULT_BRANCH'];
   if (!['pull_request', 'push', 'workflow_dispatch'].includes(context.event))
@@ -47,7 +54,14 @@ export function settingsFrom(env: Record<string, string | undefined>): Settings 
   const onDefaultBranch = context.ref === `refs/heads/${defaultBranch}`;
   if (context.event !== 'pull_request' && !onDefaultBranch)
     throw new Error('Push and manual staging deployments require the default branch');
-  const writes = context.event === 'push' && onDefaultBranch;
+  const number = env['REMOTE_CACHE_ISOLATED_PR'];
+  if (number && (!/^[1-9][0-9]{0,6}$/.test(number) || context.event !== 'pull_request'))
+    throw new Error("A deployment of its own belongs to a pull request's run and its number");
+  const isolated = number ? Number(number) : undefined;
+  const name = isolated === undefined ? `${prefix}-staging` : `${prefix}-pr${isolated}`;
+  // On a deployment of its own a pull request's token stores: the namespaces take pull request
+  // uploads, and no other run shares the data.
+  const writes = (context.event === 'push' && onDefaultBranch) || isolated !== undefined;
   return {
     ...context,
     name,
@@ -55,6 +69,7 @@ export function settingsFrom(env: Record<string, string | undefined>): Settings 
     origin: `https://${name}.${subdomain}.workers.dev`,
     writes,
     profile,
+    ...(isolated === undefined ? {} : { isolated }),
   };
 }
 
@@ -115,6 +130,62 @@ export function cloudflareAdmin(config: Config): Admin {
       await object(key, 'DELETE');
     },
     exists: (key) => object(key, 'GET'),
+  };
+}
+
+// Every object of the deployment's bucket, through the authenticated Cloudflare API.
+export function cloudflareObjects(config: Config): Objects {
+  const account = process.env['CLOUDFLARE_ACCOUNT_ID'];
+  const token = process.env['CLOUDFLARE_API_TOKEN'];
+  if (!account || !/^[a-f0-9]{32}$/.test(account) || !token)
+    throw new Error('Cloudflare staging credentials are required');
+  const bucket = config.r2_buckets[0]!.bucket_name;
+  async function call(path: string, method: string): Promise<Response> {
+    const response = await fetch(
+      `https://api.cloudflare.com/client/v4/accounts/${account}/r2/buckets/${bucket}/objects${path}`,
+      {
+        method,
+        headers: { Authorization: `Bearer ${token}` },
+        redirect: 'error',
+        signal: AbortSignal.timeout(60000),
+      },
+    );
+    if (!response.ok && !(method === 'DELETE' && response.status === 404))
+      throw new ApiError(
+        response.status,
+        `${method} /r2/buckets/${bucket}/objects`,
+        await readStart(response),
+      );
+    return response;
+  }
+  return {
+    async list() {
+      const keys: string[] = [];
+      const seen = new Set<string>();
+      let cursor: string | undefined;
+      // A page holds 1,000 keys. A cursor is followed while it is new, for 100 pages at most.
+      do {
+        if (cursor) seen.add(cursor);
+        const query = new URLSearchParams({ per_page: '1000', ...(cursor ? { cursor } : {}) });
+        const page = (await readJson(
+          await call(`?${query.toString()}`, 'GET'),
+          4 * 1024 * 1024,
+          'The object list exceeds its limit',
+        )) as { result?: { key?: unknown }[]; result_info?: { cursor?: unknown } };
+        const found = (page.result ?? []).flatMap((object) =>
+          typeof object.key === 'string' ? [object.key] : [],
+        );
+        keys.push(...found);
+        const next = page.result_info?.cursor;
+        cursor =
+          found.length && typeof next === 'string' && next && !seen.has(next) ? next : undefined;
+      } while (cursor && seen.size < 100);
+      return keys;
+    },
+    async delete(key) {
+      const response = await call(`/${key.split('/').map(encodeURIComponent).join('/')}`, 'DELETE');
+      await response.body?.cancel();
+    },
   };
 }
 
@@ -255,7 +326,9 @@ async function verify(settings: Settings): Promise<void> {
       ...(settings.event === 'pull_request' && process.env['GITHUB_HEAD_REF']
         ? { pullRequest: process.env['GITHUB_HEAD_REF'] }
         : {}),
-      full: false,
+      // Shared staging has a byte budget that other runs use, so the maximum payloads run on a
+      // deployment of the pull request's own only.
+      full: settings.isolated !== undefined,
       cron: false,
       ...(limit === undefined ? {} : { readLimit: limit }),
       async record(value) {
@@ -276,6 +349,30 @@ async function verify(settings: Settings): Promise<void> {
   }
 }
 
+// Remove the deployment that this pull request's run made for itself, and say what it held.
+async function remove(settings: Settings): Promise<void> {
+  if (settings.isolated === undefined)
+    throw new Error("Only a pull request's own deployment can be removed");
+  const lines: string[] = [];
+  try {
+    const config = await operatorIO.readConfig();
+    checkConfig(config, settings);
+    await removeDeployment(config, operatorIO, cloudflareObjects(config), (line) => {
+      console.log(line);
+      lines.push(line);
+    });
+  } finally {
+    if (process.env['GITHUB_STEP_SUMMARY'])
+      await appendFile(
+        process.env['GITHUB_STEP_SUMMARY'],
+        `### Removal of the pull request's own deployment\n\n${
+          lines.join('\n') ||
+          'Nothing was removed. A later run of this pull request removes what this one created.'
+        }\n`,
+      );
+  }
+}
+
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
     const [command, target] = process.argv.slice(2);
@@ -285,7 +382,8 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const context = runContext(process.env);
       await reportDeployment(await deployTarget(productionTarget(context), context));
     } else if (command === 'test') await verify(settingsFrom(process.env));
-    else throw new Error('Use deploy staging, deploy production, or test');
+    else if (command === 'remove') await remove(settingsFrom(process.env));
+    else throw new Error('Use deploy staging, deploy production, test, or remove');
   } catch (error) {
     console.error(error instanceof Error ? error.message : 'Cloudflare CI failed');
     process.exitCode = 1;

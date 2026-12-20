@@ -15,7 +15,8 @@ export interface Result {
 export interface Report {
   deployment: string;
   endpoint: string;
-  mode: 'push' | 'read-only';
+  // `pull-request`: the run's pull request token stores, on a deployment of the pull request's own.
+  mode: 'push' | 'pull-request' | 'read-only';
   started_at: string;
   results: Result[];
 }
@@ -69,7 +70,11 @@ export async function runSuite(options: Options): Promise<Report> {
   const report: Report = {
     deployment,
     endpoint: `${origin}/projects/e2e`,
-    mode: options.writes ? 'push' : 'read-only',
+    mode: options.writes
+      ? options.pullRequest === undefined
+        ? 'push'
+        : 'pull-request'
+      : 'read-only',
     started_at: new Date().toISOString(),
     results: [],
   };

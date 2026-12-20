@@ -7,11 +7,21 @@ import { githubTokens, settingsFrom } from '../scripts/ci.ts';
 
 // The event of a run decides what its token may do. A manual run's is refused, a pull request's
 // stores while the namespace takes pull request uploads, and a push's stores.
+// A pull request that deploys to resources of its own runs the store checks with its own token,
+// and the maximum payloads: nothing else uses those resources.
 const modes = [
   { mode: 'manual smoke', event: 'workflow_dispatch', full: false, checks: 11, runs: 2 },
   { mode: 'pull request smoke', event: 'pull_request', full: false, checks: 13, runs: 2 },
   { mode: 'push smoke', event: 'push', full: false, checks: 18, runs: 2 },
-  { mode: 'push full', event: 'push', full: true, checks: 19, runs: 1 },
+  { mode: 'push full', event: 'push', full: true, cron: true, checks: 19, runs: 1 },
+  {
+    mode: 'pull request on a deployment of its own',
+    event: 'pull_request',
+    stores: true,
+    full: true,
+    checks: 20,
+    runs: 1,
+  },
 ];
 // The limit on anonymous reads of the local deployment, in keys a minute: 32 fetches of 64 keys.
 // Every request of a run comes from one address, and the other checks read far fewer keys of a
@@ -85,9 +95,9 @@ async function staging(h: Harness): Promise<void> {
       .run();
 }
 
-for (const { mode, event, full, checks, runs } of modes)
+for (const { mode, event, full, checks, runs, cron = false, stores = false } of modes)
   test(`deployed HTTP suite runs against workerd: ${mode}`, async () => {
-    const writes = event === 'push';
+    const writes = event === 'push' || stores;
     const pullRequest = event === 'pull_request';
     const h = await harness({
       deploymentId: 'suite-local',
@@ -107,7 +117,7 @@ for (const { mode, event, full, checks, runs } of modes)
           writes,
           ...(pullRequest ? { pullRequest: 'feature/cache' } : {}),
           full,
-          cron: full,
+          cron,
           readLimit,
           cronTimeoutMs: 5000,
           pollMs: 1,
@@ -123,8 +133,13 @@ for (const { mode, event, full, checks, runs } of modes)
         });
         assert.equal(report.results.length, checks);
         assert.ok(report.results.every((result) => result.status === 'passed'));
+        assert.equal(report.mode, writes ? (pullRequest ? 'pull-request' : 'push') : 'read-only');
         assert.equal(
           report.results.some((result) => result.name.startsWith('real Cron')),
+          cron,
+        );
+        assert.equal(
+          report.results.some((result) => result.name.startsWith('maximum values')),
           full,
         );
         // Retirement expires the suite's entries and keeps the manual fixture.
@@ -302,6 +317,58 @@ test('CI shares persistent staging across events and only permits writes on defa
       settingsFrom({ ...env, GITHUB_EVENT_NAME, GITHUB_REF: 'refs/heads/feature' }),
     );
   assert.throws(() => settingsFrom({ ...env, GITHUB_EVENT_NAME: 'pull_request_target' }));
+});
+
+test('a pull request that changes migrations gets a deployment of its own, where its token stores', () => {
+  const env = {
+    REMOTE_CACHE_WORKERS_SUBDOMAIN: 'example',
+    GITHUB_REPOSITORY: 'owner/repo',
+    GITHUB_REPOSITORY_ID: '123',
+    REMOTE_CACHE_SOURCE_SHA: 'a'.repeat(40),
+    GITHUB_RUN_ID: '42',
+    GITHUB_RUN_ATTEMPT: '2',
+    REMOTE_CACHE_DEFAULT_BRANCH: 'main',
+    GITHUB_REF: 'refs/pull/718/merge',
+    GITHUB_EVENT_NAME: 'pull_request',
+  };
+  // Without the variable, and with it empty, the run uses shared staging and stores nothing.
+  for (const shared of [
+    settingsFrom(env),
+    settingsFrom({ ...env, REMOTE_CACHE_ISOLATED_PR: '' }),
+  ]) {
+    assert.equal(shared.name, 'vp-cache-ci-staging');
+    assert.equal(shared.isolated, undefined);
+    assert.equal(shared.writes, false);
+  }
+  const own = settingsFrom({ ...env, REMOTE_CACHE_ISOLATED_PR: '718' });
+  assert.equal(own.name, 'vp-cache-ci-pr718');
+  assert.equal(own.origin, 'https://vp-cache-ci-pr718.example.workers.dev');
+  assert.equal(own.isolated, 718);
+  assert.equal(own.writes, true);
+  assert.equal(
+    settingsFrom({
+      ...env,
+      REMOTE_CACHE_ISOLATED_PR: '9999999',
+      REMOTE_CACHE_RESOURCE_PREFIX: `${'a'.repeat(31)}-ci`,
+    }).name.length,
+    44,
+  );
+  // Another pull request gets other resources.
+  assert.equal(settingsFrom({ ...env, REMOTE_CACHE_ISOLATED_PR: '719' }).name, 'vp-cache-ci-pr719');
+  for (const number of ['0', '-1', '1.5', '007', 'main', '12345678', ' 718'])
+    assert.throws(() => settingsFrom({ ...env, REMOTE_CACHE_ISOLATED_PR: number }), /pull request/);
+  // Only a pull request's run has a deployment of its own.
+  for (const GITHUB_EVENT_NAME of ['push', 'workflow_dispatch'])
+    assert.throws(
+      () =>
+        settingsFrom({
+          ...env,
+          GITHUB_EVENT_NAME,
+          GITHUB_REF: 'refs/heads/main',
+          REMOTE_CACHE_ISOLATED_PR: '718',
+        }),
+      /pull request/,
+    );
 });
 
 test('OIDC requests use only GitHub, reject redirects, and reuse tokens only for the same audience', async () => {

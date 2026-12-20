@@ -4,6 +4,7 @@ import { URL } from 'node:url';
 import { test, vi } from 'vite-plus/test';
 import { cloudflareAdmin } from '../scripts/ci.ts';
 import { deployTarget, runContext, type Target } from '../scripts/ci/deploy.ts';
+import { removeDeployment, type Objects } from '../scripts/ci/remove.ts';
 import { parseRepositories, production, productionTarget } from '../scripts/ci/production.ts';
 import { readTemplate, type Config, type OperatorIO } from '../scripts/operator.ts';
 import { harness } from './helpers.ts';
@@ -428,4 +429,201 @@ test('a refused fixture object request names the request', async () => {
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
   }
+});
+
+// What `removeDeployment` does to a deployment named `name`, whose bucket holds `held`, and whose
+// rows name `named`.
+async function removal(
+  name: string,
+  held: string[],
+  named: string[],
+  fail: { list?: boolean; delete?: string; bucket?: boolean } = {},
+) {
+  const config = await readTemplate();
+  config.name = name;
+  config.d1_databases[0] = {
+    ...config.d1_databases[0]!,
+    database_name: name,
+    database_id: database,
+  };
+  config.r2_buckets[0] = { ...config.r2_buckets[0]!, bucket_name: name };
+  const log: string[] = [];
+  const notes: string[] = [];
+  const remaining = new Set(held);
+  const io: OperatorIO = {
+    async api(path, _method, body) {
+      if (path === `/d1/database/${database}/query`) {
+        const { sql } = body as { sql: string };
+        log.push(sql.startsWith('UPDATE deployment') ? 'disable' : 'named');
+        return [{ success: true, results: named.map((object) => ({ object })) }];
+      }
+      // Teardown asks whether each resource exists.
+      if (
+        [`/d1/database/${database}`, `/workers/workers/${name}`, `/r2/buckets/${name}`].includes(
+          path,
+        )
+      )
+        return {};
+      throw new Error(`Unexpected API request: ${path}`);
+    },
+    async github() {
+      throw new Error('Unexpected GitHub request');
+    },
+    async cf(args) {
+      const command = args.slice(0, args[0] === 'r2' ? 3 : 2).join(' ');
+      if (command === 'r2 buckets delete') {
+        if (fail.bucket || remaining.size) throw new Error('The bucket is not empty');
+      }
+      log.push(command);
+    },
+    async readConfig() {
+      return structuredClone(config);
+    },
+    async writeConfig() {
+      throw new Error('Unexpected configuration write');
+    },
+    async lifecycle() {
+      log.push('lifecycle');
+    },
+    print() {},
+  };
+  const objects: Objects = {
+    async list() {
+      if (fail.list) throw new Error('Injected list failure');
+      return [...remaining];
+    },
+    async delete(key) {
+      if (key === fail.delete) throw new Error('Injected delete failure');
+      remaining.delete(key);
+      log.push(`delete ${key}`);
+    },
+  };
+  let error: unknown;
+  try {
+    await removeDeployment(config, io, objects, (line) => notes.push(line));
+  } catch (caught) {
+    error = caught;
+  }
+  return { log, notes: notes.join('\n'), remaining: [...remaining], error };
+}
+
+test("removing a pull request's own deployment empties its bucket, then deletes its Worker, database and bucket", async () => {
+  const held = ['v2_/e2e/1/value', 'v2_/e2e/1/blob', 'v2_/other/2/value'];
+  const done = await removal('vp-cache-ci-pr718', held, held);
+  assert.equal(done.error, undefined);
+  assert.deepEqual(done.remaining, []);
+  // The objects go before teardown asks R2 to delete the bucket, which refuses one that holds any.
+  assert.deepEqual(done.log, [
+    'named',
+    'delete v2_/e2e/1/value',
+    'delete v2_/e2e/1/blob',
+    'delete v2_/other/2/value',
+    'disable',
+    'workers delete',
+    'lifecycle',
+    'd1 delete',
+    'r2 buckets delete',
+  ]);
+  assert.match(done.notes, /R2 held 3 objects, and a row named each of them/);
+  assert.match(done.notes, /Removed the Worker, the database and the bucket/);
+});
+
+test("removing a pull request's own deployment reports the objects that no row names", async () => {
+  const done = await removal(
+    'vp-cache-ci-pr718',
+    ['v2_/e2e/1/value', 'v2_/e2e/stray/blob'],
+    ['v2_/e2e/1/value', 'v2_/e2e/gone/value'],
+  );
+  assert.equal(done.error, undefined);
+  assert.deepEqual(done.remaining, []);
+  assert.match(done.notes, /R2 held 2 objects, and no row named 1 of them/);
+  assert.match(done.notes, /`v2_\/e2e\/stray\/blob`/);
+  // An empty bucket has nothing to compare.
+  const empty = await removal('vp-cache-ci-pr718', [], []);
+  assert.equal(empty.error, undefined);
+  assert.deepEqual(empty.log, [
+    'disable',
+    'workers delete',
+    'lifecycle',
+    'd1 delete',
+    'r2 buckets delete',
+  ]);
+});
+
+test("removing a pull request's own deployment still deletes the Worker and the database when its bucket can't be emptied", async () => {
+  for (const fail of [{ list: true }, { delete: 'v2_/e2e/1/blob' }]) {
+    const done = await removal(
+      'vp-cache-ci-pr718',
+      ['v2_/e2e/1/value', 'v2_/e2e/1/blob'],
+      [],
+      fail,
+    );
+    // The step fails, so the run says that something is left.
+    assert.ok(done.error instanceof Error);
+    assert.ok(done.log.includes('workers delete'));
+    assert.ok(done.log.includes('d1 delete'));
+    // Teardown installed the rule that empties the bucket, for a later run to delete it.
+    assert.ok(done.log.includes('lifecycle'));
+    assert.ok(!done.log.includes('r2 buckets delete'));
+  }
+});
+
+test('only a deployment that belongs to one pull request can be removed', async () => {
+  for (const name of [
+    'vp-cache-ci-staging',
+    'vp-cache-ci',
+    'vp-cache-ci-pr',
+    'vp-cache-ci-pr0',
+    'prod-cache',
+    'vp-cache-ci-pr718-x',
+  ]) {
+    const done = await removal(name, ['v2_/e2e/1/value'], []);
+    assert.ok(done.error instanceof Error, name);
+    assert.match((done.error as Error).message, /own deployment/);
+    assert.deepEqual(done.log, [], name);
+    assert.deepEqual(done.remaining, ['v2_/e2e/1/value'], name);
+  }
+  // The database and the bucket must carry the deployment's name too.
+  const config = await readTemplate();
+  config.name = 'vp-cache-ci-pr718';
+  await assert.rejects(
+    removeDeployment(
+      config,
+      {} as OperatorIO,
+      { list: async () => [], delete: async () => {} },
+      () => {},
+    ),
+    /own deployment/,
+  );
+});
+
+test('the staging workflow keeps a pull request that changes migrations away from shared staging, and removes what it deployed', async () => {
+  const workflow = await readFile(
+    new URL('../.github/workflows/remote-cache-deploy.yml', import.meta.url),
+    'utf8',
+  );
+  // The deploy job runs only when the check job answered, with `true` or `false`.
+  assert.match(
+    workflow,
+    /\(needs\.check\.outputs\.own == 'true' \|\| needs\.check\.outputs\.own == 'false'\)/,
+  );
+  // The job's commands learn the pull request's number only when it has a deployment of its own.
+  assert.match(
+    workflow,
+    /^ {6}REMOTE_CACHE_ISOLATED_PR: \$\{\{ needs\.check\.outputs\.own == 'true' && github\.event\.pull_request\.number \|\| '' \}\}$/m,
+  );
+  const steps = workflow.split(/^ {6}- /m).slice(1);
+  const remove = steps.filter((step) => /^ +run: vp run ci:remove$/m.test(step));
+  assert.equal(remove.length, 1);
+  // The removal runs after a failed deployment or failed checks too, and only for such a run.
+  assert.match(
+    remove[0]!,
+    /^ {8}if: always\(\) && env\.REMOTE_CACHE_ISOLATED_PR != '' && steps\.deploy\.outcome != 'skipped'$/m,
+  );
+  assert.match(
+    remove[0]!,
+    /^ {10}CLOUDFLARE_API_TOKEN: \$\{\{ secrets\.CLOUDFLARE_API_TOKEN \}\}$/m,
+  );
+  const order = steps.map((step) => /^ +run: (vp run [\w:]+)/m.exec(step)?.[1]).filter(Boolean);
+  assert.deepEqual(order.slice(-3), ['vp run ci:deploy', 'vp run e2e', 'vp run ci:remove']);
 });
