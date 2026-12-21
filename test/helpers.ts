@@ -42,10 +42,13 @@ export const pullRequest = (head: string, base = 'main', number = 27) => ({
   base_ref: base,
   head_ref: head,
 });
+// The ref of the branch GitHub creates for a merge group of `branch`.
+export const queueRef = (branch = 'main') =>
+  `refs/heads/gh-readonly-queue/${branch}/pr-27-${'0'.repeat(40)}`;
 // Claims GitHub signs for a merge queue run that builds `sha` for `branch`.
 export const mergeGroup = (sha: string, branch = 'main') => ({
   event_name: 'merge_group',
-  ref: `refs/heads/gh-readonly-queue/${branch}/pr-27-${'0'.repeat(40)}`,
+  ref: queueRef(branch),
   ref_type: 'branch',
   sha,
 });

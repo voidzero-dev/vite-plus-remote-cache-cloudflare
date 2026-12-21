@@ -11,6 +11,7 @@ import {
   mergeGroup,
   protocol,
   pullRequest,
+  queueRef,
   recount,
 } from './helpers.ts';
 import { getScope, publish, recordUse, reserve, unreserved } from '../src/database.ts';
@@ -1081,6 +1082,47 @@ test('a push to any branch stores', async () => {
         ref,
       );
     // The server keeps no entry apart by branch: the key carries the branch.
+    assert.deepEqual(await read(h, 'A'), [`A=${[...refs].reverse().join(',')}`]);
+  } finally {
+    await h.close();
+  }
+});
+
+test("a push to a merge queue's branch is 403 and stores nothing, and a branch that only resembles one stores", async () => {
+  const h = await harness();
+  try {
+    // A workflow that runs on `push` with no branch filter runs for the branch GitHub creates for
+    // a merge group. Its token is a push to a branch, and no run reads that branch's keys.
+    for (const ref of [
+      queueRef(),
+      queueRef('release/1.x'),
+      // The rule goes by the name: a branch that a person pushed under the prefix is refused too.
+      'refs/heads/gh-readonly-queue/main',
+    ]) {
+      const response = await h.store(bytes('A'), bytes('V'), undefined, {
+        token: await h.token({ ref }),
+      });
+      assert.equal(response.status, 403, ref);
+      assert.equal(await response.text(), 'Write not permitted');
+    }
+    assert.equal(await count(h, 'uploads'), 0);
+    assert.equal(await count(h, 'entries'), 0);
+    assert.deepEqual(await objects(h), []);
+    // The prefix is the whole first segment of the branch's name, in GitHub's spelling.
+    const refs = [
+      'refs/heads/gh-readonly-queue',
+      'refs/heads/gh-readonly-queue-notes/main',
+      'refs/heads/feature/gh-readonly-queue/main',
+      'refs/heads/GH-readonly-queue/main',
+    ];
+    for (const ref of refs)
+      assert.equal(
+        await statusOf(
+          h.store(bytes('A'), bytes(ref), undefined, { token: await h.token({ ref }) }),
+        ),
+        200,
+        ref,
+      );
     assert.deepEqual(await read(h, 'A'), [`A=${[...refs].reverse().join(',')}`]);
   } finally {
     await h.close();

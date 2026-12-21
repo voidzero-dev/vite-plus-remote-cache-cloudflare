@@ -75,23 +75,27 @@ export interface WriteIdentity {
   base_ref?: string;
 }
 
+// The branches GitHub's merge queue creates: `gh-readonly-queue/<base>/pr-<number>-<commit>`.
+const QUEUE = 'refs/heads/gh-readonly-queue/';
+
 // Whether the write policy admits the run that the token signs. The event decides, with no list of
 // branches.
-// - A `push` to any branch of the repository stores.
+// - A `push` to any branch of the repository stores, except to a merge queue's branch. A workflow
+//   that runs on `push` with no branch filter runs for that branch too. Its token is a push to a
+//   branch, its client stores under the branch's name, and no run reads the keys of a branch that
+//   exists for one merge group.
 // - A `pull_request` run stores, whatever its base, in a namespace that takes pull requests. GitHub
 //   signs `ref` `refs/pull/<number>/merge` for it. The `closed` run of a merged pull request has the
 //   base branch in `ref` and is refused. A fork's pull request carries the base repository's IDs
 //   too: only GitHub withholding `id-token: write` from it keeps it out.
 // Every other event is refused: `pull_request_target` and `workflow_run` run on a branch's ref and
 // can build other code, a `merge_group` run builds a commit that may never reach its branch, and
-// scheduled and manual runs and runs on tags get nothing either. A merge queue's branch is a
-// branch, so a workflow that also runs on `push` for it stores, like a push to any branch that
-// nobody reads. A writer the policy admits is trusted with every key: the server never reads a
-// key, so it can't hold a run to its own branch's.
+// scheduled and manual runs and runs on tags get nothing either. A writer the policy admits is
+// trusted with every key: the server never reads a key, so it can't hold a run to its own branch's.
 function admitted(payload: JWTPayload, scope: Scope): boolean {
   const { ref } = payload;
   if (typeof ref !== 'string' || payload.ref_type !== 'branch') return false;
-  if (payload.event_name === 'push') return ref.startsWith('refs/heads/');
+  if (payload.event_name === 'push') return ref.startsWith('refs/heads/') && !ref.startsWith(QUEUE);
   if (payload.event_name === 'pull_request')
     return scope.pull_requests === 1 && /^refs\/pull\/[1-9][0-9]*\/merge$/.test(ref);
   return false;

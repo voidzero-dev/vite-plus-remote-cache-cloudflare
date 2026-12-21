@@ -111,7 +111,7 @@ For a deployment on Workers Paid, explicitly select `--profile paid` when you ne
 pnpm operator setup --name my-public-cache --namespace docs --repo owner/repository --origin https://cache.example.com --profile paid --retention-days 30 --byte-limit 30000000000
 ```
 
-Set GitHub Actions `id-token: write` only on the trusted publishing job. The token audience must equal the printed endpoint. No cache secret is needed in GitHub. A token with a customized `sub` can work because policy uses signed IDs, ref, visibility, and event claims. A `push` to any branch of the repository stores. Tokens for fork repositories, tags, scheduled or manual runs, merge queue runs, `pull_request_target`, or `workflow_run` are denied. PR tokens are denied too, unless the namespace opts in to pull request uploads.
+Set GitHub Actions `id-token: write` only on the trusted publishing job. The token audience must equal the printed endpoint. No cache secret is needed in GitHub. A token with a customized `sub` can work because policy uses signed IDs, ref, visibility, and event claims. A `push` to any branch of the repository stores, except to a merge queue's `gh-readonly-queue/` branch. Tokens for fork repositories, tags, scheduled or manual runs, merge queue runs, `pull_request_target`, or `workflow_run` are denied. PR tokens are denied too, unless the namespace opts in to pull request uploads.
 
 ### Pull request uploads
 

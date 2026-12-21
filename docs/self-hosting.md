@@ -187,7 +187,7 @@ An empty cache also returns `404` for a valid lookup until an authorized client 
 
 `vp run` needs the complete namespace endpoint and a remote cache mode (`off`, `read`, or `read-write`). Pull request and other read-only CI jobs can read without credentials. For uploads, the job must run in the bound public repository on a `push` to one of its branches. Grant that job `id-token: write`; GitHub documents this [OIDC permission and custom audiences](https://docs.github.com/en/actions/reference/security/oidc). The server speaks protocol version 2 and refuses older clients with a message to upgrade Vite+.
 
-`vp run` requests a GitHub OIDC token whose audience is the endpoint (without a trailing slash), then sends the token as `Authorization: Bearer <token>` to `/store`. `GITHUB_TOKEN`, personal access tokens, and Cloudflare API tokens are not accepted as cache upload credentials. Tag, merge queue, scheduled and `workflow_dispatch` tokens cannot upload. PR tokens cannot upload unless the namespace [allows pull request uploads](#allow-pull-request-uploads).
+`vp run` requests a GitHub OIDC token whose audience is the endpoint (without a trailing slash), then sends the token as `Authorization: Bearer <token>` to `/store`. `GITHUB_TOKEN`, personal access tokens, and Cloudflare API tokens are not accepted as cache upload credentials. Tag, merge queue, scheduled and `workflow_dispatch` tokens cannot upload, and neither can a `push` to a merge queue's `gh-readonly-queue/` branch. PR tokens cannot upload unless the namespace [allows pull request uploads](#allow-pull-request-uploads).
 
 ### Vite+ configuration
 
