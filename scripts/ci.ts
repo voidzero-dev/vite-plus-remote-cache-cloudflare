@@ -9,6 +9,7 @@ import {
   type Deployment,
   type RunContext,
 } from './ci/deploy.ts';
+import { CHECK_HEADER, cpuLines, startTail, summarize, type Tail } from './ci/cpu.ts';
 import { productionTarget } from './ci/production.ts';
 import { removeDeployment, type Objects } from './ci/remove.ts';
 import { ApiError, operatorIO, query, type Config } from './operator.ts';
@@ -315,12 +316,30 @@ async function verify(settings: Settings): Promise<void> {
   const limit = config.ratelimits?.find((entry) => entry.name === 'READS')?.simple.limit;
   let report: Report | undefined;
   await mkdir(resultsDir, { recursive: true });
+  // The CPU time of each invocation comes from the Worker's tail. The run goes on without one.
+  let tail: Tail | undefined;
+  let unavailable = '';
+  try {
+    tail = await startTail(operatorIO, settings.name);
+  } catch (error) {
+    unavailable =
+      error instanceof ApiError ? `the tail got HTTP ${error.status}` : 'the tail did not connect';
+  }
+  // The check in progress, counted from 1, and the requests the run sent for each check. Each
+  // request names its check in a header, which the tail's event carries.
+  let current = 1;
+  const sent = new Map<number, number>();
   try {
     await runSuite({
       origin: settings.origin,
       deployment: settings.deployment,
       admin,
-      request: fetch,
+      request(url, init) {
+        sent.set(current, (sent.get(current) ?? 0) + 1);
+        const headers = new Headers(init?.headers);
+        headers.set(CHECK_HEADER, String(current));
+        return fetch(url, { ...init, headers });
+      },
       token: githubTokens(process.env),
       writes: settings.writes,
       ...(settings.event === 'pull_request' && process.env['GITHUB_HEAD_REF']
@@ -333,19 +352,36 @@ async function verify(settings: Settings): Promise<void> {
       ...(limit === undefined ? {} : { readLimit: limit }),
       async record(value) {
         report = value;
+        current = value.results.length + 1;
         await writeFile(new URL('report.json', resultsDir), JSON.stringify(report, null, 2) + '\n');
       },
     });
   } finally {
-    await retireTestData(admin);
-    if (process.env['GITHUB_STEP_SUMMARY'] && report)
-      await appendFile(
-        process.env['GITHUB_STEP_SUMMARY'],
-        `### Remote cache Cloudflare verification\n\nDeployment: \`${settings.deployment}\`\n\n` +
-          `Mode: ${report.mode}. Manual endpoint: ${settings.origin}/projects/manual\n\n` +
-          report.results.map((result) => `- ${result.status}: ${result.name}`).join('\n') +
-          '\n',
-      );
+    try {
+      await retireTestData(admin);
+    } finally {
+      // The report says what the tail saw, whether the checks passed or one failed. It fails no
+      // run: a number over the allowance is for a person to read.
+      let lines = ['CPU time on Cloudflare: not measured (the report failed)'];
+      try {
+        const names = report?.results.map((result) => result.name) ?? [];
+        const total = [...sent.values()].reduce((sum, count) => sum + count, 0);
+        const cpu = tail
+          ? summarize(await tail.stop(total), sent, names)
+          : { ...summarize({ invocations: [], sampling: false }, sent, names), unavailable };
+        await writeFile(new URL('cpu.json', resultsDir), JSON.stringify(cpu, null, 2) + '\n');
+        lines = cpuLines(cpu);
+      } catch {}
+      for (const line of lines) console.log(line);
+      if (process.env['GITHUB_STEP_SUMMARY'] && report)
+        await appendFile(
+          process.env['GITHUB_STEP_SUMMARY'],
+          `### Remote cache Cloudflare verification\n\nDeployment: \`${settings.deployment}\`\n\n` +
+            `Mode: ${report.mode}. Manual endpoint: ${settings.origin}/projects/manual\n\n` +
+            report.results.map((result) => `- ${result.status}: ${result.name}`).join('\n') +
+            `\n\n${lines.join('\n')}\n`,
+        );
+    }
   }
 }
 

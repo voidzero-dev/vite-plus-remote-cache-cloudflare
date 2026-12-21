@@ -7,3 +7,4 @@ import './failures.test.ts';
 import './quota.test.ts';
 import './deployed.test.ts';
 import './ci.test.ts';
+import './cpu.test.ts';
