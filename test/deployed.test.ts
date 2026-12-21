@@ -237,7 +237,7 @@ test('the suite checks the read limit only of a deployment that has one, and fai
   }
 });
 
-test('a failed check tells the job log the status it got and where the suite failed, and no header or body', async () => {
+test('a failed check tells the job log the status it got, who answered and where the suite failed, and no other header or body', async () => {
   const h = await harness({
     deploymentId: 'suite-local',
     namespaces: ['test', 'other', 'e2e', 'manual', 'limited'],
@@ -278,7 +278,36 @@ test('a failed check tells the job log the status it got and where the suite fai
     );
     assert.match(
       status,
-      /^manual\/fetch: unexpected HTTP status 503, expected 200 at suite\.ts:\d+( < suite\.ts:\d+)*$/,
+      /^manual\/fetch: unexpected HTTP status 503, expected 200 \(the Worker's answer\) at suite\.ts:\d+( < suite\.ts:\d+)*$/,
+    );
+    // The Worker's own error is a fixed text, which names the cause of a 503.
+    const own = await failure(
+      (response) =>
+        new Response('Service unavailable (deadline)', { status: 503, headers: response.headers }),
+    );
+    assert.match(
+      own,
+      /^manual\/fetch: unexpected HTTP status 503, expected 200 \(the Worker's answer "Service unavailable \(deadline\)"\) at suite\.ts:/,
+    );
+    // An answer without the Worker's header came from Cloudflare: its error code and the
+    // request's ray, and nothing else of its page.
+    const platform = await failure(
+      () =>
+        new Response(`<title>Worker threw exception | Error 1101</title>${secret}`, {
+          status: 500,
+          headers: { 'CF-Ray': '8f1a2b3c4d5e6f70-IAD', 'X-Secret': secret },
+        }),
+    );
+    assert.match(
+      platform,
+      /^manual\/fetch: unexpected HTTP status 500, expected 200 \(not the Worker's answer, Cloudflare error 1101, ray 8f1a2b3c4d5e6f70-IAD\) at suite\.ts:/,
+    );
+    const unknown = await failure(
+      () => new Response(secret, { status: 502, headers: { 'CF-Ray': secret } }),
+    );
+    assert.match(
+      unknown,
+      /^manual\/fetch: unexpected HTTP status 502, expected 200 \(not the Worker's answer\) at suite\.ts:/,
     );
     // A header that differs: Node writes that message from the two values, so the log gets the
     // comparison's name and its place alone.
@@ -295,7 +324,8 @@ test('a failed check tells the job log the status it got and where the suite fai
       });
     });
     assert.match(network, /^TypeError EPIPE( at suite\.ts:\d+( < suite\.ts:\d+)*)?$/);
-    for (const detail of [status, header, network]) assert.ok(!detail.includes(secret), detail);
+    for (const detail of [status, own, platform, unknown, header, network])
+      assert.ok(!detail.includes(secret), detail);
     // Another error tells nothing.
     assert.equal(failureDetail(new Error('Use deploy staging', { cause: new Error(secret) })), '');
     assert.equal(failureDetail('text'), '');

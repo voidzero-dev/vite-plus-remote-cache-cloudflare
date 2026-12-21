@@ -67,9 +67,37 @@ function newest(result: Record<string, unknown>): Entry {
 
 const FAILED = 'Cloudflare e2e failed: ';
 
+// Who sent an answer with an unexpected status, for the job log.
+// - The Worker states its protocol version on every answer, and its errors are fixed texts: the
+//   log gets that text, which names the cause of a `503`.
+// - An answer without the header came from Cloudflare, before or in place of the Worker. Its
+//   error pages name a code, and its `CF-Ray` header names the request.
+// The log gets nothing else of a body or a header, and at most 4 KiB of the body is read.
+async function answerer(response: Response): Promise<string> {
+  let text = '';
+  try {
+    const reader = response.body?.getReader();
+    const decoder = new TextDecoder();
+    while (reader && text.length < 4096) {
+      const part = await reader.read();
+      if (part.done) break;
+      text += decoder.decode(part.value, { stream: true });
+    }
+    await reader?.cancel();
+  } catch {}
+  if (response.headers.get('VP-Remote-Cache-Protocol') !== null)
+    return /^[A-Za-z ]{1,40}( \([a-z_]{1,40}\))?$/.test(text)
+      ? `the Worker's answer "${text}"`
+      : "the Worker's answer";
+  const code = /\berror(?: code:)? (\d{3,5})\b/i.exec(text)?.[1];
+  const ray = /^[0-9a-f]{16}-[A-Z]{3}$/.exec(response.headers.get('CF-Ray') ?? '')?.[0];
+  return `not the Worker's answer${code ? `, Cloudflare error ${code}` : ''}${ray ? `, ray ${ray}` : ''}`;
+}
+
 // What a failed check tells the job log beyond its name. A log carries no request header, token
-// or server body, as a report carries none, so the detail is:
-// - the message of an assertion, when the suite wrote it: an unexpected status, for example,
+// or stored byte, as a report carries none, so the detail is:
+// - the message of an assertion, when the suite wrote it: an unexpected status and who answered
+//   with it, for example,
 // - the name of the comparison otherwise, since Node writes that message from the two values,
 // - the name of another error and the code of its cause, such as a request that failed,
 // each with the lines of this file that the failure passed through.
@@ -144,10 +172,10 @@ export async function runSuite(options: Options): Promise<Report> {
       signal: AbortSignal.timeout(path === 'store' ? 130000 : 30000),
     });
     const status = response.status;
-    assert.ok(
-      [expected].flat().includes(status),
-      `${scope}/${path}: unexpected HTTP status ${status}, expected ${String(expected)}`,
-    );
+    if (![expected].flat().includes(status))
+      assert.fail(
+        `${scope}/${path}: unexpected HTTP status ${status}, expected ${String(expected)} (${await answerer(response)})`,
+      );
     assert.equal(
       response.headers.get('X-Remote-Cache-Deployment'),
       deployment,
