@@ -348,6 +348,9 @@ async function verify(settings: Settings): Promise<void> {
       // Shared staging has a byte budget that other runs use, so the maximum payloads run on a
       // deployment of the pull request's own only.
       full: settings.isolated !== undefined,
+      // A pull request's own deployment was created a moment ago, and Cloudflare's edge answers
+      // in its place now and then for about half a minute.
+      ...(settings.isolated === undefined ? {} : { settleMs: 30000 }),
       cron: false,
       ...(limit === undefined ? {} : { readLimit: limit }),
       async record(value) {

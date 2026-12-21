@@ -39,6 +39,10 @@ export interface Options {
   readLimit?: number;
   cronTimeoutMs?: number;
   pollMs?: number;
+  // How long the deployment has to answer every request before the checks start. A Worker that
+  // was just created needs it: for its first half minute or so, an edge server now and then
+  // answers in its place. Unset, the first answer from the deployment starts the checks.
+  settleMs?: number;
   // How long a write that states a length over a limit waits for its answer before it sends the
   // rest of its body: 5 seconds unless given.
   answerMs?: number;
@@ -420,7 +424,11 @@ export async function runSuite(options: Options): Promise<Report> {
       bytes(`value:${deployment}`),
       bytes(`blob:${deployment}`),
     );
-    const until = Date.now() + 120000;
+    const settle = options.settleMs ?? 0;
+    const until = Date.now() + 120000 + 4 * settle;
+    // When the deployment began to answer every request. An answer from another revision, or
+    // from Cloudflare in the Worker's place, starts the wait again.
+    let since: number | undefined;
     while (true) {
       const response = await options.request(`${origin}/projects/e2e/fetch`, {
         method: 'POST',
@@ -434,8 +442,13 @@ export async function runSuite(options: Options): Promise<Report> {
         response.headers.get('X-Remote-Cache-Deployment') === deployment
       ) {
         assert.deepEqual(newest(await envelope(response)).value, seeded.value);
-        return seeded;
+        since ??= Date.now();
+        if (Date.now() - since >= settle) return seeded;
+        assert.ok(Date.now() < until, 'Deployment did not settle');
+        await delay(Math.min(options.pollMs ?? 3000, 500));
+        continue;
       }
+      since = undefined;
       await response.body?.cancel();
       assert.ok(Date.now() < until, 'Deployment did not become ready');
       await delay(options.pollMs ?? 3000);

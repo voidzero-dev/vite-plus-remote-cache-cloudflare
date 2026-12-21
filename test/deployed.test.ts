@@ -350,6 +350,55 @@ test("the suite sends a request again when Cloudflare's edge answers 404 in the 
   }
 });
 
+test('the suite waits until a new deployment has answered every request for a while before it runs its checks', async () => {
+  const h = await harness({
+    deploymentId: 'suite-local',
+    namespaces: ['test', 'other', 'e2e', 'manual', 'limited'],
+  });
+  try {
+    await staging(h);
+    const { admin } = administrator(h);
+    await seedManual(admin, 'suite-local');
+    const send = requests(h);
+    // A Worker created a minute ago: the edge serves it, and now and then a server answers in
+    // its place, with a `500` or a `404` of its own. Here the fifth and the ninth request get
+    // such an answer, and every later one reaches the Worker.
+    let sent = 0;
+    const edge = new Map([
+      [5, 500],
+      [9, 404],
+    ]);
+    const report = await runSuite({
+      origin: 'https://cache.example.com',
+      deployment: 'suite-local',
+      admin,
+      writes: false,
+      full: false,
+      cron: false,
+      pollMs: 1,
+      // The deployment is ready once it has answered every request for this long.
+      settleMs: 100,
+      token: (aud) => h.token({ aud, event_name: 'workflow_dispatch' }),
+      async request(url, init) {
+        const status = edge.get(++sent);
+        return status === undefined
+          ? send(url, init)
+          : new Response('Internal Server Error', {
+              status,
+              headers: { 'CF-Ray': 'a6d81e13d9a3100a-SEA' },
+            });
+      },
+    });
+    // Both answers fell in the wait, which began again after each: no check saw them, and no
+    // check's request went again.
+    assert.ok(report.results.every((result) => result.status === 'passed'));
+    assert.equal(report.resent, 0);
+    assert.ok(report.results[0]!.duration_ms >= 100, `${report.results[0]!.duration_ms} ms`);
+  } finally {
+    await h.close();
+  }
+});
+
 test('the suite checks the read limit only of a deployment that has one, and fails when no read is refused', async () => {
   // This deployment has no limit: its Worker has no `READS` binding.
   const h = await harness({
