@@ -372,6 +372,10 @@ async function verify(settings: Settings): Promise<void> {
         await writeFile(new URL('cpu.json', resultsDir), JSON.stringify(cpu, null, 2) + '\n');
         lines = cpuLines(cpu);
       } catch {}
+      if (report?.resent)
+        lines.push(
+          `Cloudflare's edge answered 404 in the Worker's place ${report.resent} times. Those requests went again.`,
+        );
       for (const line of lines) console.log(line);
       if (process.env['GITHUB_STEP_SUMMARY'] && report)
         await appendFile(

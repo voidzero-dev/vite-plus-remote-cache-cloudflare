@@ -276,6 +276,80 @@ test('the suite passes behind an edge that reads a streamed body whole before th
   }
 });
 
+test("the suite sends a request again when Cloudflare's edge answers 404 in the Worker's place, and no other answer of the edge's", async () => {
+  const h = await harness({
+    deploymentId: 'suite-local',
+    namespaces: ['test', 'other', 'e2e', 'manual', 'limited'],
+  });
+  try {
+    await staging(h);
+    const { admin } = administrator(h);
+    await seedManual(admin, 'suite-local');
+    const send = requests(h);
+    // An edge server that doesn't have a new route yet answers `404` itself, without the
+    // Worker's headers, while other servers already pass requests to the Worker.
+    const edge = (status: number) =>
+      new Response('error code: 1042', { status, headers: { 'CF-Ray': 'a6d811e60f69e2d8-SEA' } });
+    const suite = (
+      writes: boolean,
+      request: (url: string, init?: RequestInit) => Promise<Response>,
+    ) =>
+      runSuite({
+        origin: 'https://cache.example.com',
+        deployment: 'suite-local',
+        admin,
+        writes,
+        full: false,
+        cron: false,
+        pollMs: 1,
+        token: (aud) => h.token({ aud, event_name: writes ? 'push' : 'workflow_dispatch' }),
+        request,
+      });
+
+    // Every third request reaches such a server, a store and an upload among them. None of them
+    // reaches the Worker, and each goes again.
+    let sent = 0,
+      replaced = 0;
+    const report = await suite(true, async (url, init) => {
+      if (init?.body instanceof ReadableStream || ++sent % 3) return send(url, init);
+      replaced++;
+      return edge(404);
+    });
+    assert.equal(report.results.length, 18);
+    assert.ok(report.results.every((result) => result.status === 'passed'));
+    assert.ok(replaced > 30, `${replaced} requests replaced`);
+    assert.equal(report.resent, replaced);
+
+    // An edge that keeps answering `404` fails the check after ten attempts, and the job log
+    // says that the Worker didn't answer.
+    const failed = async (status: number) => {
+      let attempts = 0;
+      try {
+        await suite(false, async (url, init) => {
+          if (!url.endsWith('/projects/manual/fetch')) return send(url, init);
+          attempts++;
+          return edge(status);
+        });
+      } catch (error) {
+        assert.match((error as Error).message, /^Cloudflare e2e failed: manual verification/);
+        return { attempts, detail: failureDetail(error) };
+      }
+      return assert.fail('The suite passed');
+    };
+    const missing = await failed(404);
+    assert.equal(missing.attempts, 10);
+    assert.match(
+      missing.detail,
+      /unexpected HTTP status 404, expected 200 \(not the Worker's answer/,
+    );
+    // Another status without the Worker's headers is not sent again: an error page of
+    // Cloudflare's can say that the Worker passed a limit.
+    assert.equal((await failed(503)).attempts, 1);
+  } finally {
+    await h.close();
+  }
+});
+
 test('the suite checks the read limit only of a deployment that has one, and fails when no read is refused', async () => {
   // This deployment has no limit: its Worker has no `READS` binding.
   const h = await harness({

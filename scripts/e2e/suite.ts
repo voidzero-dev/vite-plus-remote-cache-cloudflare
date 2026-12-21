@@ -19,6 +19,8 @@ export interface Report {
   mode: 'push' | 'pull-request' | 'read-only';
   started_at: string;
   results: Result[];
+  // How many requests went again because Cloudflare's edge answered `404` in the Worker's place.
+  resent: number;
 }
 export interface Options {
   origin: string;
@@ -80,6 +82,8 @@ function newest(result: Record<string, unknown>): Entry {
 }
 
 const FAILED = 'Cloudflare e2e failed: ';
+// How many times a request is sent before a `404` of Cloudflare's edge fails its check.
+const EDGE_ATTEMPTS = 10;
 
 // Who sent an answer with an unexpected status, for the job log.
 // - The Worker states its protocol version on every answer, and its errors are fixed texts: the
@@ -141,6 +145,7 @@ export async function runSuite(options: Options): Promise<Report> {
       : 'read-only',
     started_at: new Date().toISOString(),
     results: [],
+    resent: 0,
   };
   const prefix = randomUUID();
   async function check<T>(name: string, action: () => Promise<T>): Promise<T> {
@@ -176,16 +181,37 @@ export async function runSuite(options: Options): Promise<Report> {
     init: Init = {},
     version: string | null = '2',
   ) {
-    const response = await options.request(`${origin}/projects/${scope}/${path}`, {
-      ...init,
-      headers: {
-        ...init.headers,
-        ...(version === null ? {} : { 'VP-Remote-Cache-Protocol': version }),
-      },
-      redirect: 'error',
-      // A write lasts as long as its body takes to arrive.
-      signal: AbortSignal.timeout(path === 'store' || init.method === 'PUT' ? 130000 : 30000),
-    });
+    let response: Response;
+    for (let attempt = 1; ; attempt++) {
+      response = await options.request(`${origin}/projects/${scope}/${path}`, {
+        ...init,
+        headers: {
+          ...init.headers,
+          ...(version === null ? {} : { 'VP-Remote-Cache-Protocol': version }),
+        },
+        redirect: 'error',
+        // A write lasts as long as its body takes to arrive.
+        signal: AbortSignal.timeout(path === 'store' || init.method === 'PUT' ? 130000 : 30000),
+      });
+      // The Worker states its protocol version on every answer, a `404` included. A `404`
+      // without it is Cloudflare's own: an edge server that doesn't have a new route yet, while
+      // other servers already pass requests to the Worker. A deployment made minutes ago gets
+      // such answers after its first ones succeeded. The request never reached the Worker, so
+      // it goes again.
+      // - Another status without the header fails the check: an error page of Cloudflare's can
+      //   say that the Worker passed a limit.
+      // - A body that is a stream can't be sent twice.
+      if (
+        response.status !== 404 ||
+        response.headers.has('VP-Remote-Cache-Protocol') ||
+        init.body instanceof ReadableStream ||
+        attempt === EDGE_ATTEMPTS
+      )
+        break;
+      await response.body?.cancel();
+      report.resent++;
+      await delay(options.pollMs ?? 3000);
+    }
     const status = response.status;
     if (![expected].flat().includes(status))
       assert.fail(
