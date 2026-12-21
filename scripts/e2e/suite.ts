@@ -225,8 +225,15 @@ export async function runSuite(options: Options): Promise<Report> {
       }
       const combined = Buffer.concat(chunks);
       return new Uint8Array(combined.buffer, combined.byteOffset, combined.byteLength);
+    } catch (error) {
+      if (error instanceof assert.AssertionError) throw error;
+      // A read that fails says how far the body got: a timeout after no byte is a stall, and one
+      // after most of the body is a slow transfer. A count is safe in a public log.
+      const failure = new Error('The response body ended early', { cause: error });
+      failure.name = `${error instanceof Error ? error.name : 'Error'} after ${size} bytes`;
+      throw failure;
     } finally {
-      await reader.cancel();
+      await reader.cancel().catch(() => {});
     }
   }
   async function envelope(response: Response): Promise<Record<string, unknown>> {
@@ -1058,20 +1065,26 @@ export async function runSuite(options: Options): Promise<Report> {
         // Four uploads of the largest blob at once, each followed by a store of the largest value
         // that names it. The runtime hands every body to R2, so the isolate holds none of the
         // 272 MiB.
-        await Promise.all(
+        const stored = await Promise.all(
           [0, 1, 2, 3].map(async (i) => {
             const key = bytes(`${prefix}-maximum-${i}`),
               value = new Uint8Array(defaults.value).fill(17 + i);
             const blob = new Uint8Array(defaults.blob).fill(29 + i);
             await body(await store(key, value, blob));
-            const stored = newest(await envelope(await lookup([key])));
-            assert.equal(digest(stored.value), digest(value));
-            assert.equal(
-              digest(await body(await call('e2e', `blob/${stored.blob}`, 200))),
-              digest(blob),
-            );
+            const entry = newest(await envelope(await lookup([key])));
+            assert.equal(digest(entry.value), digest(value));
+            return { name: entry.blob, digest: digest(blob) };
           }),
         );
+        // The downloads go one at a time. Node's `fetch` sends this suite's requests over one
+        // HTTP/2 connection, and four 64 MiB bodies at once on it didn't arrive within a
+        // request's 30 seconds on Cloudflare, where one alone takes a few seconds. `vp run`
+        // downloads blobs over pooled HTTP/1.1 connections.
+        for (const blob of stored)
+          assert.equal(
+            digest(await body(await call('e2e', `blob/${blob.name}`, 200))),
+            blob.digest,
+          );
       });
   }
 
