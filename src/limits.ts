@@ -49,19 +49,24 @@ export const BLOB_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export const defaults = {
   key: 1024,
+  // A store's body is its value.
   value: 4 * MiB,
-  metadata: 5 * MiB,
   fetch: 128 * 1024,
   // The bytes of values in a fetch's answer. The first key with entries is answered whatever its
   // size, and a later key is left out when its entries would take the answer past this.
   answer: 8 * MiB,
+  // An upload's body is its blob.
   blob: 64 * MiB,
-  store: 72 * MiB,
-  // A store whose request is at most this long reserves no bytes and writes no row before its
+  // A store whose value is at most this long reserves no bytes and writes no row before its
   // entry, which saves two written rows and a round trip to D1. Until it publishes, its bytes are
   // outside the namespace's byte limit.
-  unreserved: 64 * 1024,
-  headers: 8 * 1024,
+  // - The default is the value limit: no store reserves, and only an upload does. A store's
+  //   body is its value, 4 MiB at most, and values of several hundred KiB are common. They paid
+  //   the two rows on every store while this length was 64 KiB.
+  // - A deployment that lowers it makes a store of a longer value reserve its length first: the
+  //   byte limits then hold while the store is in flight, and Cron finds the object of a store
+  //   that failed.
+  unreserved: 4 * MiB,
   deadlineMs: 120_000,
 };
 export type Limits = typeof defaults;
@@ -82,12 +87,7 @@ export function limitsFrom(raw: string): Limits {
     }
     result[name as keyof Limits] = value;
   }
-  if (
-    result.metadata < result.key + result.value + 128 ||
-    result.fetch < result.key + 128 ||
-    result.store < result.metadata + result.blob + 1024
-  ) {
-    throw new Error('Envelope limits must accommodate field limits and framing');
-  }
+  if (result.fetch < result.key + 128)
+    throw new Error('The fetch limit must hold a key of the key limit and its framing');
   return result;
 }

@@ -4,6 +4,7 @@ import { harness } from './helpers.ts';
 import { failureDetail, runSuite, type Report } from '../scripts/e2e/suite.ts';
 import { retireTestData, seedManual, type Admin } from '../scripts/e2e/fixtures.ts';
 import { githubTokens, settingsFrom } from '../scripts/ci.ts';
+import { defaults } from '../src/limits.ts';
 
 // The event of a run decides what its token may do. A manual run's is refused, a pull request's
 // stores while the namespace takes pull request uploads, and a push's stores.
@@ -12,14 +13,14 @@ import { githubTokens, settingsFrom } from '../scripts/ci.ts';
 const modes = [
   { mode: 'manual smoke', event: 'workflow_dispatch', full: false, checks: 11, runs: 2 },
   { mode: 'pull request smoke', event: 'pull_request', full: false, checks: 13, runs: 2 },
-  { mode: 'push smoke', event: 'push', full: false, checks: 18, runs: 2 },
-  { mode: 'push full', event: 'push', full: true, cron: true, checks: 19, runs: 1 },
+  { mode: 'push smoke', event: 'push', full: false, checks: 19, runs: 2 },
+  { mode: 'push full', event: 'push', full: true, cron: true, checks: 20, runs: 1 },
   {
     mode: 'pull request on a deployment of its own',
     event: 'pull_request',
     stores: true,
     full: true,
-    checks: 20,
+    checks: 21,
     runs: 1,
   },
 ];
@@ -61,9 +62,9 @@ function administrator(h: Harness): { admin: Admin; written: () => number } {
 // The suite's requests, sent to the harness.
 function requests(h: Harness): (url: string, init?: RequestInit) => Promise<Response> {
   return async (url, init) => {
-    // Serialize Node FormData before crossing Miniflare's fetch implementation. A body
-    // that the suite streams stays a stream, so it reaches the Worker without a
-    // `Content-Length`, as it does on Cloudflare.
+    // A body of bytes crosses Miniflare's fetch implementation whole, with its length stated.
+    // A body that the suite streams stays a stream: it reaches the Worker without a
+    // `Content-Length`, or with the one the suite states beside it.
     const request = new Request(url, init);
     const body =
       request.method === 'GET'
@@ -142,6 +143,17 @@ for (const { mode, event, full, checks, runs, cron = false, stores = false } of 
           report.results.some((result) => result.name.startsWith('maximum values')),
           full,
         );
+        // Only a run whose token stores uploads a blob and names it.
+        assert.equal(
+          report.results.some((result) => result.name.startsWith('an uploaded blob')),
+          writes,
+        );
+        // No write that the server refused left an upload behind, and a store took every blob
+        // that waited: no lease runs.
+        assert.deepEqual(
+          await admin.sql('SELECT count(*) AS live FROM uploads WHERE lease_until > unixepoch()'),
+          [{ live: 0 }],
+        );
         // Retirement expires the suite's entries and keeps the manual fixture.
         await retireTestData(admin);
         assert.deepEqual(
@@ -163,15 +175,21 @@ for (const { mode, event, full, checks, runs, cron = false, stores = false } of 
         await retireTestData(admin);
         assert.equal(written(), retired);
       }
-      // No store that the server refused left an upload behind.
-      assert.deepEqual(await admin.sql('SELECT count(*) AS left FROM uploads'), [{ left: 0 }]);
+      // A run that stores leaves one upload: the older of two uploads of one name, whose lease
+      // ended when a store took the newer one.
+      assert.deepEqual(
+        await admin.sql('SELECT count(*) AS left, count(blob) AS named FROM uploads'),
+        [{ left: writes ? runs : 0, named: writes ? runs : 0 }],
+      );
       // Cron removes what the runs retired: each run takes a batch of entries with their value
-      // objects, and the blobs' objects once their grace period ends. The namespace then holds no
-      // object and is charged for nothing.
+      // objects, and the blobs' objects and the uploads once their grace periods end. The
+      // namespace then holds no object and is charged for nothing.
       for (let run = 0; run < 8; run++) {
         await h.db.prepare('UPDATE garbage SET delete_after = 0').run();
+        await h.db.prepare('UPDATE uploads SET lease_until = 0').run();
         await h.cron();
       }
+      assert.deepEqual(await admin.sql('SELECT count(*) AS left FROM uploads'), [{ left: 0 }]);
       assert.deepEqual(
         await admin.sql("SELECT charged_bytes, entry_count FROM scopes WHERE scope_id = 'e2e'"),
         [{ charged_bytes: 0, entry_count: 0 }],
@@ -181,6 +199,82 @@ for (const { mode, event, full, checks, runs, cron = false, stores = false } of 
       await h.close();
     }
   });
+
+test('the suite passes behind an edge that reads a streamed body whole before the Worker runs, and states its length', async () => {
+  const h = await harness({
+    deploymentId: 'suite-local',
+    namespaces: ['test', 'other', 'e2e', 'manual', 'limited'],
+  });
+  try {
+    await staging(h);
+    const { admin } = administrator(h);
+    await seedManual(admin, 'suite-local');
+    const send = requests(h);
+    // The streamed bodies: the length each stated, the bytes the edge read, and the answer.
+    const streamed: { stated: number | null; read: number; status: number }[] = [];
+    const report = await runSuite({
+      origin: 'https://cache.example.com',
+      deployment: 'suite-local',
+      admin,
+      writes: true,
+      full: false,
+      cron: false,
+      pollMs: 1,
+      // No answer comes while the edge reads, so the suite sends the rest of a body after this.
+      answerMs: 20,
+      token: (aud) => h.token({ aud, event_name: 'push' }),
+      async request(url, init) {
+        if (!(init?.body instanceof ReadableStream)) return send(url, init);
+        const whole = new Uint8Array(await new Response(init.body).arrayBuffer());
+        const headers = new Headers(init.headers);
+        const stated = headers.get('Content-Length');
+        // A body without a length gets the length the edge counted. A body that states one over
+        // a limit keeps it. The Worker refuses that body by its length and reads none of it, and
+        // workerd closes the connection on a client that still writes: the edge here passes on
+        // the first byte alone.
+        const response = await send(
+          url,
+          stated === null
+            ? { ...init, headers, body: whole }
+            : {
+                ...init,
+                headers,
+                body: new ReadableStream<Uint8Array>({
+                  start: (controller) => controller.enqueue(whole.subarray(0, 1)),
+                }),
+              },
+        );
+        streamed.push({
+          stated: stated === null ? null : Number(stated),
+          read: whole.length,
+          status: response.status,
+        });
+        return response;
+      },
+    });
+    assert.equal(report.results.length, 18);
+    assert.ok(report.results.every((result) => result.status === 'passed'));
+    // The Worker took the store and the upload that stated no length, and refused the value and
+    // the blob over their limits once the edge had every byte of them.
+    assert.deepEqual(
+      streamed.map(({ stated, status }) => [stated, status]),
+      [
+        [null, 200],
+        [null, 200],
+        [defaults.value + 1, 413],
+        [defaults.blob + 1, 413],
+      ],
+    );
+    assert.ok(streamed.every(({ stated, read }) => stated === null || read === stated));
+    // A store took the blob whose upload stated no length: no upload still waits.
+    assert.deepEqual(
+      await admin.sql('SELECT count(*) AS live FROM uploads WHERE lease_until > unixepoch()'),
+      [{ live: 0 }],
+    );
+  } finally {
+    await h.close();
+  }
+});
 
 test('the suite checks the read limit only of a deployment that has one, and fails when no read is refused', async () => {
   // This deployment has no limit: its Worker has no `READS` binding.

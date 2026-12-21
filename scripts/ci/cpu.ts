@@ -8,6 +8,8 @@ import type { OperatorIO } from '../operator.ts';
 // - An event carries the invocation's outcome, its CPU and wall time in whole milliseconds, and
 //   its request with its headers. CI logs and artifacts are public, so an `Invocation` keeps
 //   numbers and words of fixed lists, and nothing else of an event.
+// - The report groups the invocations by operation: `fetch`, `store`, `upload` for the `PUT` of a
+//   blob's bytes, `blob` for a download, and `scheduled` for a Cron run.
 // - The run adds a header to each request that names the check it belongs to, so the report says
 //   which check a number comes from.
 export const CPU_LIMIT_MS = 10;
@@ -24,7 +26,9 @@ const OUTCOMES = [
   'unknown',
 ] as const;
 type Outcome = (typeof OUTCOMES)[number];
-type Operation = 'fetch' | 'store' | 'blob' | 'scheduled' | 'other';
+// The report's rows, in this order. `other` is a request that names no route of the Worker.
+const OPERATIONS = ['fetch', 'store', 'upload', 'blob', 'scheduled', 'other'] as const;
+type Operation = (typeof OPERATIONS)[number];
 
 export interface Invocation {
   // The number of the check whose request this answered, counted from 1. 0 for an invocation
@@ -69,10 +73,15 @@ export function readEvent(message: unknown): Invocation | 'sampling' | null {
   };
   const request = object(event?.['request']);
   if (!request) return invocation;
+  // The route comes from the address's path. A blob's path takes two requests, which the method
+  // tells apart: a `PUT` uploads the blob's bytes, and any other method is a download or refused
+  // as one. The report keeps the word of the operation, and nothing of the address or the method.
   try {
     const path = new URL(String(request['url'])).pathname;
-    const operation = /^\/projects\/[^/]+\/(fetch|store|blob)(?:\/|$)/.exec(path)?.[1];
-    if (operation) invocation.operation = operation as Operation;
+    const route = /^\/projects\/[^/]+\/(fetch|store|blob)(?:\/|$)/.exec(path)?.[1];
+    if (route === 'fetch' || route === 'store') invocation.operation = route;
+    else if (route === 'blob')
+      invocation.operation = request['method'] === 'PUT' ? 'upload' : 'blob';
   } catch {}
   const status = object(event?.['response'])?.['status'];
   if (typeof status === 'number' && Number.isInteger(status) && status >= 100 && status <= 599)
@@ -241,12 +250,10 @@ export function summarize(
   sent: Map<number, number>,
   names: string[],
 ): CpuReport {
-  const operations = (['fetch', 'store', 'blob', 'scheduled', 'other'] as const).flatMap(
-    (operation) => {
-      const matching = seen.invocations.filter((invocation) => invocation.operation === operation);
-      return matching.length ? [{ operation, ...row(matching) }] : [];
-    },
-  );
+  const operations = OPERATIONS.flatMap((operation) => {
+    const matching = seen.invocations.filter((invocation) => invocation.operation === operation);
+    return matching.length ? [{ operation, ...row(matching) }] : [];
+  });
   const checks = [...sent.keys()]
     .sort((a, b) => a - b)
     .map((number) => ({

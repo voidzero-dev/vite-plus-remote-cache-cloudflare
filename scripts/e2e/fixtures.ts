@@ -78,8 +78,10 @@ export async function seed(
 
 // An entry whose recorded use is a retention and a half old is gone for a fetch. Cron
 // deletes it once it has been gone for the grace period, which a last use of 0 has: the next runs
-// delete its row with its value object, and its blob with the last entry that names it. A store in
-// flight loses its lease, and Cron removes it after the grace period.
+// delete its row with its value object, and its blob with the last entry that names it. An upload
+// loses its lease, whether its bytes are on their way or wait for a store to name them, and so
+// does a store that reserved, on a deployment that lowered `unreserved`: Cron removes each after
+// the grace period.
 // Rows that an earlier run retired are left alone, so a run writes only its own: an entry whose
 // last use is 0, and an upload whose lease has ended.
 export async function retireTestData(admin: Admin): Promise<void> {

@@ -13,7 +13,7 @@ import {
   type Config,
   type OperatorIO,
 } from '../scripts/operator.ts';
-import { blobName, bytes, decodeResponse, eventually, harness } from './helpers.ts';
+import { blobName, bytes, decodeResponse, harness } from './helpers.ts';
 
 type Harness = Awaited<ReturnType<typeof harness>>;
 
@@ -914,7 +914,7 @@ test('purge withdraws one namespace by one written row, and Cron removes its ent
     assert.equal(await status(h.blob(name)), 404);
 
     // The operator enables the namespace again. What it held stays gone: for a fetch, for a
-    // download, and for a store that names the blob without bytes.
+    // download, and for a store that names the blob without an upload.
     await runOperator(['policy', '--namespace', 'test', '--enabled', 'on', '--writes', 'on'], io);
     assert.equal(await status(h.fetch([bytes('key'), bytes('shared')])), 404);
     assert.equal(await status(h.blob(name)), 404);
@@ -923,8 +923,8 @@ test('purge withdraws one namespace by one written row, and Cron removes its ent
       await status(h.store(bytes('shared'), bytes('value'), undefined, { blobName: name })),
       404,
     );
-    // The refused store deletes the value it wrote, after it answered.
-    await eventually(async () => (await objects('test')) === kept, 'the deletion of the value');
+    // The store is refused before it writes its value.
+    assert.equal(await objects('test'), kept);
     // A store after the purge is served, also within the second of the purge. Its key answers
     // with the new entry alone.
     const fresh = bytes('fresh archive');

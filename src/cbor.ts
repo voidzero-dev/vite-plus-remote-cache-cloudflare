@@ -1,17 +1,9 @@
 import { badRequest, tooLarge } from './errors.ts';
-import { BLOB_NAME, FETCH_KEYS, type Limits } from './limits.ts';
+import { FETCH_KEYS, type Limits } from './limits.ts';
 
 export interface FetchRequest {
   // The keys the server reads: the first distinct ones the request names, in its order.
   keys: Uint8Array[];
-}
-
-export interface StoreMetadata {
-  key: Uint8Array;
-  value: Uint8Array;
-  // The name of the entry's blob. The store's blob part holds its bytes. Without that part, the
-  // entry names a blob the server holds.
-  blob: string | null;
 }
 
 // The field names this version knows are short. A field with a longer name is one this version
@@ -192,22 +184,6 @@ export function decodeFetch(data: Uint8Array, limits: Limits): FetchRequest {
   });
   if (!keys?.length) badRequest();
   return { keys };
-}
-
-export function decodeStore(data: Uint8Array, limits: Limits): StoreMetadata {
-  const fields: Partial<StoreMetadata> = {};
-  decodeMap(data, (name, decoder) => {
-    if (name === 'key') fields.key = decoder.string(2, limits.key);
-    else if (name === 'value') fields.value = decoder.string(2, limits.value);
-    // Read a name of any length: one that is too long is invalid, like one with other characters.
-    else if (name === 'blob') fields.blob = decoder.optionalText(limits.metadata);
-    else return false;
-    return true;
-  });
-  if (!fields.key || !fields.value) badRequest();
-  const blob = fields.blob ?? null;
-  if (blob !== null && !BLOB_NAME.test(blob)) badRequest();
-  return { key: fields.key, value: fields.value, blob };
 }
 
 export function header(major: number, length: number): Uint8Array {

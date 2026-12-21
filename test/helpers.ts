@@ -216,12 +216,40 @@ export async function harness(
         .setProtectedHeader({ alg: 'RS256', kid })
         .sign(pair.privateKey);
     }
-    // A store's metadata is `{ key, value, blob? }`. A blob part gets the name the client would give
-    // its bytes, unless `blobName` says otherwise: a name of its own, or null for none. `blobName`
-    // without a blob part names a blob the namespace holds. `fields` adds other fields, and
-    // `headers` replaces the protocol header. `unsized` sends the body as a stream, so the request
-    // states no `Content-Length`. `blobFirst` sends the blob part before the metadata, and
-    // `epilogue` sends that text after the closing delimiter: the server refuses both.
+    // Upload a blob's bytes under `name`: `PUT /blob/{name}`, with the bytes as the body. `headers`
+    // replaces the protocol header and the content type, and `unsized` sends the body as a stream,
+    // so the request states no `Content-Length`.
+    async function upload(
+      name: string,
+      blob: Uint8Array,
+      options: {
+        token?: string;
+        scope?: string;
+        headers?: Record<string, string>;
+        unsized?: boolean;
+      } = {},
+    ) {
+      return mf.dispatchFetch(
+        `https://cache.example.com/projects/${options.scope ?? 'test'}/blob/${name}`,
+        {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${options.token ?? (await token())}`,
+            ...(options.headers ?? { 'Content-Type': 'application/octet-stream', ...protocol }),
+          },
+          ...(options.unsized
+            ? { body: new Blob([blob]).stream(), duplex: 'half' as const }
+            : { body: blob }),
+        },
+      );
+    }
+    // A store's body is its value, and its headers state its key and the name of its blob.
+    // - With `blob`, the helper first uploads those bytes under the name the client would give
+    //   them, unless `blobName` says otherwise: a name of its own, or null to upload nothing and
+    //   name no blob. An upload that fails is the helper's answer.
+    // - `blobName` without bytes names a blob the namespace holds.
+    // - `headers` replaces the protocol header and the content type, and `extra` adds headers.
+    //   `unsized` sends the value as a stream, so the request states no `Content-Length`.
     async function store(
       key: Uint8Array,
       value: Uint8Array,
@@ -229,56 +257,44 @@ export async function harness(
       options: {
         token?: string;
         scope?: string;
-        blobFirst?: boolean;
         blobName?: string | null;
-        fields?: Record<string, unknown>;
         headers?: Record<string, string>;
+        extra?: Record<string, string>;
         unsized?: boolean;
-        epilogue?: string;
       } = {},
     ) {
-      const form = new FormData();
-      const addBlob = () => {
-        if (blob !== undefined)
-          form.append('blob', new Blob([blob], { type: 'application/octet-stream' }), 'blob');
-      };
-      if (options.blobFirst) addBlob();
       const name =
         options.blobName !== undefined
           ? options.blobName
           : blob === undefined
             ? null
             : await blobName(blob);
-      const metadata = { key, value, ...(name === null ? {} : { blob: name }), ...options.fields };
-      form.append(
-        'metadata',
-        new Blob([encode(metadata)], { type: 'application/cbor' }),
-        'metadata',
-      );
-      if (!options.blobFirst) addBlob();
-      const request = new Request(
+      const authorization = `Bearer ${options.token ?? (await token())}`;
+      if (blob !== undefined && name !== null) {
+        const uploaded = await upload(name, blob, {
+          token: authorization.slice('Bearer '.length),
+          ...(options.scope === undefined ? {} : { scope: options.scope }),
+          ...(options.headers === undefined ? {} : { headers: options.headers }),
+        });
+        if (uploaded.status !== 200) return uploaded;
+        await uploaded.arrayBuffer();
+      }
+      return mf.dispatchFetch(
         `https://cache.example.com/projects/${options.scope ?? 'test'}/store`,
         {
           method: 'POST',
           headers: {
-            Authorization: `Bearer ${options.token ?? (await token())}`,
-            ...(options.headers ?? protocol),
+            Authorization: authorization,
+            'VP-Remote-Cache-Key': Buffer.from(key).toString('base64url'),
+            ...(name === null ? {} : { 'VP-Remote-Cache-Blob': name }),
+            ...(options.headers ?? { 'Content-Type': 'application/octet-stream', ...protocol }),
+            ...options.extra,
           },
-          body: form,
+          ...(options.unsized
+            ? { body: new Blob([value]).stream(), duplex: 'half' as const }
+            : { body: value }),
         },
       );
-      return mf.dispatchFetch(request.url, {
-        method: 'POST',
-        headers: Object.fromEntries(request.headers),
-        ...(options.unsized
-          ? { body: request.body, duplex: 'half' as const }
-          : {
-              body: Buffer.concat([
-                Buffer.from(await request.arrayBuffer()),
-                Buffer.from(options.epilogue ?? ''),
-              ]),
-            }),
-      });
     }
     // A fetch names one key or several, the ones it wants most first.
     function fetch(
@@ -319,6 +335,7 @@ export async function harness(
       // The keys that verify the tokens `token` signs, as GitHub publishes its own.
       jwks: { keys: [jwk] },
       store,
+      upload,
       fetch,
       blob,
       cron,

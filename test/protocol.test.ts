@@ -1,18 +1,24 @@
 import assert from 'node:assert/strict';
 import { test } from 'vite-plus/test';
 import { decode, encode } from 'cborg';
-import { decodeFetch, decodeStore, encodeEnvelope } from '../src/cbor.ts';
+import { decodeFetch, encodeEnvelope } from '../src/cbor.ts';
 import type { Entry } from '../src/database.ts';
 import { answered, pump } from '../src/fetch.ts';
-import { defaults, FETCH_ENTRIES, FETCH_KEYS, limitsFrom, MiB } from '../src/limits.ts';
-import { multipart } from '../src/multipart.ts';
-import { collect, Deadline, Input } from '../src/streams.ts';
+import {
+  BLOB_NAME,
+  defaults,
+  FETCH_ENTRIES,
+  FETCH_KEYS,
+  limitsFrom,
+  MiB,
+  type Limits,
+} from '../src/limits.ts';
+import { parameters } from '../src/media.ts';
+import { BLOB_HEADER, KEY_HEADER, storeRequest, uploadRequest } from '../src/store.ts';
+import { Deadline, readBody } from '../src/streams.ts';
 
 const bytes = (value: string) => new TextEncoder().encode(value);
 const hex = (value: string) => new Uint8Array(Buffer.from(value, 'hex'));
-// CBOR items in a row, for a map that no encoder writes, such as one with a field twice.
-const items = (...parts: (string | Uint8Array)[]) =>
-  new Uint8Array(Buffer.concat(parts.map((part) => (typeof part === 'string' ? hex(part) : part))));
 // The text item `keys`, the name of a fetch's one field.
 const KEYS = '646b657973';
 
@@ -114,102 +120,81 @@ test('a fetch keeps its first 64 distinct keys in order, and still checks the on
   assert.deepEqual(decodeFetch(encode({ keys: full }), defaults).keys, full);
 });
 
-test('store metadata names a blob or none, and skips other fields', () => {
-  const key = bytes('k'),
-    value = Uint8Array.of(0, 255),
-    name = `sha256-${'0123456789abcdef'.repeat(4)}`;
-  // An absent `blob` and a null one both mean an entry without a blob.
-  assert.deepEqual(decodeStore(encode({ key, value }), defaults), { key, value, blob: null });
-  assert.deepEqual(decodeStore(encode({ key, value, blob: null }), defaults), {
-    key,
-    value,
-    blob: null,
+// A key as a client spells it in the key header: base64url without padding.
+const spelled = (key: Uint8Array) => Buffer.from(key).toString('base64url');
+// The headers of a write as the Worker receives it: a store of the key `k` whose body is 5 bytes
+// long. `changes` replaces a header, or removes it with null. The request has no body: the server
+// reads a write's headers alone.
+function write(changes: Record<string, string | null> = {}): Request {
+  const headers = new Headers({
+    'Content-Type': 'application/octet-stream',
+    'Content-Length': '5',
+    [KEY_HEADER]: 'aw',
   });
-  assert.deepEqual(decodeStore(encode({ value, blob: name, key }), defaults), {
-    key,
-    value,
-    blob: name,
+  for (const [name, value] of Object.entries(changes))
+    if (value === null) headers.delete(name);
+    else headers.set(name, value);
+  return new Request('https://cache.example.com/projects/test/store', { method: 'POST', headers });
+}
+
+test('a store states its key in a header, as base64url without padding in its canonical spelling', () => {
+  assert.deepEqual([KEY_HEADER, BLOB_HEADER], ['VP-Remote-Cache-Key', 'VP-Remote-Cache-Blob']);
+  assert.deepEqual(storeRequest(write(), defaults), { key: bytes('k'), blob: null, length: 5 });
+  // A key is opaque bytes of 1 to 1024, and the header carries every one of them. The third key
+  // spells as `-_-_`, the two characters that base64url has in place of `+` and `/`.
+  for (const key of [
+    Uint8Array.of(0),
+    Uint8Array.of(0, 255, 159, 255),
+    Uint8Array.of(251, 255, 191),
+    new Uint8Array(defaults.key).fill(165),
+  ])
+    assert.deepEqual(
+      storeRequest(write({ [KEY_HEADER]: spelled(key) }), defaults),
+      { key, blob: null, length: 5 },
+      spelled(key).slice(0, 16),
+    );
+  // A header that this version doesn't know is ignored, so a later version can add one.
+  assert.deepEqual(
+    storeRequest(write({ 'VP-Remote-Cache-Later': 'x', 'X-Other': '1' }), defaults),
+    { key: bytes('k'), blob: null, length: 5 },
+  );
+  // No key, an empty one, padding, the characters of standard base64, and other characters. A
+  // header sent twice reads as its two values with a comma between them.
+  for (const key of [null, '', 'aw==', 'aw=', 'a+b/', 'a w', 'a.w', '"aw"', 'aw, aw', 'a\u00e9'])
+    assert.throws(
+      () => storeRequest(write({ [KEY_HEADER]: key }), defaults),
+      { status: 400, code: 'invalid_request' },
+      String(key),
+    );
+  // Spellings that no encoder writes: a length that holds no whole byte, and bits set past the
+  // last byte. `ax` decodes to the byte of `aw`, and one key must have one spelling.
+  for (const key of ['a', 'aaaaa', 'ax', 'aw1', 'AAB'])
+    assert.throws(
+      () => storeRequest(write({ [KEY_HEADER]: key }), defaults),
+      { status: 400, code: 'invalid_request' },
+      key,
+    );
+  // A key longer than the key limit is too large. The spelling's length says so, before the
+  // server decodes it.
+  for (const key of [spelled(new Uint8Array(defaults.key + 1)), 'A'.repeat(64 * 1024)])
+    assert.throws(
+      () => storeRequest(write({ [KEY_HEADER]: key }), defaults),
+      { status: 413, code: 'size_limit' },
+      `${key.length} characters`,
+    );
+  // A character outside the alphabet makes a header invalid, whatever its length.
+  assert.throws(() => storeRequest(write({ [KEY_HEADER]: `${'A'.repeat(2000)}=` }), defaults), {
+    status: 400,
   });
-  // A name in two chunks.
-  assert.deepEqual(
-    decodeStore(
-      items(
-        'a3',
-        encode('key'),
-        encode(key),
-        encode('value'),
-        encode(value),
-        '64626c6f62',
-        '7f6161',
-        '6162ff',
-      ),
-      defaults,
-    ),
-    { key, value, blob: 'ab' },
-  );
-  // An empty key and an empty value are a key and a value.
-  assert.deepEqual(
-    decodeStore(encode({ key: new Uint8Array(), value: new Uint8Array() }), defaults),
-    { key: new Uint8Array(), value: new Uint8Array(), blob: null },
-  );
-  // The fields of a version 1 store are fields this version doesn't know.
-  assert.deepEqual(
-    decodeStore(
-      encode({ key, secondary_key: bytes('s'), value, blob_id: 'b1', class: 'protected' }),
-      defaults,
-    ),
-    { key, value, blob: null },
-  );
-  assert.deepEqual(
-    decodeStore(encode({ key, ['n'.repeat(300)]: [value], value, blob: name }), defaults),
-    { key, value, blob: name },
-  );
-  for (const invalid of [
-    {},
-    { key },
-    { value },
-    { key: 'k', value },
-    { key, value: 'v' },
-    { key: null, value },
-    { key, value, blob: 1 },
-    { key, value, blob: false },
-    { key, value, blob: bytes('b1') },
-    { key, value, blob: [name] },
-  ])
-    assert.throws(() => decodeStore(encode(invalid), defaults), { status: 400 });
-  // A known field twice, whatever its values, and a trailing byte.
-  const field = (name: string, item: unknown) => [encode(name), encode(item)];
-  for (const invalid of [
-    items('a3', ...field('key', key), ...field('value', value), ...field('key', key)),
-    items('a3', ...field('key', key), ...field('value', value), ...field('value', value)),
-    items(
-      'a4',
-      ...field('key', key),
-      ...field('value', value),
-      ...field('blob', null),
-      ...field('blob', name),
-    ),
-    items('a2', ...field('key', key), ...field('value', value), '00'),
-  ])
-    assert.throws(() => decodeStore(invalid, defaults), { status: 400 });
-  assert.throws(
-    () => decodeStore(encode({ key, value: new Uint8Array(defaults.value + 1) }), defaults),
-    { status: 413 },
-  );
-  assert.throws(
-    () => decodeStore(encode({ key: new Uint8Array(defaults.key + 1), value }), defaults),
-    { status: 413 },
-  );
-  // A lowered limit applies to the field it names.
-  const lowered = { ...defaults, key: 1, value: 2 };
-  assert.deepEqual(decodeStore(encode({ key, value }), lowered), { key, value, blob: null });
-  assert.throws(() => decodeStore(encode({ key: bytes('kk'), value }), lowered), { status: 413 });
-  assert.throws(() => decodeStore(encode({ key, value: bytes('vvv') }), lowered), { status: 413 });
+  // A lowered limit applies to the key.
+  const lowered = { ...defaults, key: 4 };
+  assert.deepEqual(storeRequest(write({ [KEY_HEADER]: 'AQIDBA' }), lowered).key, hex('01020304'));
+  assert.throws(() => storeRequest(write({ [KEY_HEADER]: 'AQIDBAU' }), lowered), { status: 413 });
 });
 
 test('a blob name is 1 to 128 characters that a URL path segment carries unescaped, and any other name is invalid', () => {
-  const key = bytes('k'),
-    value = bytes('v');
+  // Without the header, the entry has no blob.
+  assert.equal(storeRequest(write(), defaults).blob, null);
   for (const name of [
     'a',
     'Z',
@@ -220,7 +205,7 @@ test('a blob name is 1 to 128 characters that a URL path segment carries unescap
     '0..',
     'x'.repeat(128),
   ])
-    assert.equal(decodeStore(encode({ key, value, blob: name }), defaults).blob, name, name);
+    assert.equal(storeRequest(write({ [BLOB_HEADER]: name }), defaults).blob, name, name);
   for (const name of [
     '',
     '.',
@@ -231,64 +216,251 @@ test('a blob name is 1 to 128 characters that a URL path segment carries unescap
     'a/b',
     'a b',
     'a%2F',
-    'a\n',
+    'a,b',
     'caf\u00e9',
     'x'.repeat(129),
-    // A name of any length is invalid, not too large: the metadata's limit bounds it.
+    // A name of any length is invalid, never too large.
     'x'.repeat(256),
     'x'.repeat(257),
     'x'.repeat(64 * 1024),
   ])
     assert.throws(
-      () => decodeStore(encode({ key, value, blob: name }), defaults),
-      { status: 400 },
+      () => storeRequest(write({ [BLOB_HEADER]: name }), defaults),
+      { status: 400, code: 'invalid_request' },
       `${name.length} characters: ${JSON.stringify(name.slice(0, 16))}`,
     );
-  // A name that isn't UTF-8.
+  // A header carries no line break. The pattern that an upload's path and this header share
+  // refuses a name that ends with one all the same.
+  assert.equal(BLOB_NAME.test('a\n'), false);
+  assert.equal(BLOB_NAME.test('a'), true);
+});
+
+test('a write states application/octet-stream and its length, and a length over its limit is too large', () => {
+  // A store's body is its value, up to the value limit. An upload's is its blob, up to the blob
+  // limit.
+  for (const [what, parse, limit] of [
+    ['store', (request: Request, limits: Limits) => storeRequest(request, limits).length, 'value'],
+    ['upload', uploadRequest, 'blob'],
+  ] as const) {
+    const length = (changes: Record<string, string | null>, limits = defaults) =>
+      parse(write(changes), limits);
+    assert.equal(length({}), 5, what);
+    // An empty body is a value, and a blob.
+    assert.equal(length({ 'Content-Length': '0' }), 0, what);
+    assert.equal(length({ 'Content-Length': String(defaults[limit]) }), defaults[limit], what);
+    // The media type is read without its case and without its parameters.
+    for (const type of ['Application/Octet-Stream', 'application/octet-stream; charset=binary'])
+      assert.equal(length({ 'Content-Type': type }), 5, `${what}: ${type}`);
+    // No media type, another one, and one whose parameters are malformed.
+    for (const type of [
+      null,
+      '',
+      'application/cbor',
+      'multipart/form-data; boundary=x',
+      'text/plain',
+      'application/octet-stream-x',
+      'application/octet-stream;',
+    ])
+      assert.throws(
+        () => length({ 'Content-Type': type }),
+        { status: 400, code: 'invalid_request' },
+        `${what}: ${type}`,
+      );
+    // R2 takes a stream only with its length, so a write must state one.
+    assert.throws(() => length({ 'Content-Length': null }), {
+      status: 411,
+      code: 'length_required',
+    });
+    // The media type is checked first.
+    assert.throws(() => length({ 'Content-Type': 'application/cbor', 'Content-Length': null }), {
+      status: 400,
+    });
+    for (const stated of ['', 'five', '-1', '+1', '1.5', '0x10', '5 5', '5, 5'])
+      assert.throws(
+        () => length({ 'Content-Length': stated }),
+        { status: 400, code: 'invalid_request' },
+        `${what}: ${stated}`,
+      );
+    // A byte over the limit, and a length that no body has.
+    for (const stated of [String(defaults[limit] + 1), '9'.repeat(30)])
+      assert.throws(
+        () => length({ 'Content-Length': stated }),
+        { status: 413, code: 'size_limit' },
+        `${what}: ${stated}`,
+      );
+    // A lowered limit applies to the write it names.
+    const lowered = { ...defaults, [limit]: 4 };
+    assert.equal(length({ 'Content-Length': '4' }, lowered), 4, what);
+    assert.throws(() => length({}, lowered), { status: 413 }, what);
+  }
+  // Each write has its own limit: a blob of 64 MiB is an upload, and too large for a store.
+  const blob = write({ 'Content-Length': String(defaults.blob) });
+  assert.equal(uploadRequest(blob, defaults), 64 * MiB);
+  assert.throws(() => storeRequest(blob, defaults), { status: 413 });
+  // An upload has no key: its path names the blob.
+  assert.equal(uploadRequest(write({ [KEY_HEADER]: null }), defaults), 5);
+  // A store's length is checked before its key, and its key before its blob's name.
   assert.throws(
-    () =>
-      decodeStore(
-        items(
-          'a3',
-          encode('key'),
-          encode(key),
-          encode('value'),
-          encode(value),
-          '64626c6f62',
-          '61ff',
-        ),
-        defaults,
-      ),
-    { status: 400 },
+    () => storeRequest(write({ 'Content-Length': null, [KEY_HEADER]: null }), defaults),
+    { status: 411 },
+  );
+  assert.throws(
+    () => storeRequest(write({ [KEY_HEADER]: 'A'.repeat(2000), [BLOB_HEADER]: '.' }), defaults),
+    { status: 413 },
   );
 });
 
-test('multipart accepts bounded preamble, padding, and epilogue and rejects invalid parts', async () => {
-  const headers =
-    'Content-Disposition: form-data; name="metadata"\r\nContent-Type: application/cbor\r\n\r\n';
-  const valid = `preamble\r\n--x \t\r\n${headers}abc\r\n--x-- \t\r\nepilogue`;
-  async function parse(data: string, limit = 1024) {
-    const deadline = new Deadline(5000);
-    const input = new Input(new Blob([data]).stream(), 4096, deadline);
-    try {
-      const parts = [];
-      for await (const part of multipart(input, 'x', limit))
-        parts.push(Buffer.from(await collect(part.body, 1024)).toString());
-      return parts;
-    } finally {
-      input.close();
-      deadline.dispose();
-    }
-  }
-  assert.deepEqual(await parse(valid), ['abc']);
-  for (const data of [
-    `--x\r\n${headers}abc\r\n--x\r\n${headers}abc\r\n--x--`,
-    `--x\r\n${headers.replace('metadata', 'unknown')}abc\r\n--x--`,
-    `--x\r\n${headers.replace('application/cbor', 'text/plain')}abc\r\n--x--`,
-    `--x\r\n${headers}abc\r\n--x--invalid`,
+test('a write without a stated length is refused with 411, and no byte of its body is read', () => {
+  let pulled = false;
+  const request = new Request('https://cache.example.com/projects/test/store', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/octet-stream', [KEY_HEADER]: 'aw' },
+    // Pull only when a reader asks.
+    body: new ReadableStream(
+      {
+        pull() {
+          pulled = true;
+        },
+      },
+      { highWaterMark: 0 },
+    ),
+    duplex: 'half',
+  } as RequestInit);
+  assert.equal(request.headers.has('Content-Length'), false);
+  assert.throws(() => storeRequest(request, defaults), { status: 411, code: 'length_required' });
+  assert.throws(() => uploadRequest(request, defaults), { status: 411, code: 'length_required' });
+  assert.equal(pulled, false);
+  assert.equal(request.bodyUsed, false);
+});
+
+test('a media type is read without its case, and its parameters by name', () => {
+  const read = (raw: string) => {
+    const { type, params } = parameters(raw);
+    return [type, Object.fromEntries(params)];
+  };
+  assert.deepEqual(read('application/octet-stream'), ['application/octet-stream', {}]);
+  assert.deepEqual(read(' Application/CBOR '), ['application/cbor', {}]);
+  assert.deepEqual(read(''), ['', {}]);
+  assert.deepEqual(read('multipart/form-data; boundary=x'), [
+    'multipart/form-data',
+    { boundary: 'x' },
+  ]);
+  // A name is read without its case, and a value keeps its own. A quoted value loses its quotes
+  // and its escapes, and can hold a semicolon or nothing.
+  assert.deepEqual(read('text/plain;Charset=UTF-8 ; q="a;b \\"c\\""; empty=""'), [
+    'text/plain',
+    { charset: 'UTF-8', q: 'a;b "c"', empty: '' },
+  ]);
+  // A parameter named twice, one without a name or a value, and what is no parameter.
+  for (const invalid of [
+    'a/b; x=1; x=2',
+    'a/b; x=1; X=2',
+    'a/b;',
+    'a/b; x',
+    'a/b; x=',
+    'a/b; =1',
+    'a/b; x=1 y=2',
+    'a/b; x=1;',
+    'a/b; x="1" 2',
   ])
-    await assert.rejects(parse(data), { status: 400 });
-  await assert.rejects(parse('a'.repeat(1025) + '\r\n' + valid), { status: 413 });
+    assert.throws(() => parameters(invalid), { status: 400, code: 'invalid_request' }, invalid);
+});
+
+// A body that arrives in `chunks`, one for each read. `state` records whether its reader
+// cancelled it.
+function arriving(chunks: Uint8Array[], state = { cancelled: false }): ReadableStream<Uint8Array> {
+  const left = [...chunks];
+  return new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        const chunk = left.shift();
+        if (chunk) controller.enqueue(chunk);
+        else controller.close();
+      },
+      cancel() {
+        state.cancelled = true;
+      },
+    },
+    { highWaterMark: 0 },
+  );
+}
+
+test('a small body is read whole up to its limit, and a longer one is too large', async () => {
+  const deadline = new Deadline(5000);
+  try {
+    assert.deepEqual(
+      await readBody(arriving([Uint8Array.of(1, 2), Uint8Array.of(3)]), 8, deadline),
+      Uint8Array.of(1, 2, 3),
+    );
+    // A body of exactly the limit fits, and so does one without a byte.
+    assert.deepEqual(
+      await readBody(arriving([Uint8Array.of(1, 2), Uint8Array.of(3)]), 3, deadline),
+      Uint8Array.of(1, 2, 3),
+    );
+    assert.deepEqual(await readBody(arriving([]), 3, deadline), new Uint8Array());
+    assert.deepEqual(await readBody(arriving([new Uint8Array()]), 3, deadline), new Uint8Array());
+    // A body that arrives a byte at a time.
+    const slow = Array.from({ length: 1000 }, (_, i) => Uint8Array.of(i % 256));
+    assert.deepEqual(
+      await readBody(arriving(slow), 1000, deadline),
+      Uint8Array.from(slow, (chunk) => chunk[0]!),
+    );
+    // A byte past the limit is `413`, in a chunk of its own or within one. The reader cancels
+    // the rest of the body.
+    for (const chunks of [
+      [Uint8Array.of(1, 2, 3), Uint8Array.of(4), Uint8Array.of(5)],
+      [Uint8Array.of(1, 2), Uint8Array.of(3, 4), Uint8Array.of(5)],
+      [Uint8Array.of(1, 2, 3, 4), Uint8Array.of(5)],
+    ]) {
+      const state = { cancelled: false };
+      await assert.rejects(readBody(arriving(chunks, state), 3, deadline), {
+        status: 413,
+        code: 'size_limit',
+      });
+      assert.equal(state.cancelled, true);
+    }
+    // A request without a body.
+    await assert.rejects(readBody(null, 3, deadline), { status: 400, code: 'invalid_request' });
+    // A body that fails fails its read.
+    const failing = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        controller.error(new Error('Injected body failure'));
+      },
+    });
+    await assert.rejects(readBody(failing, 3, deadline), { message: 'Injected body failure' });
+  } finally {
+    deadline.dispose();
+  }
+});
+
+test('a body that stops arriving fails its read at the deadline, and is cancelled', async () => {
+  const state = { cancelled: false };
+  // The first chunk arrives, and no other.
+  const stalled = new ReadableStream<Uint8Array>(
+    {
+      start(controller) {
+        controller.enqueue(Uint8Array.of(1));
+      },
+      cancel() {
+        state.cancelled = true;
+      },
+    },
+    { highWaterMark: 1 },
+  );
+  const deadline = new Deadline(20);
+  try {
+    await assert.rejects(readBody(stalled, 8, deadline), { status: 503, code: 'deadline' });
+    assert.equal(state.cancelled, true);
+    // A read that starts after the deadline fails the same way.
+    const late = { cancelled: false };
+    await assert.rejects(readBody(arriving([Uint8Array.of(1)], late), 8, deadline), {
+      status: 503,
+      code: 'deadline',
+    });
+    assert.equal(late.cancelled, true);
+  } finally {
+    deadline.dispose();
+  }
 });
 
 test('CBOR rejects duplicate, missing, wrong-type, nested, oversized, and trailing fields', () => {
@@ -359,8 +531,18 @@ test('CBOR rejects duplicate, missing, wrong-type, nested, oversized, and traili
 test('limits default to the tested values, and a deployment can only lower them', () => {
   assert.deepEqual(limitsFrom('{}'), defaults);
   assert.deepEqual(limitsFrom(JSON.stringify(defaults)), defaults);
-  // A key is 1 KiB, and a fetch answers with 8 MiB of values.
-  assert.deepEqual([defaults.key, defaults.answer], [1024, 8 * MiB]);
+  // A key is 1 KiB, a value 4 MiB and a blob 64 MiB. A fetch's request is 128 KiB, and its answer
+  // holds 8 MiB of values. A store reserves nothing for a value of up to 4 MiB, which is every
+  // value. A write takes two minutes.
+  assert.deepEqual(defaults, {
+    key: 1024,
+    value: 4 * MiB,
+    fetch: 128 * 1024,
+    answer: 8 * MiB,
+    blob: 64 * MiB,
+    unreserved: 4 * MiB,
+    deadlineMs: 120_000,
+  });
   // Lowering one limit leaves the others, and the defaults themselves.
   assert.deepEqual(limitsFrom(JSON.stringify({ value: 1024, answer: 1, deadlineMs: 1000 })), {
     ...defaults,
@@ -383,6 +565,9 @@ test('limits default to the tested values, and a deployment can only lower them'
     { value: defaults.value + 1 },
     { answer: defaults.answer + 1 },
     { key: defaults.key + 1 },
+    { blob: defaults.blob + 1 },
+    { unreserved: defaults.unreserved + 1 },
+    { deadlineMs: defaults.deadlineMs + 1 },
   ])
     assert.throws(
       () => limitsFrom(JSON.stringify(invalid)),
@@ -391,22 +576,43 @@ test('limits default to the tested values, and a deployment can only lower them'
     );
 });
 
+test('the limits of the multipart store are gone, and a deployment that still names one is refused', () => {
+  const unknown = /Limits must be positive integers no larger than the tested defaults/;
+  // A store's body is its value and an upload's is its blob, so no limit bounds a whole store,
+  // its metadata or the headers of a part. Each is an unknown name now, at any value.
+  for (const name of ['store', 'metadata', 'headers'])
+    for (const value of [1, 1024, 72 * MiB]) {
+      assert.throws(() => limitsFrom(JSON.stringify({ [name]: value })), unknown, name);
+      assert.equal(Object.hasOwn(defaults, name), false, name);
+    }
+  // Beside limits that exist too, which the refusal leaves alone.
+  assert.throws(() => limitsFrom(JSON.stringify({ value: 64, blob: 1024, store: 2256 })), unknown);
+  assert.deepEqual(limitsFrom(JSON.stringify({ value: 64, blob: 1024 })), {
+    ...defaults,
+    value: 64,
+    blob: 1024,
+  });
+});
+
 test('a deployment can lower the length a store sends without a reservation, and neither raise it nor set it to 0', () => {
-  // A store whose request is at most 64 KiB reserves nothing.
-  assert.equal(defaults.unreserved, 64 * 1024);
-  assert.equal(limitsFrom('{}').unreserved, 64 * 1024);
-  // At 1 every store reserves: no request is that short.
-  for (const unreserved of [1, 512, defaults.unreserved])
+  // By default the length is the value limit, 4 MiB: no store reserves.
+  assert.equal(defaults.unreserved, 4 * MiB);
+  assert.equal(defaults.unreserved, defaults.value);
+  assert.equal(limitsFrom('{}').unreserved, 4 * MiB);
+  // A deployment that lowers it makes a store of a longer value reserve. At 1 every store
+  // reserves, but one whose value is a single byte or empty.
+  for (const unreserved of [1, 512, 64 * 1024, defaults.unreserved - 1, defaults.unreserved])
     assert.deepEqual(limitsFrom(JSON.stringify({ unreserved })), { ...defaults, unreserved });
   const refused = /Limits must be positive integers no larger than the tested defaults/;
-  for (const unreserved of [0, -1, 1.5, '1024', null, defaults.unreserved + 1, defaults.store])
+  for (const unreserved of [0, -1, 1.5, '1024', null, defaults.unreserved + 1, defaults.blob])
     assert.throws(
       () => limitsFrom(JSON.stringify({ unreserved })),
       refused,
       JSON.stringify(unreserved),
     );
-  // It depends on no other limit. Under a store limit below it, no store reserves.
-  const short = { key: 16, value: 64, metadata: 208, blob: 1024, store: 2256 };
+  // It depends on no other limit. A deployment that lowers the value limit alone keeps the
+  // length, and no store reserves there either.
+  const short = { key: 16, value: 64, blob: 1024 };
   assert.equal(limitsFrom(JSON.stringify(short)).unreserved, defaults.unreserved);
 });
 
@@ -419,28 +625,26 @@ test('a limit named like a property that every object inherits is refused as an 
   assert.equal(limitsFrom('{"value": 1024}').value, 1024);
 });
 
-test('envelope limits must hold their fields and framing', () => {
-  const envelope = /Envelope limits must accommodate field limits and framing/;
-  const lowered = (limits: Partial<typeof defaults>) => limitsFrom(JSON.stringify(limits));
-  // A store's metadata holds a key, a value and 128 bytes of framing.
-  const metadata = defaults.key + defaults.value + 128;
-  assert.equal(lowered({ metadata }).metadata, metadata);
-  assert.throws(() => lowered({ metadata: metadata - 1 }), envelope);
+test('the fetch limit must hold a key of the key limit and its framing, and no other limit depends on another', () => {
+  const framing = /The fetch limit must hold a key of the key limit and its framing/;
+  const lowered = (limits: Partial<Limits>) => limitsFrom(JSON.stringify(limits));
   // A fetch holds a key and 128 bytes of framing.
   assert.equal(lowered({ fetch: defaults.key + 128 }).fetch, defaults.key + 128);
-  assert.throws(() => lowered({ fetch: defaults.key + 127 }), envelope);
-  // A store holds its metadata, a blob and 1024 bytes of framing.
-  const store = defaults.metadata + defaults.blob + 1024;
-  assert.equal(lowered({ store }).store, store);
-  assert.throws(() => lowered({ store: store - 1 }), envelope);
-  // Lower fields let the envelopes go lower.
-  const small = { key: 16, value: 64, metadata: 208, fetch: 144, blob: 1024, store: 2256 };
+  assert.throws(() => lowered({ fetch: defaults.key + 127 }), framing);
+  assert.throws(() => lowered({ fetch: 1 }), framing);
+  // A lower key limit lets the fetch limit go lower.
+  const small = { key: 16, value: 64, fetch: 144, blob: 1024 };
   assert.deepEqual(lowered(small), { ...defaults, ...small });
-  assert.throws(() => lowered({ ...small, metadata: 207 }), envelope);
-  assert.throws(() => lowered({ ...small, fetch: 143 }), envelope);
-  assert.throws(() => lowered({ ...small, store: 2255 }), envelope);
-  // The answer's budget depends on no other limit: the first key is answered whatever its size.
-  assert.equal(lowered({ answer: 1 }).answer, 1);
+  assert.throws(() => lowered({ ...small, fetch: 143 }), framing);
+  assert.equal(lowered({ key: 1, fetch: 129 }).fetch, 129);
+  assert.throws(() => lowered({ key: 1, fetch: 128 }), framing);
+  // A store's key travels in a header, and its value and its blob are bodies of their own. So
+  // the value, blob and reservation limits go down to a byte whatever the others are, and so
+  // does the answer's budget: the first key is answered whatever its size.
+  const least = { value: 1, blob: 1, answer: 1, unreserved: 1, deadlineMs: 1 };
+  assert.deepEqual(lowered(least), { ...defaults, ...least });
+  // A value limit under the key limit, and a blob limit under the value limit.
+  assert.deepEqual(lowered({ value: 512, blob: 256 }), { ...defaults, value: 512, blob: 256 });
 });
 
 // A row of `selectEntries`: an entry of `key` with a value of `size` bytes.
@@ -550,74 +754,122 @@ test('a fetch answers the newest entries of a key up to the lowered entries_per_
   assert.deepEqual(summary(answered([a, b], [...rows, row(b, 6, 81, 2)], 100)), [['a', [5, 4]]]);
 });
 
-test('multipart accepts every split point, either part order, and boundary-like blob bytes', async () => {
-  for (const blobFirst of [false, true]) {
-    const metadata =
-      '--test\r\nContent-Disposition: form-data; name="metadata"\r\nContent-Type: application/cbor\r\n\r\nabc\r\n';
-    const blob =
-      '--test\r\nContent-Disposition: form-data; name="blob"; filename="out"\r\nContent-Type: application/octet-stream\r\n\r\nx\r\n--testXYz\r\n--test--XYz\r\n';
-    const data = Buffer.from((blobFirst ? blob + metadata : metadata + blob) + '--test--\r\n');
-    for (let split = 1; split < data.length; split++) {
-      const stream = new ReadableStream({
-        start(controller) {
-          controller.enqueue(data.subarray(0, split));
-          controller.enqueue(data.subarray(split));
-          controller.close();
-        },
-      });
-      const deadline = new Deadline(5000);
-      const input = new Input(stream, 4096, deadline);
-      try {
-        const result: Record<string, string> = {};
-        for await (const part of multipart(input, 'test', 1024))
-          result[part.name] = Buffer.from(await collect(part.body, 1024)).toString();
-        assert.deepEqual(result, { metadata: 'abc', blob: 'x\r\n--testXYz\r\n--test--XYz' });
-      } finally {
-        deadline.dispose();
-        input.close();
-      }
-    }
-  }
-});
-
-test('multipart streams a part whose bytes repeat padded boundary prefixes', async () => {
-  // Each prefix is followed by padding up to the header limit and then a non-CRLF byte, so it
-  // stays body data. The parser must still yield as it reads instead of buffering the whole body.
-  const prefix = '\r\n--b' + ' '.repeat(8186) + 'X';
-  const value = prefix.repeat(128);
-  const data = Buffer.from(
-    'preamble\r\n--b\r\nContent-Disposition: form-data; name="metadata"\r\nContent-Type: application/cbor\r\n\r\n' +
-      value +
-      '\r\n--b--\r\n',
-  );
-  let offset = 0;
-  const stream = new ReadableStream<Uint8Array>({
-    pull(controller) {
-      if (offset >= data.length) return controller.close();
-      controller.enqueue(data.subarray(offset, offset + 65536));
-      offset += 65536;
+// A response body that records what `pump` does to it: the chunks of each write, its close and
+// its abort.
+function recorded() {
+  const record = { writes: [] as number[][], closed: 0, aborted: [] as unknown[] };
+  const writable = new WritableStream<Uint8Array>({
+    write(chunk) {
+      record.writes.push([...chunk]);
+    },
+    close() {
+      record.closed++;
+    },
+    abort(reason) {
+      record.aborted.push(reason);
     },
   });
-  const deadline = new Deadline(5000);
-  const input = new Input(stream, data.length, deadline);
-  let largest = 0;
-  const fill = input.fill.bind(input);
-  input.fill = async () => {
-    const more = await fill();
-    largest = Math.max(largest, input.buffer.length);
-    return more;
-  };
-  try {
-    const chunks: Uint8Array[] = [];
-    for await (const part of multipart(input, 'b', 8192))
-      for await (const chunk of part.body) chunks.push(chunk);
-    assert.equal(Buffer.concat(chunks).toString(), value);
-    assert.ok(chunks.length > 1, `expected several chunks, received ${chunks.length}`);
-    assert.ok(largest < 128 * 1024, `buffer reached ${largest} bytes`);
-  } finally {
-    deadline.dispose();
-    input.close();
-  }
+  return { record, writable };
+}
+// A value that R2 streams in `chunks`.
+const streamed = (...chunks: Uint8Array[]) =>
+  new ReadableStream<Uint8Array>({
+    start(controller) {
+      for (const chunk of chunks) controller.enqueue(chunk);
+      controller.close();
+    },
+  });
+
+test('a response writes the bytes between two streams in one write, and pipes each stream', async () => {
+  const { record, writable } = recorded();
+  await pump(
+    [
+      Uint8Array.of(1),
+      Uint8Array.of(2, 3),
+      streamed(Uint8Array.of(4), Uint8Array.of(5, 6)),
+      Uint8Array.of(7),
+      new Uint8Array(),
+      Uint8Array.of(8),
+      // Two streams with no bytes between them, the first one empty.
+      streamed(),
+      streamed(Uint8Array.of(9)),
+      Uint8Array.of(10),
+    ],
+    writable,
+  );
+  // A stream's chunks arrive as R2 gave them, and the byte arrays around them joined.
+  assert.deepEqual(record.writes, [[1, 2, 3], [4], [5, 6], [7, 8], [9], [10]]);
+  assert.deepEqual([record.closed, record.aborted], [1, []]);
+
+  // An answer of small values holds no stream: it is one write.
+  const whole = recorded();
+  await pump(
+    [Uint8Array.of(1), Uint8Array.of(2), new Uint8Array(3).fill(3), Uint8Array.of(4)],
+    whole.writable,
+  );
+  assert.deepEqual(whole.record.writes, [[1, 2, 3, 3, 3, 4]]);
+  assert.equal(whole.record.closed, 1);
+
+  // A stream first and last, and nothing at all.
+  const edges = recorded();
+  await pump(
+    [streamed(Uint8Array.of(1)), Uint8Array.of(2), streamed(Uint8Array.of(3))],
+    edges.writable,
+  );
+  assert.deepEqual(edges.record.writes, [[1], [2], [3]]);
+  assert.equal(edges.record.closed, 1);
+  const empty = recorded();
+  await pump([], empty.writable);
+  assert.deepEqual([empty.record.writes, empty.record.closed], [[], 1]);
+});
+
+test('a value that fails on its way aborts the response, and cancels the values after it', async () => {
+  const { record, writable } = recorded();
+  const failure = new Error('Injected R2 read failure');
+  let reads = 0;
+  // An R2 body that gives one chunk and then fails.
+  const failing = new ReadableStream<Uint8Array>(
+    {
+      pull(controller) {
+        if (reads++ === 0) controller.enqueue(Uint8Array.of(4));
+        else controller.error(failure);
+      },
+    },
+    { highWaterMark: 0 },
+  );
+  let later = false;
+  const rest = new ReadableStream<Uint8Array>({
+    cancel: () => {
+      later = true;
+    },
+  });
+  // The response is on its way when `pump` runs, so the failure goes to the body and `pump`
+  // itself never throws: the client reads a body cut short.
+  await pump([Uint8Array.of(1), failing, Uint8Array.of(2), rest, Uint8Array.of(3)], writable);
+  assert.deepEqual(record.writes, [[1], [4]]);
+  assert.deepEqual(record.aborted, [failure]);
+  assert.equal(record.closed, 0);
+  assert.equal(later, true);
+});
+
+test('a response that fails while a run of bytes is written cancels every value', async () => {
+  const cancelled: string[] = [];
+  const value = (name: string) =>
+    new ReadableStream<Uint8Array>({
+      cancel: () => {
+        cancelled.push(name);
+      },
+    });
+  const writes: number[][] = [];
+  const writable = new WritableStream<Uint8Array>({
+    write(chunk) {
+      writes.push([...chunk]);
+      throw new Error('The client went away');
+    },
+  });
+  await pump([Uint8Array.of(1), value('first'), Uint8Array.of(2), value('second')], writable);
+  assert.deepEqual(writes, [[1]]);
+  assert.deepEqual(cancelled, ['first', 'second']);
 });
 
 test('a cancelled response cancels the value being copied and the ones after it', async () => {

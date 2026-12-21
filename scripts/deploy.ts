@@ -20,17 +20,28 @@ export async function checkDeployment(
   request: typeof fetch = fetch,
 ): Promise<void> {
   const key = new TextEncoder().encode(`deployment-check:${randomUUID()}`);
-  // Only a store reads the namespace's policy before its body, so only it shows a disabled
-  // namespace. A fetch refuses an empty body and misses an unknown key either way.
+  // Only a store reads the namespace's policy, so only it shows a disabled namespace. The store
+  // is well formed but for its credentials, an empty value under a key: the server refuses a
+  // store whose headers are wrong before it reads the policy. A fetch refuses an empty body and
+  // misses an unknown key either way.
+  const cbor = { 'Content-Type': 'application/cbor' };
   const checks = [
-    { path: 'store', status: enabled ? 401 : 404, body: undefined },
-    { path: 'fetch', status: 400, body: new Uint8Array() },
-    { path: 'fetch', status: 404, body: encode({ keys: [key] }) },
+    {
+      path: 'store',
+      status: enabled ? 401 : 404,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'VP-Remote-Cache-Key': Buffer.from(key).toString('base64url'),
+      },
+      body: new Uint8Array(),
+    },
+    { path: 'fetch', status: 400, headers: cbor, body: new Uint8Array() },
+    { path: 'fetch', status: 404, headers: cbor, body: encode({ keys: [key] }) },
   ];
   for (const check of checks) {
     const response = await request(`${endpoint}/${check.path}`, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/cbor', [PROTOCOL_HEADER]: String(PROTOCOL_VERSION) },
+      headers: { ...check.headers, [PROTOCOL_HEADER]: String(PROTOCOL_VERSION) },
       body: check.body,
       redirect: 'error',
       signal: AbortSignal.timeout(10_000),

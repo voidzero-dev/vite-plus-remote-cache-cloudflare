@@ -19,6 +19,8 @@ import { Observations } from '../src/observations.ts';
 
 type Harness = Awaited<ReturnType<typeof harness>>;
 const ENTRIES = 5000;
+// The length of a common value: one production deployment averages 669 KB.
+const VALUE = 669_000;
 const exp = Math.floor(Date.now() / 1000) + 300;
 
 // Fill `test` with `count` keys of one entry each. Entry `i` was last used `i` seconds ago, and
@@ -42,23 +44,42 @@ async function count(h: Harness, table: string): Promise<number> {
   return (await h.db.prepare(`SELECT count(*) AS n FROM ${table}`).first<{ n: number }>())!.n;
 }
 
-// One store of a key, as the Worker runs it: read the namespace, reserve, publish. `reserved` is
-// what the Worker reserves for the store: the length of a request longer than `unreserved`. With
-// 0 it is a shorter request, which has no upload. `blob` names the store's blob, and `blobSize` is
-// the size of the bytes it sends for it.
+// One upload of a blob, as the Worker runs it in D1: read the namespace, and reserve the blob's
+// length under `name`. The reservation is the one row an upload writes. The bytes themselves go
+// to R2, which these tests leave out.
+async function upload(h: Harness, name: string, size: number): Promise<Observations> {
+  const stats = new Observations();
+  const scope = await getScope(h.db, 'test', stats);
+  await reserve(h.db, scope, { exp }, size, stats, name);
+  return stats;
+}
+
+// One store of a key, as the Worker runs it in D1: read the namespace, reserve, publish.
+// - `reserved` is what the Worker reserves for the store. With 0 the store reserves nothing and
+//   has no upload: every store by default, where `unreserved` is the value limit. A deployment
+//   that lowered `unreserved` reserves the length of a longer value, which `reserved` then is.
+// - `blob` names the store's blob: the namespace holds it, or an upload left its bytes waiting.
+//   The store takes the newest upload of the name, the one whose object the Worker finds in R2
+//   first.
+// - `valueSize` is the length of the value, which the entry records.
 async function store(
   h: Harness,
   key: string,
   reserved: number,
   blob: string | null = null,
-  blobSize: number | null = null,
+  valueSize = 10,
 ): Promise<Observations> {
   const stats = new Observations();
-  const scope = await getScope(h.db, 'test', stats);
-  const upload = reserved
+  const scope = await getScope(h.db, 'test', stats, blob);
+  const target = reserved
     ? await reserve(h.db, scope, { exp }, reserved, stats)
     : unreserved(scope, { exp });
-  await publish(h.db, upload, { key: bytes(key), valueSize: 10, blob, blobSize }, stats);
+  await publish(
+    h.db,
+    target,
+    { key: bytes(key), valueSize, blob, waiting: scope.blob_waiting[0]?.upload_id ?? null },
+    stats,
+  );
   return stats;
 }
 
@@ -88,46 +109,82 @@ test('a store reads and writes a fixed number of rows in a namespace of thousand
   const h = await harness();
   try {
     await fill(h);
-    // A small store has no upload. It writes three rows: the entry, the entry's row in the index
-    // by use, and the namespace's counters.
+    // A store that reserves nothing has no upload. It writes three rows: the entry, the entry's
+    // row in the index by use, and the namespace's counters.
     const small = await store(h, 'small', 0);
     within(small, 30, 3, 'a small store with room');
-    // A store that reserves its length writes two more: its upload, when it reserves and when it
-    // publishes. The reservation is charged to no counter.
+    // By default no store reserves, so a value of 669 KB costs what a short one does: 20 rows
+    // read, 3 written, 5 queries.
+    const large = await store(h, 'large', 0, null, VALUE);
+    within(large, 20, 3, 'a store of a 669 KB value, by default');
+    assert.equal(large.d1_queries, 5);
+    assert.deepEqual(
+      [large.d1_rows_read, large.d1_rows_written, large.d1_queries],
+      [small.d1_rows_read, small.d1_rows_written, small.d1_queries],
+    );
+    // Under a lowered `unreserved`, a store of a longer value reserves its length, and writes
+    // two rows more: its upload, when it reserves and when it publishes. The reservation is
+    // charged to no counter.
     const reserving = await store(h, 'reserving', 100);
     within(reserving, 60, 5, 'a store that reserves, with room');
     assert.equal(reserving.d1_rows_written - small.d1_rows_written, 2);
     // A second entry for a key, which the per-key limit looks at.
     within(await store(h, 'small', 0), 30, 3, 'a small store for a key that holds an entry');
     within(await store(h, 'reserving', 100), 60, 5, 'a store that reserves, for such a key');
-    assert.equal(await count(h, 'entries'), ENTRIES + 4);
+    assert.equal(await count(h, 'entries'), ENTRIES + 5);
     assert.equal(await count(h, 'uploads'), 0);
   } finally {
     await h.close();
   }
 });
 
-test('a store charges its entry and its blob in one written row', async () => {
+test('an upload writes one row, and the store that takes its bytes charges its entry and its blob in one written row', async () => {
   const h = await harness();
   try {
     await fill(h);
     const small = await store(h, 'small', 0);
-    // New bytes for a new name: the entry's row in the index by blob, and the blob. The namespace's
-    // counters take the entry and the blob in the one row that a store without a blob writes.
-    const fresh = await store(h, 'fresh', 0, 'archive', 400);
-    assert.equal(fresh.d1_rows_written, small.d1_rows_written + 2);
-    within(fresh, 40, 5, 'a small store with a new blob');
-    within(
-      await store(h, 'reserved', 1000, 'other', 400),
-      70,
-      7,
-      'a store that reserves, with a new blob',
+    // An upload writes one row: its reservation, which holds the blob's name and length from the
+    // start. No statement runs when its bytes have arrived.
+    const waiting = await upload(h, 'archive', 400);
+    within(waiting, 30, 1, 'an upload');
+    assert.equal(waiting.d1_queries, 3);
+    // The store that names the waiting bytes writes three rows more than a store without a blob:
+    // the entry's row in the index by blob, the blob, and the upload, which leaves. The
+    // namespace's counters take the entry and the blob in the one row that a store without a blob
+    // writes.
+    const fresh = await store(h, 'fresh', 0, 'archive');
+    assert.equal(fresh.d1_rows_written, small.d1_rows_written + 3);
+    within(fresh, 40, 6, 'a small store that takes a waiting blob');
+    assert.equal(await count(h, 'uploads'), 0);
+    // By default no store reserves, so a value of 669 KB costs the same again: 33 rows read, 6
+    // written, 8 queries.
+    await upload(h, 'large', 400);
+    const large = await store(h, 'large', 0, 'large', VALUE);
+    within(large, 33, 6, 'a store of a 669 KB value that takes a waiting blob, by default');
+    assert.equal(large.d1_queries, 8);
+    assert.deepEqual(
+      [large.d1_rows_read, large.d1_rows_written, large.d1_queries],
+      [fresh.d1_rows_read, fresh.d1_rows_written, fresh.d1_queries],
     );
-    // A store that names a blob the namespace holds, without bytes: the row in the index by blob.
+    assert.equal(await count(h, 'uploads'), 0);
+    // Under a lowered `unreserved`, a store of a longer value reserves its length before it
+    // takes the waiting bytes: the two written rows of its own upload more.
+    await upload(h, 'other', 400);
+    within(
+      await store(h, 'reserved', 1000, 'other'),
+      70,
+      8,
+      'a store that reserves and takes a waiting blob',
+    );
+    // A store that names a blob the namespace holds, with no upload before it: the row in the
+    // index by blob.
     within(await store(h, 'shares', 0, 'archive'), 40, 4, 'a small store that shares a blob');
-    // New bytes for a name the namespace holds: the blob's row moves to the new object, and the
-    // old object waits in `garbage`. The counters take the difference in size in the same row.
-    within(await store(h, 'again', 0, 'archive', 300), 40, 6, 'a small store that replaces a blob');
+    // New bytes for a name the namespace holds: the blob's row moves to the upload's object, and
+    // the old object waits in `garbage`. The counters take the difference in size in the same row.
+    await upload(h, 'archive', 300);
+    within(await store(h, 'again', 0, 'archive'), 40, 7, 'a small store that replaces a blob');
+    assert.equal(await count(h, 'uploads'), 0);
+    assert.equal(await count(h, 'garbage'), 1);
     assert.deepEqual(
       await h.db
         .prepare(
@@ -135,8 +192,68 @@ test('a store charges its entry and its blob in one written row', async () => {
         )
         .bind(ENTRIES * 10, ENTRIES)
         .first(),
-      { bytes: 5 * 10 + 300 + 400, entries: 5 },
+      { bytes: 5 * 10 + VALUE + 300 + 400 + 400, entries: 6 },
     );
+    // Two uploads of one name overlap. The store that takes the newer one ends the lease of the
+    // other, for Cron to remove: one written row more.
+    for (let i = 0; i < 2; i++) await upload(h, 'twice', 200);
+    const twice = await store(h, 'twice', 0, 'twice');
+    assert.equal(twice.d1_rows_written, fresh.d1_rows_written + 1);
+    within(twice, 45, 7, 'a small store that takes the newer of two uploads');
+    assert.deepEqual(
+      (await h.db.prepare('SELECT blob, lease_until <= unixepoch() AS ended FROM uploads').all())
+        .results,
+      [{ blob: 'twice', ended: 1 }],
+    );
+    // A store that names a blob with neither held nor waiting bytes ends at the query that reads
+    // its namespace.
+    const lacking = new Observations();
+    const scope = await getScope(h.db, 'test', lacking, 'unknown');
+    assert.deepEqual([scope.blob_held, scope.blob_waiting], [null, []]);
+    within(lacking, 4, 0, 'the namespace of a store that names a blob nobody holds');
+    assert.equal(lacking.d1_queries, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('each upload that waits adds at most three rows to what a store reads, and two to what an upload reads', async () => {
+  const h = await harness();
+  try {
+    await fill(h);
+    // What each request reads with no upload waiting. `reserving` is a store under a lowered
+    // `unreserved`, which reserves the length of its value.
+    const alone = {
+      small: await store(h, 'small', 0),
+      reserving: await store(h, 'reserving', 100),
+      upload: await upload(h, 'taken', 100),
+      takes: await store(h, 'takes', 0, 'taken'),
+    };
+    // 16 uploads whose bytes no store has named yet. Each is a row of `uploads`, which has no
+    // index by namespace or name: the statements that sum the reservations and the one that looks
+    // for waiting bytes read every row.
+    const WAITING = 16;
+    for (let i = 0; i < WAITING; i++) await upload(h, `waiting-${i}`, 100);
+    assert.equal(await count(h, 'uploads'), WAITING);
+    const more = (stats: Observations, base: Observations, each: number, what: string) =>
+      within(stats, base.d1_rows_read + each * WAITING, base.d1_rows_written, what);
+    // Each request is the first of its key and of its blob's name, as the ones above were.
+    more(await store(h, 'small-2', 0), alone.small, 1, 'a small store beside waiting uploads');
+    more(
+      await store(h, 'reserving-2', 100),
+      alone.reserving,
+      3,
+      'a store that reserves beside waiting uploads',
+    );
+    more(await upload(h, 'taken-2', 100), alone.upload, 2, 'an upload beside waiting uploads');
+    more(
+      await store(h, 'takes-2', 0, 'taken-2'),
+      alone.takes,
+      3,
+      'a small store that takes one of the waiting blobs',
+    );
+    // None of them wrote a row more, and the uploads still wait.
+    assert.equal(await count(h, 'uploads'), WAITING);
   } finally {
     await h.close();
   }
@@ -172,15 +289,17 @@ test('a store in a full namespace drops what it must for a fixed number of rows'
     // At the entry limit: the store adds an entry, and the least recently used one leaves with its
     // blob.
     await h.db.prepare(`UPDATE scopes SET entry_limit = entry_count WHERE scope_id = 'test'`).run();
-    // The entry that leaves takes six written rows with it, its blob's among them.
+    // The entry that leaves takes six written rows with it, its blob's among them. The first
+    // store reserves, as under a lowered `unreserved`. The second reserves nothing, as every
+    // store does by default.
     within(await store(h, 'at-entry-limit', 100), 150, 11, 'a store at the entry limit');
     assert.equal(await count(h, 'entries'), ENTRIES);
     assert.equal(await count(h, 'blobs'), ENTRIES - 1);
     within(await store(h, 'small-at-entry-limit', 0), 150, 9, 'a small store at the entry limit');
     assert.equal(await count(h, 'entries'), ENTRIES);
     assert.equal(await count(h, 'blobs'), ENTRIES - 2);
-    // At the byte limit: the reservation needs 50 bytes more than the namespace has left, and an
-    // entry leaves before the store writes.
+    // At the byte limit, for a store that reserves: the reservation needs 50 bytes more than the
+    // namespace has left, and an entry leaves before the store writes.
     const tighten = (room: number) =>
       h.db
         .prepare(
@@ -191,8 +310,8 @@ test('a store in a full namespace drops what it must for a fixed number of rows'
     await tighten(50);
     within(await store(h, 'at-byte-limit', 100), 400, 11, 'a store at the byte limit');
     assert.equal(await count(h, 'entries'), ENTRIES);
-    // A small store's value is 5 bytes more than the namespace has left: an entry leaves after its
-    // publication.
+    // A store that reserves nothing: its value is 5 bytes more than the namespace has left, and
+    // an entry leaves after its publication.
     await tighten(5);
     within(await store(h, 'small-at-byte-limit', 0), 400, 9, 'a small store at the byte limit');
     assert.equal(await count(h, 'entries'), ENTRIES);

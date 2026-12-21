@@ -4,9 +4,9 @@ import { errorResponse, HttpError, unavailable } from './errors.ts';
 import { fetchEntries } from './fetch.ts';
 import { limitsFrom, PROTOCOL_HEADER, PROTOCOL_VERSION } from './limits.ts';
 import { readGate } from './reads.ts';
-import { store } from './store.ts';
-import { contentLength, Deadline } from './streams.ts';
-import { Admission, storeBytes } from './admission.ts';
+import { store, storeRequest, upload, uploadRequest } from './store.ts';
+import { Deadline } from './streams.ts';
+import { Admission } from './admission.ts';
 import { Observations } from './observations.ts';
 
 const keys = githubKeys();
@@ -39,10 +39,6 @@ export default {
     try {
       const limits = limitsFrom(env.LIMITS);
       const url = new URL(request.url);
-      deadline = new Deadline(
-        url.pathname.endsWith('/store') ? limits.deadlineMs : Math.min(limits.deadlineMs, 15000),
-        request.signal,
-      );
       const route =
         /^\/projects\/([a-z0-9][a-z0-9-]{0,62})\/(fetch|store|blob\/([A-Za-z0-9][A-Za-z0-9._-]{0,127}))$/.exec(
           url.pathname,
@@ -55,35 +51,57 @@ export default {
       )
         throw new Error('Invalid namespaces');
       const known = route && namespaces.includes(route[1]);
+      // A blob's path takes `GET`, a download, and `PUT`, an upload. The others take `POST`.
       if (known) {
         scopeId = route[1]!;
-        operation = route[2]!.startsWith('blob/') ? 'blob' : route[2]!;
+        operation = !route[2]!.startsWith('blob/')
+          ? route[2]!
+          : request.method === 'PUT'
+            ? 'upload'
+            : 'blob';
       }
-      if (!known || url.search || request.method !== (operation === 'blob' ? 'GET' : 'POST'))
+      if (
+        !known ||
+        url.search ||
+        request.method !== (operation === 'blob' ? 'GET' : operation === 'upload' ? 'PUT' : 'POST')
+      )
         throw new HttpError(404, 'unknown_route');
+      // A write lasts as long as its body takes to arrive.
+      const write = operation === 'store' || operation === 'upload';
+      deadline = new Deadline(
+        write ? limits.deadlineMs : Math.min(limits.deadlineMs, 15000),
+        request.signal,
+      );
       const client = clientProtocol(request);
       if (client === 'invalid' || client < PROTOCOL_VERSION)
         throw new HttpError(400, 'client_version');
-      // A store is admitted by the bytes it can buffer, which its length bounds. One without a
-      // usable length is refused before it reads a byte of its body, so it weighs the least.
-      let length = 0;
-      if (operation === 'store')
-        try {
-          length = contentLength(request, limits.store) ?? 0;
-        } catch {}
       const arrived = Date.now();
-      release = await admission.acquire(
-        operation === 'store',
-        deadline.abortSignal,
-        operation === 'store' ? storeBytes(length, limits) : 0,
-      );
+      release = await admission.acquire(write, deadline.abortSignal);
       waited = Date.now() - arrived;
       if (operation === 'store') {
-        // Only a store needs the namespace's policy. A read checks the switches in its own query.
+        // A request whose headers are wrong ends before it reads a row.
+        const input = storeRequest(request, limits);
+        // Only a write needs the namespace's policy. A read checks the switches in its own query.
+        const scope = await deadline.run(getScope(env.INDEX, scopeId, stats, input.blob));
+        identity = await deadline.run(authorize(request, scope, keys));
+        response = await store(request, env, ctx, scope, identity, input, limits, deadline, stats);
+        outcome = 'stored';
+      } else if (operation === 'upload') {
+        const length = uploadRequest(request, limits);
         const scope = await deadline.run(getScope(env.INDEX, scopeId, stats));
         identity = await deadline.run(authorize(request, scope, keys));
-        response = await store(request, env, ctx, scope, identity, limits, deadline, stats);
-        outcome = 'stored';
+        response = await upload(
+          request,
+          env,
+          ctx,
+          scope,
+          identity,
+          route[3]!,
+          length,
+          deadline,
+          stats,
+        );
+        outcome = 'uploaded';
       } else if (operation === 'fetch') {
         const within = deadline;
         response = await fetchEntries(

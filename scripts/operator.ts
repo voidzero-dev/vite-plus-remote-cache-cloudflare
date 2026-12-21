@@ -455,8 +455,9 @@ export async function runOperator(
     // Row counts of the cache tables, and what the deployment's namespaces hold in total. A
     // namespace's `entry_count` counts its entries, and its `entry_limit` bounds that number, so
     // the sum equals `entries`. Both count the rows that Cron has yet to remove. `charged_bytes`
-    // is what entries and blobs hold, and `reserved_bytes` what the uploads in flight reserve:
-    // the byte limits bound their sum.
+    // is what entries and blobs hold, which the byte limits bound after each store.
+    // `reserved_bytes` is what the rows of `uploads` reserve: a new reservation has to fit a byte
+    // limit beside both.
     const usage = await query(
       io,
       config,
@@ -585,8 +586,9 @@ export async function runOperator(
       'UPDATE scopes SET enabled = 0, writes_enabled = 0, purged_at = max(unixepoch(), purged_at + 1), policy_version = policy_version + 1 WHERE scope_id = ?',
       [namespace],
     );
-    // A store in flight can't publish under the new policy version. Its lease ends now, so Cron
-    // removes its objects after the grace period.
+    // A write in flight can't publish under the new policy version, and no store takes the
+    // bytes of an upload that waits. Their leases end now, so Cron removes their objects after
+    // the grace period.
     await query(
       io,
       config,

@@ -195,26 +195,36 @@ test('a blob download counts as one read, and shares the count with fetches', as
   }
 });
 
-test('a store is not counted, and is served when the reads of its address are refused', async () => {
+test('a store and an upload are not counted, and are served when the reads of their address are refused', async () => {
   const h = await limited(2);
   try {
     const sender = '203.0.113.9';
-    const store = (key: string) =>
-      statusOf(h.store(bytes(key), bytes('value'), undefined, { headers: from(sender) }));
-    // Five stores use nothing of the two keys the address may read.
-    for (let i = 0; i < 5; i++) assert.equal(await store(`key-${i}`), 200);
+    // The headers of a write from the address: `headers` replaces the ones the harness sends.
+    const headers = { 'Content-Type': 'application/octet-stream', ...from(sender) };
+    // A store with a blob is two requests from the address: the upload, then the store.
+    const store = (key: string, blob?: Uint8Array) =>
+      statusOf(h.store(bytes(key), bytes('value'), blob, { headers }));
+    // Five stores and an upload use nothing of the two keys the address may read.
+    for (let i = 0; i < 4; i++) assert.equal(await store(`key-${i}`), 200);
+    assert.equal(await store('key-4', bytes('archive')), 200);
     assert.equal(await statusOf(h.fetch(bytes('key-0'), 'test', { headers: from(sender) })), 200);
-    assert.equal(await statusOf(h.fetch(bytes('key-1'), 'test', { headers: from(sender) })), 200);
+    assert.equal(await statusOf(h.fetch(bytes('key-4'), 'test', { headers: from(sender) })), 200);
     await refused(h.fetch(bytes('key-2'), 'test', { headers: from(sender) }));
-    // The address still stores, and a store without a token is `401` as before.
+    // The address still stores and uploads, and a write without a token is `401` as before.
     assert.equal(await store('late'), 200);
-    const anonymous = await h.mf.dispatchFetch(`${endpoint}/store`, {
-      method: 'POST',
-      headers: from(sender),
-      body: 'not read',
-    });
-    assert.equal(await anonymous.text(), 'Invalid credentials');
-    assert.equal(anonymous.status, 401);
+    assert.equal(await statusOf(h.upload('late', bytes('archive'), { headers })), 200);
+    for (const [method, path] of [
+      ['POST', 'store'],
+      ['PUT', 'blob/late'],
+    ] as const) {
+      const anonymous = await h.mf.dispatchFetch(`${endpoint}/${path}`, {
+        method,
+        headers: { ...headers, 'VP-Remote-Cache-Key': 'QQ' },
+        body: bytes('not read'),
+      });
+      assert.equal(await anonymous.text(), 'Invalid credentials', path);
+      assert.equal(anonymous.status, 401, path);
+    }
     await refused(h.fetch(bytes('late'), 'test', { headers: from(sender) }));
   } finally {
     await h.close();
@@ -519,12 +529,17 @@ test('the first read with a token runs one D1 query more, for the row of its nam
       rows: Number(elsewhere.rows) + 2,
     });
     assert.deepEqual(await fetch(other, 'other'), { ...elsewhere, reader: 'token' });
-    // A store is no read: its log names no reader.
-    const stored = await h.store(bytes('A'), bytes('V'), undefined, { headers: from(sender) });
-    await stored.arrayBuffer();
-    const line = await h.logged(stored);
-    assert.equal(line['status'], 200);
-    assert.ok(!('reader' in line));
+    // A store and an upload are no reads: their logs name no reader.
+    const headers = { 'Content-Type': 'application/octet-stream', ...from(sender) };
+    for (const written of [
+      await h.store(bytes('A'), bytes('V'), undefined, { headers }),
+      await h.upload('uploaded', bytes('archive'), { headers }),
+    ]) {
+      await written.arrayBuffer();
+      const line = await h.logged(written);
+      assert.equal(line['status'], 200);
+      assert.ok(!('reader' in line));
+    }
   } finally {
     await h.close();
   }

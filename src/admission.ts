@@ -1,151 +1,69 @@
 import { HttpError } from './errors.ts';
-import { MiB, type Limits } from './limits.ts';
 
 export interface AdmissionOptions {
-  /** The bytes of buffers that the stores of an isolate hold at once. */
-  storeBytes: number;
-  /** How many stores an isolate serves at once, however small. */
-  stores: number;
+  /** How many stores and uploads an isolate serves at once. */
+  writes: number;
   reads: number;
-  /** How long a store waits for room before failing. */
-  storeWaitMs: number;
+  /** How long a store or an upload waits for a free slot before failing. */
+  writeWaitMs: number;
   /** How long a fetch or blob read waits for a free slot before failing. */
   readWaitMs: number;
-  /** How often a waiting request checks for room. */
+  /** How often a waiting request checks for a free slot. */
   pollMs: number;
-  /** How long a waiting store keeps its place in line without checking for room. */
-  staleMs: number;
 }
 
-// A store buffers its metadata, so the stores of an isolate share a budget of bytes: four stores
-// at every limit fit. A blob is not buffered: its bytes go to R2 as they arrive. A store of a few
-// KiB takes a few hundred KiB of the budget. A read holds only its request body and the lookups it makes in D1 and R2:
-// values and blobs stream after its slot is released. Reads come in bursts, one lookup for every
-// task of a build, so many run at once.
+// A write holds no buffer of its body: R2 takes a store's value and an upload's blob from the
+// runtime as they arrive. A read holds only its request body and the lookups it makes in D1 and
+// R2: values and blobs stream after its slot is released. So both are admitted by count. Reads
+// come in bursts, one lookup for every task of a build, so many run at once.
 const defaults: AdmissionOptions = {
-  storeBytes: 40 * MiB,
-  stores: 32,
+  writes: 32,
   reads: 32,
-  storeWaitMs: 30_000,
+  writeWaitMs: 30_000,
   readWaitMs: 10_000,
   pollMs: 50,
-  staleMs: 5_000,
 };
 
-// What a request holds besides its buffers: the window it reads its body through, the multipart
-// framing and the rows of its queries.
-const REQUEST_BYTES = 128 * 1024;
-
-// The most a store whose request is `length` bytes long holds at once. No buffer is larger than
-// the request:
-// - the metadata part, read whole
-// - the value, where the decoder joins a value sent in chunks into a copy of its own
-// The blob takes no buffer: the window the body is read through holds its bytes on their way to
-// R2.
-export function storeBytes(length: number, limits: Limits): number {
-  return REQUEST_BYTES + Math.min(length, limits.metadata) + Math.min(length, limits.value);
-}
-
-// A store that waits for room: what it needs, and when it last checked.
-interface Waiter {
-  bytes: number;
-  seen: number;
-}
-
-// Isolate-wide resource counters contain no request data or I/O promises. They bound what the
-// requests of an isolate buffer at once. A request without room waits before failing, so a burst
-// of requests from one build is served in turn. A waiting request has read none of its body.
-// - Stores wait in line: one is admitted when there is room for it and for every store that
-//   waits ahead of it. A large store needs more room than a small one, and small ones that
-//   arrived later would otherwise take every byte that frees up.
-// - Waiters poll with their own timers rather than being woken by the releasing request, so no
-//   promise is resolved from another request's context.
-// - A waiter that stopped polling loses its place after `staleMs`: a request that the runtime
-//   dropped must not hold the line. One that polls again later is admitted like a store that
-//   just arrived.
+// Isolate-wide counters contain no request data or I/O promises. They bound what the requests of
+// an isolate hold open at once. A request without a slot waits before failing, so a burst of
+// requests from one build is served in turn. A waiting request has read none of its body.
+// Waiters poll with their own timers rather than being woken by the releasing request, so no
+// promise is resolved from another request's context.
 export class Admission {
-  private bytes = 0;
-  private stores = 0;
+  private writes = 0;
   private reads = 0;
-  private line: Waiter[] = [];
   private options: AdmissionOptions;
   constructor(options: Partial<AdmissionOptions> = {}) {
     this.options = { ...defaults, ...options };
   }
-  private releaser(give: () => void): () => void {
+  private take(write: boolean): (() => void) | undefined {
+    if (write ? this.writes >= this.options.writes : this.reads >= this.options.reads) return;
+    if (write) this.writes++;
+    else this.reads++;
     let released = false;
     return () => {
       if (released) return;
       released = true;
-      give();
+      if (write) this.writes--;
+      else this.reads--;
     };
   }
-  private leave(waiter?: Waiter): void {
-    const at = waiter ? this.line.indexOf(waiter) : -1;
-    if (at !== -1) this.line.splice(at, 1);
-  }
-  private tryRead(): (() => void) | undefined {
-    if (this.reads >= this.options.reads) return;
-    this.reads++;
-    return this.releaser(() => this.reads--);
-  }
-  // `waiter` is the caller's place in line. A store that just arrived has none, and waits behind
-  // the whole line.
-  private tryStore(bytes: number, waiter?: Waiter): (() => void) | undefined {
-    const now = Date.now();
-    // What the stores ahead of this one need. Their room is theirs, whoever checks first.
-    let ahead = 0;
-    let aheadBytes = 0;
-    for (let i = 0; i < this.line.length;) {
-      const other = this.line[i]!;
-      if (other === waiter) break;
-      if (now - other.seen > this.options.staleMs) {
-        this.line.splice(i, 1);
-        continue;
-      }
-      ahead++;
-      aheadBytes += other.bytes;
-      i++;
-    }
-    if (this.stores + ahead >= this.options.stores) return;
-    // A store alone always fits, so a budget lowered under one store's size still serves it.
-    if (this.stores + ahead > 0 && this.bytes + aheadBytes + bytes > this.options.storeBytes)
-      return;
-    this.leave(waiter);
-    this.stores++;
-    this.bytes += bytes;
-    return this.releaser(() => {
-      this.stores--;
-      this.bytes -= bytes;
-    });
-  }
-  // `bytes` is what a store holds at most (`storeBytes`). A read passes none.
-  async acquire(store: boolean, signal?: AbortSignal, bytes = 0): Promise<() => void> {
-    const until = Date.now() + (store ? this.options.storeWaitMs : this.options.readWaitMs);
-    let waiter: Waiter | undefined;
-    try {
-      for (;;) {
-        if (signal?.aborted) throw new HttpError(503, 'deadline');
-        if (waiter) waiter.seen = Date.now();
-        const release = store ? this.tryStore(bytes, waiter) : this.tryRead();
-        if (release) return release;
-        if (Date.now() >= until) throw new HttpError(503, 'concurrency_limit');
-        if (store && !waiter) {
-          waiter = { bytes, seen: Date.now() };
-          this.line.push(waiter);
+  async acquire(write: boolean, signal?: AbortSignal): Promise<() => void> {
+    const until = Date.now() + (write ? this.options.writeWaitMs : this.options.readWaitMs);
+    for (;;) {
+      if (signal?.aborted) throw new HttpError(503, 'deadline');
+      const release = this.take(write);
+      if (release) return release;
+      if (Date.now() >= until) throw new HttpError(503, 'concurrency_limit');
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(done, this.options.pollMs);
+        signal?.addEventListener('abort', done, { once: true });
+        function done() {
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', done);
+          resolve();
         }
-        await new Promise<void>((resolve) => {
-          const timer = setTimeout(done, this.options.pollMs);
-          signal?.addEventListener('abort', done, { once: true });
-          function done() {
-            clearTimeout(timer);
-            signal?.removeEventListener('abort', done);
-            resolve();
-          }
-        });
-      }
-    } finally {
-      this.leave(waiter);
+      });
     }
   }
 }

@@ -1,129 +1,215 @@
-import { cborResponse, decodeStore, type StoreMetadata } from './cbor.ts';
-import { abandon, publish, reserve, unreserved, type Scope, type Upload } from './database.ts';
+import { Buffer } from 'node:buffer';
+import { cborResponse } from './cbor.ts';
+import {
+  abandon,
+  publish,
+  reserve,
+  unreserved,
+  type Scope,
+  type Upload,
+  type WaitingUpload,
+} from './database.ts';
 import { badRequest, HttpError, tooLarge, unavailable } from './errors.ts';
-import type { Limits } from './limits.ts';
-import { boundaryFrom, multipart } from './multipart.ts';
-import { collect, contentLength, Deadline, Input } from './streams.ts';
+import { BLOB_NAME, type Limits } from './limits.ts';
+import { parameters } from './media.ts';
+import { contentLength } from './streams.ts';
+import type { Deadline } from './streams.ts';
 import type { WriteIdentity } from './auth.ts';
 import type { Observations } from './observations.ts';
 
-// Write the blob part to the upload's object in one `put`, as its bytes arrive: no part of the blob
-// waits in a buffer. R2 takes a stream only with its length, so `size` is stated before the first
-// byte: see `store`.
-// - A part that holds more or fewer bytes than `size` is `400`.
-// - R2 keeps no object of a write that ends before its stated length, so a store that fails or
-//   stops while its blob arrives leaves no blob.
-// - A part that runs past `size` can leave an object, when R2 had the stated bytes before the
-//   extra ones came. It belongs to a failed store, which removes it as it removes its value.
-// `writes` receives the `put`, as R2 settles it: see `store`.
-async function uploadBlob(
+// A store states its key and its blob's name in these headers, and its body is its value.
+export const KEY_HEADER = 'VP-Remote-Cache-Key';
+export const BLOB_HEADER = 'VP-Remote-Cache-Blob';
+
+// What a store's headers state.
+export interface StoreRequest {
+  key: Uint8Array;
+  // The name of the entry's blob, which the namespace holds or which an upload left waiting.
+  blob: string | null;
+  // The value's length.
+  length: number;
+}
+
+// The body of a write is bytes that the Worker never reads, and R2 takes a stream only with its
+// length. A write therefore states `application/octet-stream` and a `Content-Length`.
+function bodyLength(request: Request, maximum: number): number {
+  if (parameters(request.headers.get('Content-Type') ?? '').type !== 'application/octet-stream')
+    badRequest();
+  const length = contentLength(request, maximum);
+  if (length === null) throw new HttpError(411, 'length_required');
+  return length;
+}
+
+// Read a store's headers. The key is base64url without padding, in its one canonical spelling.
+export function storeRequest(request: Request, limits: Limits): StoreRequest {
+  const length = bodyLength(request, limits.value);
+  const raw = request.headers.get(KEY_HEADER);
+  if (raw === null || !/^[A-Za-z0-9_-]+$/.test(raw)) badRequest();
+  if (raw.length > Math.ceil((limits.key * 4) / 3)) tooLarge();
+  const key = Buffer.from(raw, 'base64url');
+  if (key.toString('base64url') !== raw) badRequest();
+  if (key.length > limits.key) tooLarge();
+  const blob = request.headers.get(BLOB_HEADER);
+  if (blob !== null && !BLOB_NAME.test(blob)) badRequest();
+  return { key: new Uint8Array(key), blob, length };
+}
+
+// The length of the blob that an upload's body holds.
+export function uploadRequest(request: Request, limits: Limits): number {
+  return bodyLength(request, limits.blob);
+}
+
+// Write the request's body to `object` in one `put`. R2 takes the body from the runtime, so no
+// byte of it passes through JS: the copy costs the same CPU for 64 MiB as for 64 KiB.
+// - R2 keeps no object of a write that ends before its stated length, so a request that fails
+//   or stops while its body arrives leaves no object.
+// - A `put` that fails is `503`, whether R2 failed or the body ended early: the Worker can't
+//   tell them apart, and the client sends the request again in both cases.
+// `writes` receives the `put`, as R2 settles it. `deadline.run` stops waiting for a write at the
+// deadline or when the request is cancelled, and the write goes on: it can land after the request
+// failed.
+async function write(
   env: Env,
-  target: Upload,
-  source: AsyncIterable<Uint8Array>,
-  size: number,
+  object: string,
+  request: Request,
+  length: number,
   deadline: Deadline,
   stats: Observations,
   writes: Promise<unknown>[],
 ): Promise<void> {
-  const stream = new FixedLengthStream(size);
-  const writer = stream.writable.getWriter();
   stats.r2_operations++;
-  const put = env.ARTIFACTS.put(target.blob_object, stream.readable);
-  writes.push(put);
-  // A `put` that R2 fails stops the copy: the write in progress is rejected.
-  const stop = (error: unknown) => void writer.abort(error).catch(() => {});
-  put.catch(stop);
+  // An empty body has no stream.
+  const put = env.ARTIFACTS.put(object, length && request.body ? request.body : new Uint8Array(0));
+  writes.push(put.catch(() => {}));
+  let written: R2Object | null;
   try {
-    let sent = 0;
-    for await (const chunk of source) {
-      sent += chunk.length;
-      await deadline.run(writer.write(chunk));
-    }
-    // A longer part is longer by two bytes at most, those of the CRLF that the body lacks at its
-    // end. The stream takes them, and fails when it is closed.
-    if (sent !== size) badRequest();
-    await deadline.run(writer.close());
+    written = await deadline.run(put);
   } catch (error) {
-    stop(error);
-    throw error;
+    if (error instanceof HttpError) throw error;
+    unavailable();
   }
-  if (!(await deadline.run(put))) unavailable();
+  if (!written || written.size !== length) unavailable();
+  stats.request_bytes = length;
 }
 
-// A store's metadata is `{ key, value, blob? }`, and its optional blob part holds bytes.
-// - With bytes, they are written under the name in `blob`, and replace what the name held.
-// - `blob` without bytes names a blob the namespace holds: the entry shares it, and the store gets
-//   `404` when the namespace holds none.
-// - Without `blob`, the entry has no blob. Bytes without a name are refused.
-// The metadata part comes first, and a blob part before it is `400`. So a store knows what it is
-// before it reserves, and one that can't succeed ends before it costs a row or an object: `404`
-// for a blob the namespace lacks, `400` for bytes without a name, `413` for a blob over its limit.
-// The blob part is the body's last, and the body ends with the closing delimiter and one CRLF
-// right after the blob's bytes. That gives the blob's length before its first byte: the request's
-// length, less what came before the bytes and the `boundary.length + 8` bytes after them. A body
-// that ends another way holds a blob of another length, and the store is `400`.
-// A request longer than `unreserved` reserves room before it writes its first object.
-// A shorter request reserves nothing and writes no row before its entry. Its publication is what
-// finds that the namespace lacks the blob, after the store wrote its value, which it then deletes.
+function abandoned(
+  env: Env,
+  ctx: Pick<ExecutionContext, 'waitUntil'>,
+  failed: Upload,
+  operation: string,
+): void {
+  ctx.waitUntil(
+    abandon(env.INDEX, failed.upload_id).catch(() => {
+      console.warn(
+        JSON.stringify({ operation, error: 'abandon_failed', upload: failed.upload_id }),
+      );
+    }),
+  );
+}
+
+// Upload a blob: `PUT /blob/{name}`, whose body is the blob's bytes. The upload reserves its
+// length under `name`, and writes the bytes to an object of its own. They then wait: the next
+// store that names the blob publishes them with its entry. Bytes that no store names within the
+// lease leave with the upload's row, as a failed store's objects do.
+// - The reservation is the one row an upload writes. Nothing marks the row once R2 holds the
+//   bytes: a store that names the blob asks R2 for the object.
+// - Nothing reads or lists a waiting blob: a download of `name` answers with the bytes the name
+//   held before, or `404`.
+// - A second upload for a name waits beside the first. A store takes the newest whose bytes R2
+//   holds. An older one leaves, and a newer one still on its way stays for a later store.
+export async function upload(
+  request: Request,
+  env: Env,
+  ctx: Pick<ExecutionContext, 'waitUntil'>,
+  scope: Scope,
+  identity: WriteIdentity,
+  name: string,
+  length: number,
+  deadline: Deadline,
+  stats: Observations,
+): Promise<Response> {
+  let target: Upload | undefined;
+  try {
+    target = await deadline.run(reserve(env.INDEX, scope, identity, length, stats, name));
+    await write(env, target.blob_object, request, length, deadline, stats, []);
+    // An empty map: a later version can add a field, which this version's clients ignore.
+    return cborResponse({});
+  } catch (error) {
+    if (target) abandoned(env, ctx, target, 'upload');
+    throw error;
+  }
+}
+
+// The upload whose bytes a store takes for the blob it names: the newest of the name's uploads
+// whose object R2 holds, at the length the upload reserved. Null when no upload's bytes wait.
+// - An upload has its row before its bytes arrive, so a row alone doesn't say that they did. R2
+//   keeps an object only of a `put` that completed, so the object does: one `head` for each
+//   upload looked at, which is one for a store that follows its own upload.
+async function waitingBytes(
+  env: Env,
+  uploads: WaitingUpload[],
+  deadline: Deadline,
+  stats: Observations,
+): Promise<WaitingUpload | null> {
+  for (const upload of uploads) {
+    stats.r2_operations++;
+    let object: R2Object | null;
+    try {
+      object = await deadline.run(env.ARTIFACTS.head(upload.object));
+    } catch (error) {
+      if (error instanceof HttpError) throw error;
+      unavailable();
+    }
+    if (object?.size === upload.size) return upload;
+  }
+  return null;
+}
+
+// Store an entry: `POST /store`, whose body is the entry's value. The headers state the key and,
+// for an entry with a blob, the blob's name.
+// - A named blob is one the namespace holds, or one whose bytes an upload left waiting. `scope`
+//   says whether the namespace holds it and lists the name's uploads, as `getScope` read them,
+//   and R2 says which upload's bytes arrived. A store that names neither gets `404` before it
+//   writes its value.
+// - A value that is longer than a byte limit of the namespace or the deployment, alone or with
+//   the blob it names, is `413` before the store writes it.
+// - A value longer than `unreserved` reserves room before the store writes it. A shorter one
+//   reserves nothing and writes no row before its entry. `unreserved` is the value limit unless
+//   the deployment lowered it, so by default no store reserves.
 export async function store(
   request: Request,
   env: Env,
   ctx: Pick<ExecutionContext, 'waitUntil'>,
   scope: Scope,
   identity: WriteIdentity,
+  input: StoreRequest,
   limits: Limits,
   deadline: Deadline,
   stats: Observations,
 ): Promise<Response> {
-  const boundary = boundaryFrom(request.headers.get('Content-Type'));
-  // The request's length decides what the store reserves, so a request must state one.
-  const length = contentLength(request, limits.store);
-  if (length === null) throw new HttpError(411, 'length_required');
-  let upload: Upload | undefined;
-  // A small store reserves nothing and has no row in `uploads`: its first write to D1 is its
-  // entry. A longer one reserves its length before it writes an object.
-  const small = length <= limits.unreserved;
-  const reserved = async (shares: string | null) =>
-    (upload ??= small
-      ? unreserved(scope, identity)
-      : await deadline.run(reserve(env.INDEX, scope, identity, length, stats, shares)));
-  // False once a small store has asked D1 to publish and doesn't know the outcome. Its objects
-  // may belong to an entry then, so they stay.
+  const { key, blob, length } = input;
+  const waiting =
+    blob === null ? null : await waitingBytes(env, scope.blob_waiting, deadline, stats);
+  if (blob !== null && scope.blob_held === null && waiting === null)
+    throw new HttpError(404, 'blob_missing');
+  // No entry that leaves makes room for an entry longer than a byte limit: its value, and the
+  // blob it names, which stays while the entry does. A store that reserves nothing would
+  // publish, drop the namespace's other entries after its publication, and still not fit.
+  const bytes = length + (waiting?.size ?? scope.blob_held ?? 0);
+  if (bytes > scope.byte_limit || bytes > scope.deployment_byte_limit) tooLarge();
+  let target: Upload | undefined;
+  // False once a store that reserved nothing has asked D1 to publish and doesn't know the
+  // outcome. Its value may belong to an entry then, so it stays.
   let unpublished = true;
-  // The `put` of the value and the `put` of the blob, as R2 settles them. `deadline.run` stops
-  // waiting for a write at the deadline or when the request is cancelled, and the write goes on:
-  // it can land after the store failed. A small store's cleanup waits for these.
+  // The `put` of the value, as R2 settles it. The cleanup of a store that reserved nothing waits
+  // for it.
   const writes: Promise<unknown>[] = [];
-  let input: Input | undefined;
   try {
-    input = new Input(request.body, length, deadline);
-    let metadata: StoreMetadata | undefined;
-    let blobSize: number | null = null;
-    const writeValue = async (target: Upload, value: Uint8Array) => {
-      stats.r2_operations++;
-      const put = env.ARTIFACTS.put(target.value_object, value);
-      writes.push(put);
-      const result = await deadline.run(put);
-      if (!result) unavailable();
-    };
-    for await (const part of multipart(input, boundary, limits.headers)) {
-      if (part.name === 'metadata') {
-        metadata = decodeStore(await collect(part.body, limits.metadata, length), limits);
-      } else {
-        if (!metadata || metadata.blob === null) badRequest();
-        // The bytes from here to the closing delimiter that ends the body.
-        const size = length - input.position - (boundary.length + 8);
-        if (size < 0) badRequest();
-        if (size > limits.blob) tooLarge();
-        const target = await reserved(null);
-        await writeValue(target, metadata.value);
-        await uploadBlob(env, target, part.body, size, deadline, stats, writes);
-        blobSize = size;
-      }
-    }
-    if (!metadata || input.bytes !== length) badRequest();
-    const target = await reserved(blobSize === null ? metadata.blob : null);
-    if (blobSize === null) await writeValue(target, metadata.value);
+    target =
+      length <= limits.unreserved
+        ? unreserved(scope, identity)
+        : await deadline.run(reserve(env.INDEX, scope, identity, length, stats));
+    await write(env, target.value_object, request, length, deadline, stats, writes);
     deadline.check();
     unpublished = false;
     try {
@@ -131,7 +217,7 @@ export async function store(
         publish(
           env.INDEX,
           target,
-          { key: metadata.key, valueSize: metadata.value.length, blob: metadata.blob, blobSize },
+          { key, valueSize: length, blob, waiting: waiting?.upload_id ?? null },
           stats,
         ),
       );
@@ -147,38 +233,24 @@ export async function store(
   } catch (error) {
     // Publication is never deferred. Only cleanup can continue after the response. A store that
     // failed before it reserved left nothing behind.
-    const failed = upload;
+    const failed = target;
     if (failed?.unreserved) {
-      // No row names a small store's objects, so no Cron run finds them. The store deletes them
-      // here when it knows that no entry holds them.
-      // The delete goes out once every write of the store has settled, whether R2 took it or
-      // failed it. R2 keeps the last write to complete: a delete sent while a `put` is on its way
-      // finds nothing, and the `put` then leaves its object. The wait runs after the response.
-      // A delete that fails, or a Worker that stops first, leaves the objects to the bucket's
-      // lifecycle rule. A write that never settles does the same: the delete is never sent.
+      // No row names the value of a store that reserved nothing, so no Cron run finds it. The
+      // store deletes it here when it knows that no entry holds it.
+      // - The delete goes out once the write has settled, whether R2 took it or failed it. R2
+      //   keeps the last write to complete: a delete sent while the `put` is on its way finds
+      //   nothing, and the `put` then leaves its object. The wait runs after the response.
+      // - A delete that fails, or a Worker that stops first, leaves the object to the bucket's
+      //   lifecycle rule. A write that never settles does the same: the delete is never sent.
       if (unpublished)
         ctx.waitUntil(
           Promise.allSettled(writes)
-            .then(() => env.ARTIFACTS.delete([failed.value_object, failed.blob_object]))
+            .then(() => env.ARTIFACTS.delete(failed.value_object))
             .catch(() => {
               console.warn(JSON.stringify({ operation: 'cleanup', error: 'delete_failed' }));
             }),
         );
-    } else if (failed)
-      ctx.waitUntil(
-        abandon(env.INDEX, failed.upload_id).catch(() => {
-          console.warn(
-            JSON.stringify({
-              operation: 'cleanup',
-              error: 'abandon_failed',
-              upload: failed.upload_id,
-            }),
-          );
-        }),
-      );
+    } else if (failed) abandoned(env, ctx, failed, 'cleanup');
     throw error;
-  } finally {
-    stats.request_bytes = input?.bytes ?? 0;
-    input?.close();
   }
 }

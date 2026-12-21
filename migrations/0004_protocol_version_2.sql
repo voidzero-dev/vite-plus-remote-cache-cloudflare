@@ -37,10 +37,16 @@ BEGIN
   UPDATE scopes SET policy_version = OLD.policy_version + 1 WHERE scope_id = NEW.scope_id;
 END;
 
--- A store in flight that reserves room. The row exists before the store writes an object, so
--- cleanup can find every object a failed store left. `charged_bytes` reserves the request's length
--- until publication. Publication adds the entry and deletes the row in one transaction. A small
--- store reserves nothing and has no row here: the first row it writes is its entry.
+-- A write in flight that reserves room: a store of a value, or an upload of a blob. The row
+-- exists before the write puts an object, so cleanup can find every object a failed write left.
+-- `charged_bytes` reserves the request's length. By default a store reserves nothing and has no
+-- row here: the first row it writes is its entry.
+-- - A store's publication adds the entry and deletes the row in one transaction.
+-- - The row of an upload of a blob holds the blob's name and length, `blob` and `blob_size`. Once
+--   R2 holds the upload's object, the bytes wait for a store to name them, until `lease_until`.
+--   No statement marks that moment: the store asks R2 for the object. Its publication gives the
+--   name the upload's object and deletes the row, in its transaction. A blob that no store names
+--   leaves with its row, like the objects of a failed store.
 CREATE TABLE uploads (
   upload_id TEXT PRIMARY KEY,
   scope_id TEXT NOT NULL REFERENCES scopes(scope_id),
@@ -49,7 +55,9 @@ CREATE TABLE uploads (
   lease_until INTEGER NOT NULL,
   value_object TEXT NOT NULL,
   blob_object TEXT NOT NULL,
-  charged_bytes INTEGER NOT NULL CHECK (charged_bytes >= 0)
+  charged_bytes INTEGER NOT NULL CHECK (charged_bytes >= 0),
+  blob TEXT,
+  blob_size INTEGER CHECK (blob_size >= 0)
 ) WITHOUT ROWID;
 -- A blob under the name its store gave it. `object` is the R2 object that holds its bytes: a store
 -- with bytes for a name that exists writes a new object and moves the name to it. `stored_at` is

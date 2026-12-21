@@ -2,7 +2,7 @@ import { cborString, decodeFetch, header, hex } from './cbor.ts';
 import { dropEntries, recordUse, selectEntries, type Entry } from './database.ts';
 import { badRequest, HttpError, unavailable } from './errors.ts';
 import { FETCH_ENTRIES, type Limits } from './limits.ts';
-import { parameters } from './multipart.ts';
+import { parameters } from './media.ts';
 import type { Observations } from './observations.ts';
 import { contentLength, Deadline, readBody } from './streams.ts';
 
@@ -36,6 +36,9 @@ export function answered(
   }
   return results;
 }
+
+// A value up to this size is read whole into the answer. A longer one is piped from R2.
+const SMALL_VALUE = 64 * 1024;
 
 export async function fetchEntries(
   request: Request,
@@ -126,8 +129,21 @@ export async function fetchEntries(
       }),
     );
 
-  // { results: [{ key, entries: [{ value, blob }] }] }. Values stream from R2, so a response with
-  // many large values isn't held in memory.
+  // A small value is read whole and written with the bytes around it. Piped on its own, each
+  // object costs a turn of the runtime's pipe, which outweighs the copy of a few KiB: 128 values
+  // of 2 KiB took 13 to 24 ms of CPU piped in local workerd. `answered` bounds what an answer
+  // holds, so these values are at most `limits.answer` bytes together, or one key's entries.
+  const small = entries.filter((entry) => entry.value_size <= SMALL_VALUE);
+  const buffers = await deadline
+    .run(Promise.all(small.map((entry) => objects.get(entry)!.arrayBuffer())))
+    .catch(() => {
+      for (const object of objects.values()) object.body.cancel().catch(() => {});
+      unavailable();
+    });
+  const whole = new Map(small.map((entry, i) => [entry, new Uint8Array(buffers[i]!)]));
+
+  // { results: [{ key, entries: [{ value, blob }] }] }. A larger value streams from R2, so a
+  // response with many large values isn't held in memory.
   const parts: (Uint8Array | ReadableStream<Uint8Array>)[] = [
     header(5, 1),
     ...cborString('results'),
@@ -138,7 +154,7 @@ export async function fetchEntries(
     parts.push(...cborString('entries'), header(4, result.entries.length));
     for (const entry of result.entries) {
       parts.push(header(5, 2), ...cborString('value'), header(2, entry.value_size));
-      parts.push(objects.get(entry)!.body);
+      parts.push(whole.get(entry) ?? objects.get(entry)!.body);
       parts.push(...cborString('blob'));
       if (entry.blob === null) parts.push(Uint8Array.of(246));
       else parts.push(...cborString(entry.blob));
@@ -146,7 +162,7 @@ export async function fetchEntries(
   }
   const length =
     parts.reduce((sum, part) => sum + (part instanceof Uint8Array ? part.length : 0), 0) +
-    entries.reduce((sum, entry) => sum + entry.value_size, 0);
+    entries.reduce((sum, entry) => sum + (whole.has(entry) ? 0 : entry.value_size), 0);
   const stream = new FixedLengthStream(length);
   ctx.waitUntil(pump(parts, stream.writable));
   return new Response(stream.readable, {
@@ -158,38 +174,54 @@ export async function fetchEntries(
   });
 }
 
-// Write `parts` in order, copying each stream's chunks. If the client cancels the response, the
-// writable errors: the stream being copied is cancelled, so a pending read can't keep it open, and
-// so are the streams not reached yet.
+// Write `parts` in order. A stream is piped, so the runtime copies an object's bytes from R2 to the
+// response and no chunk of a value passes through JS: a value read and written chunk by chunk
+// cost 3 to 4 ms of CPU per MiB in local workerd. The bytes between two streams are one write.
+// If the client cancels the response, the writable errors: the pipe in progress cancels its
+// stream, and the streams not reached yet are cancelled here.
 export async function pump(
   parts: (Uint8Array | ReadableStream<Uint8Array>)[],
   writable: WritableStream<Uint8Array>,
 ): Promise<void> {
-  const writer = writable.getWriter();
-  let active: ReadableStreamDefaultReader<Uint8Array> | undefined;
-  writer.closed.catch(() => active?.cancel().catch(() => {}));
+  const steps: (Uint8Array | ReadableStream<Uint8Array>)[] = [];
+  let run: Uint8Array[] = [];
+  const flush = () => {
+    if (!run.length) return;
+    const joined = new Uint8Array(run.reduce((sum, bytes) => sum + bytes.length, 0));
+    let at = 0;
+    for (const bytes of run) {
+      joined.set(bytes, at);
+      at += bytes.length;
+    }
+    steps.push(joined);
+    run = [];
+  };
+  for (const part of parts) {
+    if (part instanceof Uint8Array) run.push(part);
+    else {
+      flush();
+      steps.push(part);
+    }
+  }
+  flush();
   let next = 0;
   try {
-    for (; next < parts.length; next++) {
-      const part = parts[next]!;
-      if (part instanceof Uint8Array) {
-        await writer.write(part);
-        continue;
-      }
-      active = part.getReader();
-      for (;;) {
-        const { done, value } = await active.read();
-        if (done) break;
-        await writer.write(value);
-      }
-      active = undefined;
+    for (; next < steps.length; next++) {
+      const step = steps[next]!;
+      if (step instanceof Uint8Array) {
+        const writer = writable.getWriter();
+        try {
+          await writer.write(step);
+        } finally {
+          writer.releaseLock();
+        }
+      } else await step.pipeTo(writable, { preventClose: true });
     }
-    await writer.close();
+    await writable.getWriter().close();
   } catch (error) {
     // A truncated body fails the client's CBOR decoding, which it treats as a failed read.
-    await writer.abort(error).catch(() => {});
-    await active?.cancel().catch(() => {});
-    for (const part of parts.slice(next + 1))
-      if (!(part instanceof Uint8Array)) await part.cancel().catch(() => {});
+    await writable.abort(error).catch(() => {});
+    for (const step of steps.slice(next))
+      if (!(step instanceof Uint8Array)) await step.cancel().catch(() => {});
   }
 }

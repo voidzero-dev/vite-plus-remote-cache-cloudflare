@@ -20,6 +20,23 @@ export interface Scope {
   writes_enabled: number;
   // 1 when `pull_request` runs may also store.
   pull_requests: number;
+  // What the namespace's entries and blobs may hold in bytes, and the deployment's.
+  byte_limit: number;
+  deployment_byte_limit: number;
+  // For the blob name that `getScope` was asked about.
+  // - `blob_waiting` lists the uploads of that name whose bytes a store may take, newest first.
+  //   An upload's row carries the name from its reservation on, so the list doesn't say whether
+  //   R2 holds an upload's bytes yet: the store asks R2.
+  // - `blob_held` is the length of the blob that the namespace holds under the name and that a
+  //   store may name, or null when it holds none.
+  blob_waiting: WaitingUpload[];
+  blob_held: number | null;
+}
+// An upload of a blob that a store may take: its row, the length it reserved, and its object.
+export interface WaitingUpload {
+  upload_id: string;
+  size: number;
+  object: string;
 }
 // A store in flight, with the R2 objects it may write.
 export interface Upload {
@@ -121,23 +138,65 @@ export function binary(bytes: Uint8Array): ArrayBuffer {
 const placeholders = (count: number, first: number) =>
   Array.from({ length: count }, (_, i) => `?${first + i}`).join(', ');
 
-export async function getScope(db: D1Database, id: string, stats?: Observations): Promise<Scope> {
+// A namespace's row, for a write. `blob` is the name a store gives its entry's blob: the row then
+// says whether the namespace has bytes for it, so a store that names a blob it lacks ends before
+// it writes its value.
+// - The uploads of the name come as one text, `id:size:lease` for each, so the query stays one
+//   row. At most `WAITING_UPLOADS` of them: more than one upload of a name at a time takes two
+//   clients that build the same output together.
+export async function getScope(
+  db: D1Database,
+  id: string,
+  stats?: Observations,
+  blob: string | null = null,
+): Promise<Scope> {
   let scope: Scope | null;
   try {
     const { results } = await measured(
       db
-        .prepare(`SELECT s.*, (s.writes_enabled AND d.writes_enabled) AS writes_enabled
-      FROM scopes s, deployment d WHERE s.scope_id = ? AND s.enabled = 1 AND d.enabled = 1`)
-        .bind(id)
-        .all<Scope>(),
+        .prepare(`SELECT s.*, (s.writes_enabled AND d.writes_enabled) AS writes_enabled,
+        d.byte_limit AS deployment_byte_limit,
+        ${
+          // A request that names no blob reads no row of `uploads` or `blobs`.
+          blob === null
+            ? `NULL AS blob_waiting, NULL AS blob_held`
+            : `(SELECT group_concat(w.upload_id || ':' || w.blob_size || ':' || w.lease_until)
+          FROM (SELECT p.upload_id, p.blob_size, p.lease_until FROM uploads p
+            WHERE ${waiting('p', 's', '?2')}
+            ORDER BY p.lease_until DESC, p.upload_id DESC LIMIT ${WAITING_UPLOADS}) w) AS blob_waiting,
+        (SELECT b.size FROM blobs b WHERE ${SHAREABLE_BLOB('?2')}) AS blob_held`
+        }
+      FROM scopes s, deployment d WHERE s.scope_id = ?1 AND s.enabled = 1 AND d.enabled = 1`)
+        .bind(...(blob === null ? [id] : [id, blob]))
+        .all<Omit<Scope, 'blob_waiting'> & { blob_waiting: string | null }>(),
       stats,
     );
-    scope = results[0] ?? null;
+    const row = results[0];
+    scope = row ? { ...row, blob_waiting: waitingUploads(row.scope_id, row.blob_waiting) } : null;
   } catch {
     unavailable();
   }
   if (!scope) throw new HttpError(404, 'unknown_scope');
   return scope;
+}
+
+// The uploads that `getScope` read for a blob's name, newest first. SQLite doesn't promise the
+// order in which `group_concat` joins its rows, so the lease's end comes with each and orders
+// them here.
+function waitingUploads(scope: string, listed: string | null): WaitingUpload[] {
+  if (!listed) return [];
+  return listed
+    .split(',')
+    .map((item) => {
+      const [id, size, lease] = item.split(':') as [string, string, string];
+      return { id, size: Number(size), lease: Number(lease) };
+    })
+    .sort((a, b) => b.lease - a.lease || (a.id < b.id ? 1 : -1))
+    .map(({ id, size }) => ({
+      upload_id: id,
+      size,
+      object: uploadObjects(scope, id).blob_object,
+    }));
 }
 
 // The live entries of `keys`: the keys in the request's order, newest first within a key. One
@@ -292,9 +351,29 @@ export async function selectBlob(
 // an older blob gets its bytes again from the next store that carries them.
 const SHAREABLE = `b.stored_at > max(s.purged_at,
   unixepoch() - max(${OBJECT_AGE_SECONDS - OBJECT_AGE_MARGIN_SECONDS}, ${KEPT}))`;
-// 1 when namespace `s` holds a blob named `?2` that a store may share.
-const HELD = `EXISTS (SELECT 1 FROM blobs b
-  WHERE b.scope_id = s.scope_id AND b.name = ?2 AND ${SHAREABLE})`;
+// The blob `b` that namespace `s` holds under `name`, when a store may name it.
+const SHAREABLE_BLOB = (name: string) =>
+  `b.scope_id = s.scope_id AND b.name = ${name} AND ${SHAREABLE}`;
+// 1 when namespace `s` holds such a blob under `name`.
+function shareable(name: string): string {
+  return `EXISTS (SELECT 1 FROM blobs b WHERE ${SHAREABLE_BLOB(name)})`;
+}
+// How many uploads of one name a store looks at for bytes to take.
+const WAITING_UPLOADS = 4;
+// The upload `upload` is one of a blob named `name`, whose bytes a store of namespace `scope` may
+// take once R2 holds them: it reserved under the namespace's present policy and after its last
+// purge, and its lease still runs. The time it reserved is the lease's end less its length.
+// - The row carries the name from its reservation, and no statement marks the row when the bytes
+//   have arrived: that mark was a written row per upload. The store asks R2 for the object.
+function waiting(upload: string, scope: string, name: string): string {
+  return `${upload}.scope_id = ${scope}.scope_id AND ${upload}.blob = ${name}
+    AND ${upload}.lease_until > unixepoch() AND ${upload}.policy_version = ${scope}.policy_version
+    AND ${upload}.lease_until - ${LEASE_SECONDS} > ${scope}.purged_at`;
+}
+// 1 when namespace `s` has bytes for a blob named `?2`: a blob that a store may share, or the
+// waiting upload `?3`.
+const HELD = `(${shareable('?2')}
+  OR EXISTS (SELECT 1 FROM uploads p WHERE p.upload_id = ?3 AND ${waiting('p', 's', '?2')}))`;
 const USAGE = `SELECT s.policy_version,
     (s.enabled AND s.writes_enabled AND d.enabled AND d.writes_enabled) AS writes,
     s.entry_count, s.entry_limit, s.charged_bytes + u.own AS charged_bytes, s.byte_limit,
@@ -325,7 +404,20 @@ interface Kept {
   key: Uint8Array;
   seq: number;
 }
-function overflow(scope: string, usage: Usage, bytes: number): Room | null {
+// - `usage` counts what uploads reserve with what the namespace and the deployment hold. That is
+//   the room a reservation asks for: it must fit beside every other one.
+// - `published` leaves the reservations out, for the eviction after a publication: entries and
+//   blobs must fit the limits, and a reservation takes no entry's place before a store publishes
+//   its bytes. Counted there, an upload that holds most of a namespace's room would make each
+//   store drop the least recently used entries until none is left, and the namespace would
+//   still be over its limit: no entry that leaves frees a reserved byte.
+function overflow(scope: string, usage: Usage, bytes: number, published = false): Room | null {
+  if (published)
+    usage = {
+      ...usage,
+      charged_bytes: usage.charged_bytes - usage.upload_bytes,
+      deployment_bytes: usage.deployment_bytes - usage.deployment_upload_bytes,
+    };
   const count = usage.entry_count - usage.entry_limit;
   const size = usage.charged_bytes + bytes - usage.byte_limit;
   if (count > 0 || size > 0)
@@ -445,9 +537,8 @@ async function evict(
   return results.length;
 }
 
-// The objects of a new store, under an ID of its own.
-function objects(scope: string): Upload {
-  const id = crypto.randomUUID();
+// The objects of the write `id` of namespace `scope`.
+export function uploadObjects(scope: string, id: string): Upload {
   return {
     upload_id: id,
     scope_id: scope,
@@ -467,30 +558,34 @@ function objects(scope: string): Upload {
 //   fit again.
 export function unreserved(scope: Scope, writer: { exp: number }): Upload {
   return {
-    ...objects(scope.scope_id),
+    ...uploadObjects(scope.scope_id, crypto.randomUUID()),
     unreserved: { policy_version: scope.policy_version, token_exp: writer.exp },
   };
 }
 
-// Reserve `bytes` for a store, the length of its request. No store is refused for volume: when the
-// namespace or the deployment is full, the least recently used entries go to make room. A store
-// can still fail here when it alone is larger than a limit, or when uploads in flight hold the
-// room it needs: dropping entries wouldn't help then, so none is dropped.
-// - No counter holds a reservation. The statement sums the rows of `uploads`, a store in flight
-//   each, and adds them to the namespace's counter and to the deployment's. A charge in the
-//   counter would be two written rows per store, one to add it and one to take it back.
-// - `shares` is the blob a store names without sending bytes, when the caller knows it. A
-//   namespace that holds no such blob answers `404` here, before the store reserves or writes
-//   anything.
+// Reserve `bytes` for a write, the length of its request: a store's value, or the blob of an
+// upload, which gives `blob`, the blob's name. No write is refused for volume: when the namespace
+// or the deployment is full, the least recently used entries go to make room. A write can still
+// fail here when it alone is larger than a limit, or when uploads in flight hold the room it
+// needs: dropping entries wouldn't help then, so none is dropped.
+// - No counter holds a reservation. The statement sums the rows of `uploads`, a write in flight
+//   or a blob that waits each, and adds them to the namespace's counter and to the deployment's.
+//   A charge in the counter would be two written rows per store, one to add it and one to take
+//   it back.
+// - An upload's row holds the blob's name and length from here on. This is the one row an upload
+//   writes: a store that names the blob finds the row, and asks R2 whether the bytes arrived.
+// - The lease starts at `NOW`, which is later than the namespace's last purge whatever the clock
+//   says: `waiting` tells an upload that reserved after a purge from one the purge withdrew by
+//   the time its lease started.
 export async function reserve(
   db: D1Database,
   scope: Scope,
   writer: { exp: number },
   bytes: number,
   stats?: Observations,
-  shares: string | null = null,
+  blob: string | null = null,
 ): Promise<Upload> {
-  const upload = objects(scope.scope_id);
+  const upload = uploadObjects(scope.scope_id, crypto.randomUUID());
   const id = upload.upload_id;
   for (let round = 0; ; round++) {
     let room: Room | null;
@@ -498,16 +593,14 @@ export async function reserve(
       const [inserted, read] = await measured(
         db.batch([
           db
-            .prepare(`INSERT INTO uploads (upload_id, scope_id, policy_version, token_exp, lease_until, value_object, blob_object, charged_bytes)
-          SELECT ?1, s.scope_id, s.policy_version, ?3, unixepoch() + ?4, ?5, ?6, ?7 FROM scopes s, deployment d,
+            .prepare(`INSERT INTO uploads (upload_id, scope_id, policy_version, token_exp, lease_until, value_object, blob_object, charged_bytes, blob, blob_size)
+          SELECT ?1, s.scope_id, s.policy_version, ?3, ${NOW} + ?4, ?5, ?6, ?7, ?9, CASE WHEN ?9 IS NOT NULL THEN ?7 END FROM scopes s, deployment d,
             (SELECT coalesce(sum(CASE WHEN scope_id = ?2 THEN charged_bytes END), 0) AS own,
               coalesce(sum(charged_bytes), 0) AS every FROM uploads) u
           WHERE s.scope_id = ?2 AND s.policy_version = ?8 AND ?3 > unixepoch()
             AND s.enabled = 1 AND s.writes_enabled = 1 AND d.enabled = 1 AND d.writes_enabled = 1
             AND s.charged_bytes + u.own + ?7 <= s.byte_limit
             AND (SELECT sum(charged_bytes) FROM scopes) + u.every + ?7 <= d.byte_limit
-            AND (?9 IS NULL OR EXISTS (SELECT 1 FROM blobs b
-              WHERE b.scope_id = s.scope_id AND b.name = ?9 AND ${SHAREABLE}))
           RETURNING upload_id`)
             .bind(
               id,
@@ -518,9 +611,9 @@ export async function reserve(
               upload.blob_object,
               bytes,
               scope.policy_version,
-              shares,
+              blob,
             ),
-          db.prepare(USAGE).bind(scope.scope_id, shares),
+          db.prepare(USAGE).bind(scope.scope_id, null, null),
         ]),
         stats,
       );
@@ -528,7 +621,6 @@ export async function reserve(
       const usage = read!.results[0] as Usage | undefined;
       // The policy changed after the request read it, or the token expired meanwhile.
       if (!usage || !usage.writes || usage.policy_version !== scope.policy_version) unavailable();
-      if (shares !== null && !usage.blob_held) throw new HttpError(404, 'blob_missing');
       if (bytes > usage.byte_limit || bytes > usage.deployment_byte_limit) tooLarge();
       // Uploads in flight keep their bytes whatever is dropped. When they leave too little room in
       // the namespace or in the deployment, no entry is dropped for a store that fails anyway.
@@ -548,163 +640,137 @@ export async function reserve(
   }
 }
 
-// Add the upload's entry to its key, in one transaction. The first statement inserts the entry if
-// the upload may still publish: its lease and token are valid, and the policy is the one it
-// reserved under. Every later statement acts only if that entry exists, so a guard that fails
-// changes nothing. No statement marks the upload first: that would be a written row per store.
+// Add the store's entry to its key, in one transaction. The first statement inserts the entry if
+// the store may still publish: its token is valid and the policy is the one it read, and a store
+// that reserved still has its lease. Every later statement acts only if that entry exists, so a
+// guard that fails changes nothing. No statement marks the upload first: that would be a written
+// row per store.
 // - The second statement charges the namespace's counters for what the store adds: the entry, its
-//   value, and the bytes it sent for its blob, less the bytes that the name held before. One
-//   written row for all of it: a trigger on each insert would write the counters once for the
-//   entry and once for the blob. It runs before the blob's row changes, so it still reads the old
-//   size.
-// - `blobSize` is the size of the bytes the store sent for `blob`. They take the name, and the
-//   `replace_blob` trigger queues the object the name held before.
-// - Without bytes, the entry names a blob the namespace holds. The check and the entry share the
-//   transaction, so a blob that is leaving gains no entry.
+//   value, and the bytes that its blob's name gains. One written row for all of it: a trigger on
+//   each insert would write the counters once for the entry and once for the blob. It runs before
+//   the blob's row changes, so it still reads the size that the name held.
+// - `waiting` is the upload whose bytes wait under `blob`: one that `getScope` listed, and whose
+//   object the store found in R2. The entry's blob takes them: the name moves to the upload's
+//   object, the `replace_blob` trigger queues the object the name held before, and the upload's
+//   row goes. Another store that took the upload first leaves this one the blob it published.
+// - The name's uploads that reserved no later than the one taken end their leases then, and
+//   Cron removes them. Left to wait, one of them would take the name from the bytes just
+//   published at the next store, and its bytes are older or the same. An upload that reserved
+//   later keeps its lease: its bytes are newer, and the next store that names the blob takes
+//   them once R2 holds them. This writes a row only when two uploads of a name overlap.
+// - Without a waiting upload, the entry names a blob the namespace holds. The check and the entry
+//   share the transaction, so a blob that is leaving gains no entry.
 // - The key keeps the new entry, which holds its highest `seq`, and the most recently used of its
 //   others, `entries_per_key` in all. The new entry stays whatever the others' recorded times are:
 //   a clock that stepped back would otherwise rank it last.
 //   `+used_at` makes SQLite find the key's rows by the primary key: ordered by the bare column, it
 //   walks the namespace's whole index by use to find one key.
-// - An upload that reserved nothing has no row. Its guard is the policy version and the token's
-//   expiry that it carries, and the batch has no row to delete.
-// Afterwards the namespace's least recently used entries go until it fits its limits again.
+// - A store that reserved nothing has no row. Its guard is the policy version and the token's
+//   expiry that it carries, and the batch has no row of its own to delete.
+// Afterwards the namespace's least recently used entries go until what it has published fits its
+// limits again. What uploads reserve isn't counted there: their bytes are counted when a store
+// publishes them, and that store makes the room.
 export async function publish(
   db: D1Database,
   upload: Upload,
-  entry: { key: Uint8Array; valueSize: number; blob: string | null; blobSize: number | null },
+  entry: { key: Uint8Array; valueSize: number; blob: string | null; waiting: string | null },
   stats?: Observations,
 ): Promise<void> {
-  const key = binary(entry.key);
   const direct = upload.unreserved;
-  // 1 when this publication added its entry: the key's newest entry holds the upload's value
+  const takes = entry.blob !== null && entry.waiting !== null;
+  // The parameters of every statement, by their numbers: the namespace, the blob's name, the
+  // waiting upload, the key, the store's own upload, its value object, the value's size, and an
+  // unreserved store's policy version and token expiry.
+  const parameters = [
+    upload.scope_id,
+    entry.blob,
+    entry.waiting,
+    binary(entry.key),
+    upload.upload_id,
+    upload.value_object,
+    entry.valueSize,
+    direct?.policy_version ?? null,
+    direct?.token_exp ?? null,
+  ];
+  // A statement takes the parameters up to the highest number it names.
+  const statement = (sql: string) =>
+    db
+      .prepare(sql)
+      .bind(
+        ...parameters.slice(
+          0,
+          Math.max(...Array.from(sql.matchAll(/\?(\d+)/g), (match) => Number(match[1]))),
+        ),
+      );
+  // 1 when this publication added its entry: the key's newest entry holds the store's value
   // object. The first statement gave the entry the key's highest `seq`, so the test reads one
   // entry however many the key holds.
-  const published = direct
-    ? `(SELECT e.value_object FROM entries e WHERE e.scope_id = ?1 AND e.key = ?2
-      ORDER BY e.seq DESC LIMIT 1) = ?3`
-    : `EXISTS (SELECT 1 FROM uploads own WHERE own.upload_id = ?1 AND own.value_object = (
-      SELECT e.value_object FROM entries e WHERE e.scope_id = own.scope_id AND e.key = ?2
-      ORDER BY e.seq DESC LIMIT 1))`;
-  // Charge the namespace `scope`, a parameter, for the entry and for the blob's bytes. Parameters
-  // 4 to 6 are the value's size, the blob's name and the size of the bytes sent for it.
-  const charge = (scope: string) => `UPDATE scopes SET entry_count = entry_count + 1,
-        charged_bytes = charged_bytes + ?4 + CASE WHEN ?6 IS NULL THEN 0 ELSE ?6 - coalesce((
-          SELECT b.size FROM blobs b WHERE b.scope_id = scopes.scope_id AND b.name = ?5), 0) END
-      WHERE scope_id = ${scope} AND ${published}`;
-  // The entries of the key past its limit, with the namespace as parameter `scope`.
-  const extra = (scope: string) => `seq IN (
-        SELECT seq FROM entries WHERE scope_id = ${scope} AND key = ?2
-          AND seq < (SELECT max(seq) FROM entries WHERE scope_id = ${scope} AND key = ?2)
-        ORDER BY +used_at DESC, seq DESC
-        LIMIT -1 OFFSET (SELECT entries_per_key - 1 FROM scopes WHERE scope_id = ${scope}))`;
-  const statements = direct
-    ? [
-        db
-          .prepare(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
-      SELECT s.scope_id, ?2,
-        (SELECT coalesce(max(seq), 0) + 1 FROM entries e WHERE e.scope_id = s.scope_id AND e.key = ?2),
-        ?6, ?3, ?4, ${NOW}
+  // - A store that reserved also still has its row, which the batch's last statement deletes. A
+  //   publication that ran before left no row, so a second run of it charges and deletes nothing.
+  const published = `(SELECT e.value_object FROM entries e WHERE e.scope_id = ?1 AND e.key = ?4
+      ORDER BY e.seq DESC LIMIT 1) = ?6${
+        direct ? '' : ` AND EXISTS (SELECT 1 FROM uploads own WHERE own.upload_id = ?5)`
+      }`;
+  // The waiting upload `p`, while namespace `scope` can take its bytes.
+  const taken = (scope: string) => `p.upload_id = ?3 AND ${waiting('p', scope, '?2')}`;
+  const statements = [
+    statement(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
+      SELECT s.scope_id, ?4,
+        (SELECT coalesce(max(seq), 0) + 1 FROM entries e WHERE e.scope_id = s.scope_id AND e.key = ?4),
+        ?6, ?7, ?2, ${NOW}
       FROM deployment d CROSS JOIN scopes s
-      WHERE s.scope_id = ?1 AND s.policy_version = ?7 AND ?8 > unixepoch()
-        AND s.enabled = 1 AND s.writes_enabled = 1 AND d.enabled = 1 AND d.writes_enabled = 1
-        AND (?4 IS NULL OR ?5 IS NOT NULL OR EXISTS (
-          SELECT 1 FROM blobs b
-          WHERE b.scope_id = s.scope_id AND b.name = ?4 AND ${SHAREABLE}))
-      RETURNING seq`)
-          .bind(
-            upload.scope_id,
-            key,
-            entry.valueSize,
-            entry.blob,
-            entry.blobSize,
-            upload.value_object,
-            direct.policy_version,
-            direct.token_exp,
-          ),
-        db
-          .prepare(charge('?1'))
-          .bind(
-            upload.scope_id,
-            key,
-            upload.value_object,
-            entry.valueSize,
-            entry.blob,
-            entry.blobSize,
-          ),
-        ...(entry.blobSize === null
-          ? []
-          : [
-              db
-                .prepare(`INSERT INTO blobs (scope_id, name, object, size, stored_at)
-        SELECT s.scope_id, ?4, ?5, ?6, ${NOW}
-        FROM scopes s WHERE s.scope_id = ?1 AND ${published}
-        ON CONFLICT (scope_id, name) DO UPDATE
-          SET object = excluded.object, size = excluded.size, stored_at = excluded.stored_at`)
-                .bind(
-                  upload.scope_id,
-                  key,
-                  upload.value_object,
-                  entry.blob,
-                  upload.blob_object,
-                  entry.blobSize,
-                ),
-            ]),
-        db
-          .prepare(
-            `DELETE FROM entries WHERE scope_id = ?1 AND key = ?2 AND ${published} AND ${extra('?1')}`,
-          )
-          .bind(upload.scope_id, key, upload.value_object),
-        db.prepare(USAGE).bind(upload.scope_id, entry.blob),
-      ]
-    : [
-        db
-          .prepare(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
-      SELECT u.scope_id, ?2,
-        (SELECT coalesce(max(seq), 0) + 1 FROM entries e WHERE e.scope_id = u.scope_id AND e.key = ?2),
-        u.value_object, ?3, ?4, ${NOW}
-      FROM uploads u JOIN scopes s ON s.scope_id = u.scope_id CROSS JOIN deployment d
-      WHERE u.upload_id = ?1 AND u.lease_until > unixepoch() AND u.token_exp > unixepoch()
-        AND s.policy_version = u.policy_version AND s.enabled = 1 AND s.writes_enabled = 1
+      WHERE s.scope_id = ?1 AND s.enabled = 1 AND s.writes_enabled = 1
         AND d.enabled = 1 AND d.writes_enabled = 1
-        AND (?4 IS NULL OR ?5 IS NOT NULL OR EXISTS (
-          SELECT 1 FROM blobs b
-          WHERE b.scope_id = u.scope_id AND b.name = ?4 AND ${SHAREABLE}))
-      RETURNING seq`)
-          .bind(upload.upload_id, key, entry.valueSize, entry.blob, entry.blobSize),
-        db
-          .prepare(charge('?3'))
-          .bind(
-            upload.upload_id,
-            key,
-            upload.scope_id,
-            entry.valueSize,
-            entry.blob,
-            entry.blobSize,
-          ),
-        ...(entry.blobSize === null
-          ? []
-          : [
-              db
-                .prepare(`INSERT INTO blobs (scope_id, name, object, size, stored_at)
-        SELECT u.scope_id, ?3, u.blob_object, ?4, ${NOW}
-        FROM uploads u JOIN scopes s ON s.scope_id = u.scope_id
-        WHERE u.upload_id = ?1 AND ${published}
+        AND ${
+          direct
+            ? `s.policy_version = ?8 AND ?9 > unixepoch()`
+            : `EXISTS (SELECT 1 FROM uploads u WHERE u.upload_id = ?5 AND u.scope_id = s.scope_id
+          AND u.lease_until > unixepoch() AND u.token_exp > unixepoch()
+          AND u.policy_version = s.policy_version)`
+        }
+        AND (?2 IS NULL OR ${shareable('?2')}
+          OR EXISTS (SELECT 1 FROM uploads p WHERE ${taken('s')}))
+      RETURNING seq`),
+    statement(`UPDATE scopes SET entry_count = entry_count + 1,
+        charged_bytes = charged_bytes + ?7 + coalesce((
+          SELECT p.blob_size - coalesce((SELECT b.size FROM blobs b
+            WHERE b.scope_id = p.scope_id AND b.name = p.blob), 0)
+          FROM uploads p WHERE ${taken('scopes')}), 0)
+      WHERE scope_id = ?1 AND ${published}`),
+    ...(takes
+      ? [
+          statement(`INSERT INTO blobs (scope_id, name, object, size, stored_at)
+        SELECT s.scope_id, p.blob, p.blob_object, p.blob_size, ${NOW}
+        FROM uploads p JOIN scopes s ON s.scope_id = p.scope_id
+        WHERE s.scope_id = ?1 AND ${taken('s')} AND ${published}
         ON CONFLICT (scope_id, name) DO UPDATE
-          SET object = excluded.object, size = excluded.size, stored_at = excluded.stored_at`)
-                .bind(upload.upload_id, key, entry.blob, entry.blobSize),
-            ]),
-        db
-          .prepare(
-            `DELETE FROM entries WHERE scope_id = ?3 AND key = ?2 AND ${published} AND ${extra('?3')}`,
-          )
-          .bind(upload.upload_id, key, upload.scope_id),
-        db
-          .prepare(`DELETE FROM uploads WHERE upload_id = ?1 AND EXISTS (SELECT 1 FROM entries e
-        WHERE e.scope_id = uploads.scope_id AND e.key = ?2 AND e.value_object = uploads.value_object)`)
-          .bind(upload.upload_id, key),
-        db.prepare(USAGE).bind(upload.scope_id, entry.blob),
-      ];
+          SET object = excluded.object, size = excluded.size, stored_at = excluded.stored_at`),
+        ]
+      : []),
+    statement(`DELETE FROM entries WHERE scope_id = ?1 AND key = ?4 AND ${published} AND seq IN (
+        SELECT seq FROM entries WHERE scope_id = ?1 AND key = ?4
+          AND seq < (SELECT max(seq) FROM entries WHERE scope_id = ?1 AND key = ?4)
+        ORDER BY +used_at DESC, seq DESC
+        LIMIT -1 OFFSET (SELECT entries_per_key - 1 FROM scopes WHERE scope_id = ?1))`),
+    // Once the name holds the waiting upload's object, the name's uploads that are no newer end
+    // their leases and the waiting upload goes. A publication that found the upload taken does
+    // neither: the comparison with a row that is gone is null.
+    ...(takes
+      ? [
+          statement(`UPDATE uploads SET lease_until = min(lease_until, unixepoch())
+        WHERE scope_id = ?1 AND blob = ?2 AND upload_id <> ?3 AND lease_until > unixepoch()
+          AND ${published}
+          AND lease_until <= (SELECT p.lease_until FROM uploads p JOIN blobs b
+            ON b.scope_id = p.scope_id AND b.name = p.blob AND b.object = p.blob_object
+            WHERE p.upload_id = ?3)`),
+          statement(`DELETE FROM uploads WHERE upload_id = ?3 AND scope_id = ?1 AND ${published}
+        AND EXISTS (SELECT 1 FROM blobs b WHERE b.scope_id = ?1 AND b.name = ?2
+          AND b.object = uploads.blob_object)`),
+        ]
+      : []),
+    ...(direct ? [] : [statement(`DELETE FROM uploads WHERE upload_id = ?5 AND ${published}`)]),
+    statement(USAGE),
+  ];
   let results: D1Result[];
   try {
     results = await measured(db.batch(statements), stats);
@@ -713,8 +779,7 @@ export async function publish(
   }
   let usage = results.at(-1)!.results[0] as Usage | undefined;
   if (results[0]!.results.length !== 1) {
-    if (entry.blob !== null && entry.blobSize === null && usage && !usage.blob_held)
-      throw new HttpError(404, 'blob_missing');
+    if (entry.blob !== null && usage && !usage.blob_held) throw new HttpError(404, 'blob_missing');
     throw new HttpError(503, 'publication_guard');
   }
   // The entry is stored. What follows is best effort: the next store tries again.
@@ -741,10 +806,10 @@ export async function publish(
   }
   try {
     for (let round = 0; usage && round < PUBLISH_ROUNDS; round++) {
-      const room = overflow(upload.scope_id, usage, 0);
+      const room = overflow(upload.scope_id, usage, 0, true);
       if (!room || !(await makeRoom(db, room, round, stats, keep))) break;
       const read = await measured(
-        db.prepare(USAGE).bind(upload.scope_id, null).all<Usage>(),
+        db.prepare(USAGE).bind(upload.scope_id, null, null).all<Usage>(),
         stats,
       );
       usage = read.results[0];

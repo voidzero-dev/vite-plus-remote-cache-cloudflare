@@ -21,6 +21,7 @@ function requestEvent(
   path: string,
   fields: Record<string, unknown> = {},
   headers: Record<string, string> = {},
+  method = 'POST',
 ) {
   return {
     outcome: 'ok',
@@ -33,7 +34,7 @@ function requestEvent(
     event: {
       request: {
         url: `https://vp-cache-ci-pr111.example.workers.dev${path}?token=${SECRET}`,
-        method: 'POST',
+        method,
         headers: {
           authorization: `Bearer ${SECRET}`,
           'cf-connecting-ip': '203.0.113.7',
@@ -71,7 +72,7 @@ test('a tail event becomes numbers and words of fixed lists, and nothing else of
   });
   assert.ok(!JSON.stringify(fetched).includes('secret'));
 
-  // The header's name in any case, and the operations of the three routes.
+  // The header's name in any case, and the operations of the routes.
   const stored = readEvent(
     requestEvent(
       '/projects/e2e/store',
@@ -92,9 +93,34 @@ test('a tail event becomes numbers and words of fixed lists, and nothing else of
       .operation,
     'store',
   );
-  // Cloudflare replaces parts of an address that look like secrets.
-  const blob = readEvent(requestEvent('/projects/e2e/blob/REDACTED')) as Invocation;
-  assert.equal(blob.operation, 'blob');
+  // Cloudflare replaces parts of an address that look like secrets. A blob's path takes a
+  // download, and an upload as a `PUT`.
+  const operation = (path: string, method: string) =>
+    (readEvent(requestEvent(path, {}, {}, method)) as Invocation).operation;
+  assert.equal(operation('/projects/e2e/blob/REDACTED', 'GET'), 'blob');
+  assert.equal(operation('/projects/e2e/blob/REDACTED', 'PUT'), 'upload');
+  // Another method on the path is refused as a download, and `PUT` is no upload elsewhere.
+  for (const method of ['POST', 'HEAD', 'put', SECRET])
+    assert.equal(operation('/projects/e2e/blob/REDACTED', method), 'blob', method);
+  assert.equal(operation('/projects/e2e/store', 'PUT'), 'store');
+  assert.equal(operation('/projects/e2e/fetch', 'PUT'), 'fetch');
+  assert.equal(operation('/projects/e2e', 'PUT'), 'other');
+  // A report keeps nothing of the method or the blob's name.
+  const upload = readEvent(
+    requestEvent(`/projects/e2e/blob/sha256-${SECRET}`, {}, { [CHECK_HEADER]: '9' }, 'PUT'),
+  );
+  assert.deepEqual(upload, {
+    check: 9,
+    operation: 'upload',
+    outcome: 'ok',
+    status: 200,
+    cpu_ms: 3,
+    wall_ms: 41,
+  });
+  const named = requestEvent('/projects/e2e/blob/REDACTED');
+  (named.event.request as { method: unknown }).method = { secret: SECRET };
+  assert.ok(!JSON.stringify(readEvent(named)).includes('secret'));
+  assert.equal((readEvent(named) as Invocation).operation, 'blob');
   assert.equal((readEvent(requestEvent('/projects/e2e')) as Invocation).operation, 'other');
   assert.equal((readEvent(requestEvent('/projects/e2e/fetched')) as Invocation).operation, 'other');
 
@@ -161,6 +187,9 @@ test('the report counts each operation and each check, and says what the tail mi
       invocation({ check: 1, cpu_ms: 1 }),
       invocation({ check: 1, cpu_ms: 4 }),
       invocation({ check: 1, cpu_ms: 2, wall_ms: 300 }),
+      invocation({ check: 1, operation: 'blob', cpu_ms: 2 }),
+      invocation({ check: 2, operation: 'upload', cpu_ms: 1, wall_ms: 1500 }),
+      invocation({ check: 2, operation: 'upload', cpu_ms: 3 }),
       invocation({ check: 2, operation: 'store', cpu_ms: 11, wall_ms: 900 }),
       invocation({ check: 2, operation: 'store', cpu_ms: 10, outcome: 'canceled' }),
       invocation({
@@ -174,22 +203,24 @@ test('the report counts each operation and each check, and says what the tail mi
     ],
     sampling: false,
   };
-  // The second check sent four requests and the tail saw three. The third check ended no check
-  // of the suite, so it has no name.
+  // The second check sent six requests, uploads and stores, and the tail saw five. The third
+  // check ended no check of the suite, so it has no name.
   const report = summarize(
     seen,
     new Map([
-      [2, 4],
-      [1, 3],
+      [2, 6],
+      [1, 4],
       [3, 1],
     ]),
     ['reads', 'stores'],
   );
+  // An upload and a download share a path and are two operations. The operations come in one
+  // order, whatever the order of the events.
   assert.deepEqual(report, {
     limit_ms: 10,
     sampling: false,
-    requests: 8,
-    seen: 6,
+    requests: 11,
+    seen: 9,
     operations: [
       {
         operation: 'fetch',
@@ -208,6 +239,22 @@ test('the report counts each operation and each check, and says what the tail mi
         failed: { canceled: 1, exceededCpu: 1 },
       },
       {
+        operation: 'upload',
+        invocations: 2,
+        cpu_ms: { median: 1, max: 3 },
+        wall_ms_max: 1500,
+        over_limit: 0,
+        failed: {},
+      },
+      {
+        operation: 'blob',
+        invocations: 1,
+        cpu_ms: { median: 2, max: 2 },
+        wall_ms_max: 10,
+        over_limit: 0,
+        failed: {},
+      },
+      {
         operation: 'scheduled',
         invocations: 1,
         cpu_ms: { median: 6, max: 6 },
@@ -219,8 +266,8 @@ test('the report counts each operation and each check, and says what the tail mi
     checks: [
       {
         check: 'reads',
-        requests: 3,
-        invocations: 3,
+        requests: 4,
+        invocations: 4,
         cpu_ms: { median: 2, max: 4 },
         wall_ms_max: 300,
         over_limit: 0,
@@ -228,10 +275,10 @@ test('the report counts each operation and each check, and says what the tail mi
       },
       {
         check: 'stores',
-        requests: 4,
-        invocations: 3,
-        cpu_ms: { median: 10, max: 11 },
-        wall_ms_max: 900,
+        requests: 6,
+        invocations: 5,
+        cpu_ms: { median: 3, max: 11 },
+        wall_ms_max: 1500,
         over_limit: 1,
         failed: { canceled: 1, exceededCpu: 1 },
       },
@@ -249,15 +296,17 @@ test('the report counts each operation and each check, and says what the tail mi
   });
   // The log names every operation, and the checks that used half the allowance or broke.
   assert.deepEqual(cpuLines(report), [
-    "CPU time on Cloudflare, from the Worker's tail: 6 of 8 requests seen. Workers Free allows 10 ms a request.",
+    "CPU time on Cloudflare, from the Worker's tail: 9 of 11 requests seen. Workers Free allows 10 ms a request.",
     '- fetch: 3 invocations, CPU median 2 ms, max 4 ms, wall max 300 ms',
     '- store: 3 invocations, CPU median 10 ms, max 11 ms, wall max 900 ms, 1 over 10 ms, 1 canceled, 1 exceededCpu',
+    '- upload: 2 invocations, CPU median 1 ms, max 3 ms, wall max 1500 ms',
+    '- blob: 1 invocations, CPU median 2 ms, max 2 ms, wall max 10 ms',
     '- scheduled: 1 invocations, CPU median 6 ms, max 6 ms, wall max 80 ms',
-    '- check "stores": 3 invocations, CPU median 10 ms, max 11 ms, wall max 900 ms, 1 over 10 ms, 1 canceled, 1 exceededCpu',
+    '- check "stores": 5 invocations, CPU median 3 ms, max 11 ms, wall max 1500 ms, 1 over 10 ms, 1 canceled, 1 exceededCpu',
   ]);
   assert.match(
     cpuLines({ ...report, sampling: true })[0]!,
-    /6 of 8 requests seen, and Cloudflare dropped events\./,
+    /9 of 11 requests seen, and Cloudflare dropped events\./,
   );
   // A tail that carried no CPU time, and a run without a tail.
   assert.deepEqual(
