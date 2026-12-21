@@ -53,8 +53,10 @@ export function readEvent(message: unknown): Invocation | 'sampling' | null {
   const item = object(message);
   if (!item) return null;
   const event = object(item['event']);
-  if (event && typeof event['type'] === 'string' && 'message' in event)
-    return event['type'] === 'overload' ? 'sampling' : null;
+  // The notice is the `event` of a message. One at the top of a message counts too.
+  for (const notice of [event, item])
+    if (notice && typeof notice['type'] === 'string' && 'message' in notice)
+      return notice['type'] === 'overload' ? 'sampling' : null;
   if (typeof item['outcome'] !== 'string') return null;
   const outcome = OUTCOMES.find((known) => known === item['outcome']) ?? 'unknown';
   const invocation: Invocation = {
@@ -209,6 +211,8 @@ export interface CpuReport {
   operations: (CpuRow & { operation: Operation })[];
   // One row per check that sent a request, in the suite's order.
   checks: (CpuRow & { check: string; requests: number })[];
+  // What the tail saw, in the order it arrived, 5,000 invocations at most.
+  invocations: Invocation[];
 }
 
 function row(invocations: Invocation[]): CpuRow {
@@ -257,6 +261,7 @@ export function summarize(
     seen: seen.invocations.filter((invocation) => invocation.check > 0).length,
     operations,
     checks,
+    invocations: seen.invocations.slice(0, 5000),
   };
 }
 
@@ -291,4 +296,16 @@ export function cpuLines(report: CpuReport): string[] {
       )
       .map((row) => `- check "${row.check}": ${row.invocations} invocations, ${cell(row)}`),
   ];
+}
+
+// End the process once a command that used a tail has finished.
+// - Node keeps running while a WebSocket waits for the server's answer to its closing handshake.
+//   The first run with a tail printed its report and then stayed alive until the job was
+//   cancelled, eight minutes later, though the tail was closed and deleted.
+// - What the command printed is written out first. A pipe takes output asynchronously, and an
+//   exit drops what it has not taken. The exit code is the one the command set.
+export async function leave(): Promise<never> {
+  for (const stream of [process.stdout, process.stderr])
+    await new Promise<void>((resolve) => stream.write('', () => resolve()));
+  process.exit();
 }

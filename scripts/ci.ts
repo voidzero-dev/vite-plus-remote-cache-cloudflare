@@ -9,7 +9,7 @@ import {
   type Deployment,
   type RunContext,
 } from './ci/deploy.ts';
-import { CHECK_HEADER, cpuLines, startTail, summarize, type Tail } from './ci/cpu.ts';
+import { CHECK_HEADER, cpuLines, leave, startTail, summarize, type Tail } from './ci/cpu.ts';
 import { productionTarget } from './ci/production.ts';
 import { removeDeployment, type Objects } from './ci/remove.ts';
 import { ApiError, operatorIO, query, type Config } from './operator.ts';
@@ -427,4 +427,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     if (detail) console.error(detail);
     process.exitCode = 1;
   }
+  // A tail's connection can keep the process running after its command finished.
+  await leave();
 }

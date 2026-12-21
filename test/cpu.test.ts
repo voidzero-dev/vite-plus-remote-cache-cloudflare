@@ -1,4 +1,6 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import { URL, fileURLToPath } from 'node:url';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { test } from 'vite-plus/test';
 import {
@@ -148,6 +150,7 @@ test('a tail event that states something else than expected loses that part alon
     'sampling',
   );
   assert.equal(readEvent({ event: { type: 'overload-stop', message: 'Tail left it' } }), null);
+  assert.equal(readEvent({ type: 'overload', message: 'Tail is in sampling mode' }), 'sampling');
   for (const message of [null, 'text', 7, [], {}, { event: {} }])
     assert.equal(readEvent(message), null);
 });
@@ -242,6 +245,7 @@ test('the report counts each operation and each check, and says what the tail mi
         failed: {},
       },
     ],
+    invocations: seen.invocations,
   });
   // The log names every operation, and the checks that used half the allowance or broke.
   assert.deepEqual(cpuLines(report), [
@@ -494,4 +498,51 @@ test('a tail reads events from a WebSocket server that speaks the tail protocol'
   } finally {
     await mf.dispose();
   }
+});
+
+test('a command that used a tail ends, with its output and exit code, when the server never answers the closing handshake', async () => {
+  // Node keeps running while a WebSocket waits for the server's answer to its closing handshake.
+  // The server here completes the opening handshake and then says nothing, so only `leave` ends
+  // the process.
+  const module = fileURLToPath(new URL('../scripts/ci/cpu.ts', import.meta.url));
+  const script = `
+    import { createHash } from 'node:crypto';
+    import { createServer } from 'node:net';
+    import { leave, startTail } from ${JSON.stringify(module)};
+    const server = createServer((socket) => {
+      socket.once('data', (data) => {
+        const key = /sec-websocket-key: (.+)\\r\\n/i.exec(data.toString())[1];
+        const accept = createHash('sha1')
+          .update(key + '258EAFA5-E914-47DA-95CA-C5AB0DC85B11')
+          .digest('base64');
+        socket.write(
+          'HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\n' +
+            'Sec-WebSocket-Accept: ' + accept + '\\r\\nSec-WebSocket-Protocol: trace-v1\\r\\n\\r\\n',
+        );
+        socket.on('data', () => {});
+      });
+    });
+    await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+    const io = { api: async (path, method) =>
+      method === 'POST' ? { id: 'tail-1', url: 'ws://127.0.0.1:' + server.address().port + '/' } : null };
+    const tail = await startTail(io, 'worker', undefined, { open: 5000, settled: 10, quiet: 50, most: 500 });
+    await tail.stop(0);
+    console.log('x'.repeat(200000));
+    console.error('the last line');
+    process.exitCode = 7;
+    await leave();
+  `;
+  const started = Date.now();
+  const child = await new Promise<{ code: unknown; stdout: string; stderr: string }>((resolve) => {
+    execFile(
+      process.execPath,
+      ['--input-type=module', '-e', script],
+      { timeout: 20000, maxBuffer: 1024 * 1024 },
+      (error, stdout, stderr) => resolve({ code: error?.code ?? 0, stdout, stderr }),
+    );
+  });
+  assert.equal(child.code, 7, child.stderr.slice(-500));
+  assert.equal(child.stdout.length, 200001);
+  assert.ok(child.stderr.endsWith('the last line\n'));
+  assert.ok(Date.now() - started < 15000);
 });
