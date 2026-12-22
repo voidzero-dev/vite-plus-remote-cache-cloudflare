@@ -3112,17 +3112,17 @@ test('under the default limits no store reserves: a store of a value as long as 
     const short = await logOf(h, h.store(bytes('short'), bytes('value')));
     assert.deepEqual(short, [200, 'stored', 3, 5, 1]);
     assert.deepEqual(await logOf(h, h.store(bytes('long'), value)), short);
-    assert.equal(
-      await state(h),
-      `entries=2 blobs=0 uploads=0 garbage=0 charged=${5 + value.length}`,
-    );
+    const held = `entries=2 blobs=0 uploads=0 garbage=0 charged=${5 + value.length}`;
+    assert.equal(await state(h), held);
     // A byte more is over the value limit, so no store is long enough to reserve. The headers
-    // alone get the answer: the request sends no body.
+    // alone get the answer, and the request sends no body: the server closes the connection of a
+    // body it doesn't read, and a client that still writes can lose the answer.
     const longer = await connection(h, 'POST /projects/test/store', await h.token(), [
       `Content-Length: ${defaults.value + 1}`,
       `${KEY_HEADER}: ${Buffer.from('longer').toString('base64url')}`,
     ]);
     assert.equal((await longer.end())?.status, 413);
+    assert.equal(await state(h), held);
 
     // The rows of `uploads` while R2 takes a store's value. `then` runs once R2 holds it.
     let during = -1;

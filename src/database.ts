@@ -1,4 +1,3 @@
-import { hex } from './cbor.ts';
 import { HttpError, tooLarge, unavailable } from './errors.ts';
 import {
   GARBAGE_BATCH,
@@ -135,8 +134,11 @@ export function binary(bytes: Uint8Array): ArrayBuffer {
   return bytes.slice().buffer;
 }
 
+// SQL for the keys of a fetch, which it binds in hex from the parameter `first` on. SQLite compares
+// their bytes, as it compares a key that `binary` bound. A fetch binds up to 64 keys, and as BLOBs
+// they cost the Worker more CPU: D1's API copies a buffer into an array of numbers.
 const placeholders = (count: number, first: number) =>
-  Array.from({ length: count }, (_, i) => `?${first + i}`).join(', ');
+  Array.from({ length: count }, (_, i) => `unhex(?${first + i})`).join(', ');
 
 // A namespace's row, for a write. `blob` is the name a store gives its entry's blob: the row then
 // says whether the namespace has bytes for it, so a store that names a blob it lacks ends before
@@ -201,7 +203,7 @@ function waitingUploads(scope: string, listed: string | null): WaitingUpload[] {
 
 // The live entries of `keys`: the keys in the request's order, newest first within a key. One
 // statement reads them in one SQLite snapshot. An entry past its retention or stored before a
-// purge is gone, whether or not cleanup removed its row.
+// purge is gone, whether or not cleanup removed its row. A key is in lowercase hex, as in `Entry`.
 // The statement returns at most `limit` rows, and `read` says how many of `keys` it read in full.
 // A fetch passes one row more than its answer holds, so the statement stops where the answer
 // would: without the limit a fetch of 64 keys of 8 entries reads 642 rows to answer 128.
@@ -222,12 +224,12 @@ function waitingUploads(scope: string, listed: string | null): WaitingUpload[] {
 export async function selectEntries(
   db: D1Database,
   scope: string,
-  keys: Uint8Array[],
+  keys: string[],
   limit: number,
   stats?: Observations,
 ): Promise<{ entries: Entry[]; read: number }> {
   const one = keys.length === 1;
-  const list = keys.map((_, i) => `(${i}, ?${i + 4})`).join(', ');
+  const list = keys.map((_, i) => `(${i}, unhex(?${i + 4}))`).join(', ');
   let rows: (Omit<Entry, 'key'> & { position: number })[];
   try {
     const { results } = await measured(
@@ -236,11 +238,11 @@ export async function selectEntries(
       SELECT ${one ? '0' : 'k.position'} AS position, e.seq, e.value_object, e.value_size, e.blob,
         (e.used_at <= unixepoch() - ${USE_AFTER}) AS stale, s.entries_per_key
       FROM deployment d CROSS JOIN scopes s ${one ? '' : 'CROSS JOIN k'} CROSS JOIN entries e
-      WHERE s.scope_id = ?1 AND e.scope_id = s.scope_id AND e.key = ${one ? '?4' : 'k.key'}
+      WHERE s.scope_id = ?1 AND e.scope_id = s.scope_id AND e.key = ${one ? 'unhex(?4)' : 'k.key'}
         AND s.enabled = 1 AND d.enabled = 1
         AND +e.used_at > max(unixepoch() - ${KEPT}, s.purged_at)
       LIMIT ?3`)
-        .bind(scope, USE_SECONDS, limit, ...keys.map(binary))
+        .bind(scope, USE_SECONDS, limit, ...keys)
         .all<(typeof rows)[number]>(),
       stats,
     );
@@ -254,17 +256,16 @@ export async function selectEntries(
     const last = rows[rows.length - 1]!.position;
     read = rows[0]!.position === last ? last + 1 : last;
   }
-  const names = keys.map(hex);
   return {
     entries: rows
       .sort((a, b) => a.position - b.position || b.seq - a.seq)
-      .map(({ position, ...entry }) => ({ ...entry, key: names[position]! })),
+      .map(({ position, ...entry }) => ({ ...entry, key: keys[position]! })),
     read,
   };
 }
 
 // Record that a fetch returned `entries`, which name each entry as its `Entry.key`, a colon and
-// its `seq`. `keys` are their keys.
+// its `seq`. `keys` are their keys, in lowercase hex.
 // - Only an entry whose recorded use is `USE_AFTER` old is written: half a retention in a
 //   namespace with room, a day near a limit. Two fetches that return one entry write it once.
 // - An entry of the same key that the fetch didn't return keeps its time. So does an entry that
@@ -273,7 +274,7 @@ export async function selectEntries(
 export async function recordUse(
   db: D1Database,
   scope: string,
-  keys: Uint8Array[],
+  keys: string[],
   entries: string[],
 ): Promise<void> {
   await db
@@ -283,12 +284,10 @@ export async function recordUse(
       AND EXISTS (SELECT 1 FROM scopes s, deployment d
         WHERE s.scope_id = ?1 AND s.enabled = 1 AND d.enabled = 1 AND ${LIVE}
           AND e.used_at <= unixepoch() - ${USE_AFTER})`)
-    .bind(scope, USE_SECONDS, JSON.stringify(entries), ...keys.map(binary))
+    .bind(scope, USE_SECONDS, JSON.stringify(entries), ...keys)
     .run();
 }
 
-// Drop the entries of `keys` whose value objects are `objects`: the ones a fetch found no object
-// for. The `release_entry` trigger settles the namespace's count and the entries' blobs.
 // Remove the row of a blob whose object R2 no longer holds: R2 deletes objects by age. No store
 // can share the blob then, and the next store that carries its bytes writes it again. The row may
 // name newer bytes by now, which stay.
@@ -311,16 +310,19 @@ export async function dropBlob(
   ]);
 }
 
+// Drop the entries of `keys` whose value objects are `objects`: the ones a fetch found no object
+// for. The `release_entry` trigger settles the namespace's count and the entries' blobs. `keys`
+// are in lowercase hex.
 export async function dropEntries(
   db: D1Database,
   scope: string,
-  keys: Uint8Array[],
+  keys: string[],
   objects: string[],
 ): Promise<void> {
   await db
     .prepare(`DELETE FROM entries WHERE scope_id = ?1 AND key IN (${placeholders(keys.length, 3)})
       AND value_object IN (SELECT value FROM json_each(?2))`)
-    .bind(scope, JSON.stringify(objects), ...keys.map(binary))
+    .bind(scope, JSON.stringify(objects), ...keys)
     .run();
 }
 

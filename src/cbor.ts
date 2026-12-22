@@ -2,8 +2,10 @@ import { badRequest, tooLarge } from './errors.ts';
 import { FETCH_KEYS, type Limits } from './limits.ts';
 
 export interface FetchRequest {
-  // The keys the server reads: the first distinct ones the request names, in its order.
-  keys: Uint8Array[];
+  // The keys the server reads: the first distinct ones the request names, in its order. The map
+  // holds a key's bytes under their lowercase hex. A fetch makes that text once, here, and names
+  // the key by it from then on.
+  keys: Map<string, Uint8Array>;
 }
 
 // The field names this version knows are short. A field with a longer name is one this version
@@ -12,10 +14,14 @@ const NAME_LIMIT = 256;
 // The nesting depth of a field this version doesn't know.
 const DEPTH_LIMIT = 16;
 
+// Each byte as two lowercase hex digits. A fetch converts up to 64 keys of 1 KiB, and a lookup
+// costs less CPU than formatting each byte.
+const HEX = Array.from({ length: 256 }, (_, byte) => byte.toString(16).padStart(2, '0'));
+
 // Bytes as text, to compare keys and to use them as map keys.
-export function hex(bytes: Uint8Array): string {
+function hex(bytes: Uint8Array): string {
   let text = '';
-  for (const byte of bytes) text += byte.toString(16).padStart(2, '0');
+  for (let i = 0; i < bytes.length; i++) text += HEX[bytes[i]!];
   return text;
 }
 
@@ -86,19 +92,15 @@ class Decoder {
     }
     return text(this.string(3, limit));
   }
-  // The byte strings of an array: the first `count` distinct ones, in order. The rest are checked
-  // and dropped. An item of another type is invalid.
-  byteStrings(limit: number, count: number): Uint8Array[] {
+  // The byte strings of an array by their hex: the first `count` distinct ones, in order. The rest
+  // are checked and dropped. An item of another type is invalid.
+  byteStrings(limit: number, count: number): Map<string, Uint8Array> {
     const length = this.head(4);
-    const values: Uint8Array[] = [];
-    const seen = new Set<string>();
+    const values = new Map<string, Uint8Array>();
     for (let i = 0; length === null ? !this.break() : i < length; i++) {
       const bytes = this.string(2, limit);
-      if (values.length === count) continue;
-      const id = hex(bytes);
-      if (seen.has(id)) continue;
-      seen.add(id);
-      values.push(bytes);
+      // A repeated one keeps its first place in the map.
+      if (values.size < count) values.set(hex(bytes), bytes);
     }
     return values;
   }
@@ -176,13 +178,13 @@ function decodeMap(data: Uint8Array, read: (name: string, decoder: Decoder) => b
 }
 
 export function decodeFetch(data: Uint8Array, limits: Limits): FetchRequest {
-  let keys: Uint8Array[] | undefined;
+  let keys: FetchRequest['keys'] | undefined;
   decodeMap(data, (name, decoder) => {
     if (name !== 'keys') return false;
     keys = decoder.byteStrings(limits.key, FETCH_KEYS);
     return true;
   });
-  if (!keys?.length) badRequest();
+  if (!keys?.size) badRequest();
   return { keys };
 }
 

@@ -19,8 +19,14 @@ import { Deadline, readBody } from '../src/streams.ts';
 
 const bytes = (value: string) => new TextEncoder().encode(value);
 const hex = (value: string) => new Uint8Array(Buffer.from(value, 'hex'));
+const inHex = (value: Uint8Array) => Buffer.from(value).toString('hex');
 // The text item `keys`, the name of a fetch's one field.
 const KEYS = '646b657973';
+// What the server reads of a fetch's body: each key in hex with its bytes, in order.
+const decoded = (body: Uint8Array, limits: Limits = defaults) => [
+  ...decodeFetch(body, limits).keys,
+];
+const named = (...keys: Uint8Array[]) => keys.map((key) => [inHex(key), key]);
 
 test('CBOR fixtures preserve opaque, empty, indefinite, and noncanonical bytes', () => {
   // One fetch, `{ keys: [h'', h'00ff'] }`, in three encodings.
@@ -29,11 +35,7 @@ test('CBOR fixtures preserve opaque, empty, indefinite, and noncanonical bytes',
     ['indefinite map and array, chunked byte strings', `bf${KEYS}9f5f40ff5f410041ffffffff`],
     ['noncanonical lengths', `b8017804${KEYS.slice(2)}980258005a0000000200ff`],
   ] as const)
-    assert.deepEqual(
-      decodeFetch(hex(fixture), defaults),
-      { keys: [new Uint8Array(), Uint8Array.of(0, 255)] },
-      name,
-    );
+    assert.deepEqual(decoded(hex(fixture)), named(new Uint8Array(), Uint8Array.of(0, 255)), name);
   // Bytes that read as CBOR themselves stay bytes.
   const value = Uint8Array.of(0, 255, 159, 255);
   assert.deepEqual(decode(encodeEnvelope({ key: value, blob: null, name: 'sha256-00' })), {
@@ -53,18 +55,18 @@ test('a fetch names keys, a key named twice counts once, and fields of a later v
   const a = Uint8Array.of(0, 255),
     b = new Uint8Array(),
     c = bytes('c');
-  assert.deepEqual(decodeFetch(encode({ keys: [a] }), defaults), { keys: [a] });
-  assert.deepEqual(decodeFetch(encode({ keys: [c, a, b] }), defaults), { keys: [c, a, b] });
+  assert.deepEqual(decoded(encode({ keys: [a] })), named(a));
+  assert.deepEqual(decoded(encode({ keys: [c, a, b] })), named(c, a, b));
   // A key keeps the place of its first mention.
-  assert.deepEqual(decodeFetch(encode({ keys: [c, a, c, b, a, c] }), defaults), {
-    keys: [c, a, b],
-  });
+  assert.deepEqual(decoded(encode({ keys: [c, a, c, b, a, c] })), named(c, a, b));
   const largest = new Uint8Array(defaults.key).fill(165);
-  assert.deepEqual(decodeFetch(encode({ keys: [largest, a] }), defaults), { keys: [largest, a] });
+  const every = Uint8Array.from({ length: 256 }, (_, i) => i);
+  assert.deepEqual(decoded(encode({ keys: [largest, a, every] })), named(largest, a, every));
   // An indefinite array of chunked strings, one of them in two chunks and one in none.
-  assert.deepEqual(decodeFetch(hex(`a1${KEYS}9f5f41004101ff5fff4163ff`), defaults), {
-    keys: [Uint8Array.of(0, 1), b, c],
-  });
+  assert.deepEqual(
+    decoded(hex(`a1${KEYS}9f5f41004101ff5fff4163ff`)),
+    named(Uint8Array.of(0, 1), b, c),
+  );
   // Unknown fields of every type, before and after the known one. A version 1 client's fields are
   // unknown too.
   const later = {
@@ -75,11 +77,9 @@ test('a fetch names keys, a key named twice counts once, and fields of a later v
     key: c,
     secondary_key: new Uint8Array(),
   };
-  assert.deepEqual(decodeFetch(encode(later), defaults), { keys: [a] });
+  assert.deepEqual(decoded(encode(later)), named(a));
   // A name longer than any this version knows is another unknown field.
-  assert.deepEqual(decodeFetch(encode({ ['n'.repeat(300)]: 1, keys: [a] }), defaults), {
-    keys: [a],
-  });
+  assert.deepEqual(decoded(encode({ ['n'.repeat(300)]: 1, keys: [a] })), named(a));
   // A tagged value, a 64-bit float, a one-byte simple value, and indefinite strings and containers.
   for (const unknown of [
     'c11a514b67b0',
@@ -88,26 +88,20 @@ test('a fetch names keys, a key named twice counts once, and fields of a later v
     '5f4100ff',
     '9fbf6161f4ffff',
   ])
-    assert.deepEqual(
-      decodeFetch(hex(`a2617a${unknown}${KEYS}8140`), defaults),
-      { keys: [new Uint8Array()] },
-      unknown,
-    );
+    assert.deepEqual(decoded(hex(`a2617a${unknown}${KEYS}8140`)), named(new Uint8Array()), unknown);
 });
 
 test('a fetch keeps its first 64 distinct keys in order, and still checks the ones after them', () => {
   assert.equal(FETCH_KEYS, 64);
   const keys = Array.from({ length: 70 }, (_, i) => bytes(`key-${i}`));
-  assert.deepEqual(decodeFetch(encode({ keys }), defaults).keys, keys.slice(0, 64));
+  const first = named(...keys.slice(0, 64));
+  assert.deepEqual(decoded(encode({ keys })), first);
   // A key named again takes no place among the 64.
   assert.deepEqual(
-    decodeFetch(encode({ keys: [keys[0], keys[1], keys[0], ...keys, keys[69]] }), defaults).keys,
-    keys.slice(0, 64),
+    decoded(encode({ keys: [keys[0], keys[1], keys[0], ...keys, keys[69]] })),
+    first,
   );
-  assert.deepEqual(
-    decodeFetch(encode({ keys: keys.slice(0, 64) }), defaults).keys,
-    keys.slice(0, 64),
-  );
+  assert.deepEqual(decoded(encode({ keys: keys.slice(0, 64) })), first);
   // The server reads none of the keys past the 64th, but an invalid one still fails the request.
   assert.throws(() => decodeFetch(encode({ keys: [...keys, 'text'] }), defaults), { status: 400 });
   assert.throws(
@@ -117,7 +111,7 @@ test('a fetch keeps its first 64 distinct keys in order, and still checks the on
   // A request with 64 keys of the largest size fits the fetch limit.
   const full = Array.from({ length: 64 }, (_, i) => new Uint8Array(defaults.key).fill(i));
   assert.ok(encode({ keys: full }).length <= defaults.fetch);
-  assert.deepEqual(decodeFetch(encode({ keys: full }), defaults).keys, full);
+  assert.deepEqual(decoded(encode({ keys: full })), named(...full));
 });
 
 // A key as a client spells it in the key header: base64url without padding.
@@ -517,9 +511,10 @@ test('CBOR rejects duplicate, missing, wrong-type, nested, oversized, and traili
   });
   // The chunks of a key count together, and a key takes a bounded number of them.
   const lowered = { ...defaults, key: 4 };
-  assert.deepEqual(decodeFetch(hex(`a1${KEYS}815f420102420304ff`), lowered), {
-    keys: [Uint8Array.of(1, 2, 3, 4)],
-  });
+  assert.deepEqual(
+    decoded(hex(`a1${KEYS}815f420102420304ff`), lowered),
+    named(Uint8Array.of(1, 2, 3, 4)),
+  );
   assert.throws(() => decodeFetch(hex(`a1${KEYS}815f43010203420405ff`), lowered), {
     status: 413,
   });
@@ -647,9 +642,9 @@ test('the fetch limit must hold a key of the key limit and its framing, and no o
   assert.deepEqual(lowered({ value: 512, blob: 256 }), { ...defaults, value: 512, blob: 256 });
 });
 
-// A row of `selectEntries`: an entry of `key` with a value of `size` bytes.
-const row = (key: Uint8Array, seq: number, size: number, entriesPerKey = 8): Entry => ({
-  key: Buffer.from(key).toString('hex'),
+// A row of `selectEntries`: an entry of `key`, in hex, with a value of `size` bytes.
+const row = (key: string, seq: number, size: number, entriesPerKey = 8): Entry => ({
+  key,
   seq,
   value_object: `v2_/test/${seq}/value`,
   value_size: size,
@@ -660,15 +655,15 @@ const row = (key: Uint8Array, seq: number, size: number, entriesPerKey = 8): Ent
 // The keys of an answer, each with the `seq` of its entries.
 const summary = (results: ReturnType<typeof answered>) =>
   results.map((result) => [
-    Buffer.from(result.key).toString(),
+    Buffer.from(result.key, 'hex').toString(),
     result.entries.map((entry) => entry.seq),
   ]);
 
 test('a fetch answers its keys in the order of the request, with no item for a key without entries', () => {
-  const a = bytes('a'),
-    b = bytes('b'),
-    c = bytes('c'),
-    empty = new Uint8Array();
+  const a = inHex(bytes('a')),
+    b = inHex(bytes('b')),
+    c = inHex(bytes('c')),
+    empty = '';
   // The rows come sorted by key, newest first within a key.
   const rows = [
     row(empty, 9, 1),
@@ -687,7 +682,7 @@ test('a fetch answers its keys in the order of the request, with no item for a k
     ['a', [2, 1]],
     ['c', [5, 4, 3]],
   ]);
-  // An item carries the key as the request wrote it, and the entry's row.
+  // An item carries the key and the entry's row.
   const [item] = answered([c], rows, 100);
   assert.equal(item!.key, c);
   assert.equal(item!.entries[0], rows[3]);
@@ -696,9 +691,9 @@ test('a fetch answers its keys in the order of the request, with no item for a k
 });
 
 test('a fetch stops before a key that takes the answer past its byte budget, and always answers the first', () => {
-  const a = bytes('a'),
-    b = bytes('b'),
-    c = bytes('c');
+  const a = inHex(bytes('a')),
+    b = inHex(bytes('b')),
+    c = inHex(bytes('c'));
   const rows = [row(a, 1, 3), row(b, 3, 2), row(b, 2, 2), row(c, 4, 1)];
   const all = [
     ['a', [1]],
@@ -714,7 +709,7 @@ test('a fetch stops before a key that takes the answer past its byte budget, and
   // The first key that holds entries is answered whatever its size.
   assert.deepEqual(summary(answered([a, b, c], rows, 1)), all.slice(0, 1));
   assert.deepEqual(summary(answered([b, c, a], rows, 0)), all.slice(1, 2));
-  assert.deepEqual(summary(answered([bytes('none'), b, c], rows, 1)), all.slice(1, 2));
+  assert.deepEqual(summary(answered([inHex(bytes('none')), b, c], rows, 1)), all.slice(1, 2));
   // The order of the request decides which keys the budget cuts.
   assert.deepEqual(summary(answered([c, a, b], rows, 4)), [
     ['c', [4]],
@@ -724,7 +719,7 @@ test('a fetch stops before a key that takes the answer past its byte budget, and
 
 test('a fetch stops before a key that takes the answer past 128 entries', () => {
   assert.equal(FETCH_ENTRIES, 128);
-  const keys = Array.from({ length: 10 }, (_, i) => bytes(`k${i}`));
+  const keys = Array.from({ length: 10 }, (_, i) => inHex(bytes(`k${i}`)));
   // Empty values, so only the entries count.
   const full = (perKey: number) =>
     keys.flatMap((key) => Array.from({ length: perKey }, (_, i) => row(key, perKey - i, 0, 16)));
@@ -741,8 +736,8 @@ test('a fetch stops before a key that takes the answer past 128 entries', () => 
 });
 
 test('a fetch answers the newest entries of a key up to the lowered entries_per_key', () => {
-  const a = bytes('a'),
-    b = bytes('b');
+  const a = inHex(bytes('a')),
+    b = inHex(bytes('b'));
   // The namespace lowered `entries_per_key` to 2 while the key held 5.
   const rows = [5, 4, 3, 2, 1].map((seq) => row(a, seq, 10, 2));
   assert.deepEqual(summary(answered([a], rows, 100)), [['a', [5, 4]]]);

@@ -1,4 +1,4 @@
-import { cborString, decodeFetch, header, hex } from './cbor.ts';
+import { cborString, decodeFetch, header } from './cbor.ts';
 import { dropEntries, recordUse, selectEntries, type Entry } from './database.ts';
 import { badRequest, HttpError, unavailable } from './errors.ts';
 import { FETCH_ENTRIES, type Limits } from './limits.ts';
@@ -10,11 +10,12 @@ import { contentLength, Deadline, readBody } from './streams.ts';
 // and stops before a key whose entries would take the answer past its budget, in bytes of values
 // or in entries. A key it leaves out gets no item, like a key that holds no entry. The first key
 // with entries is always answered, so a fetch whose keys hold entries never comes back empty.
+// A key is in lowercase hex, as in `Entry`.
 export function answered(
-  keys: Uint8Array[],
+  keys: string[],
   rows: Entry[],
   byteBudget: number,
-): { key: Uint8Array; entries: Entry[] }[] {
+): { key: string; entries: Entry[] }[] {
   const byKey = new Map<string, Entry[]>();
   for (const row of rows) {
     const entries = byKey.get(row.key) ?? [];
@@ -22,11 +23,11 @@ export function answered(
     if (entries.length < row.entries_per_key) entries.push(row);
     byKey.set(row.key, entries);
   }
-  const results: { key: Uint8Array; entries: Entry[] }[] = [];
+  const results: { key: string; entries: Entry[] }[] = [];
   let bytes = 0;
   let count = 0;
   for (const key of keys) {
-    const entries = byKey.get(hex(key));
+    const entries = byKey.get(key);
     if (!entries) continue;
     const size = entries.reduce((sum, entry) => sum + entry.value_size, 0);
     if (count && (bytes + size > byteBudget || count + entries.length > FETCH_ENTRIES)) break;
@@ -56,7 +57,8 @@ export async function fetchEntries(
   contentLength(request, limits.fetch);
   const body = await readBody(request.body, limits.fetch, deadline);
   stats.request_bytes = body.length;
-  const { keys } = decodeFetch(body, limits);
+  const { keys: bytes } = decodeFetch(body, limits);
+  const keys = [...bytes.keys()];
   await admit(keys.length);
   // One row more than an answer holds: the statement stops at the key that the answer would stop
   // before, and that key's rows show `answered` that it doesn't fit.
@@ -115,7 +117,7 @@ export async function fetchEntries(
   }
 
   // A fetch that returns an entry is a use of it. The write comes after the response, and only for
-  // the entries whose recorded use is a day old.
+  // the entries whose recorded use is `USE_AFTER` old.
   const stale = results.filter((result) => result.entries.some((entry) => entry.stale));
   if (stale.length)
     ctx.waitUntil(
@@ -150,7 +152,7 @@ export async function fetchEntries(
     header(4, results.length),
   ];
   for (const result of results) {
-    parts.push(header(5, 2), ...cborString('key'), ...cborString(result.key));
+    parts.push(header(5, 2), ...cborString('key'), ...cborString(bytes.get(result.key)!));
     parts.push(...cborString('entries'), header(4, result.entries.length));
     for (const entry of result.entries) {
       parts.push(header(5, 2), ...cborString('value'), header(2, entry.value_size));
@@ -176,7 +178,7 @@ export async function fetchEntries(
 
 // Write `parts` in order. A stream is piped, so the runtime copies an object's bytes from R2 to the
 // response and no chunk of a value passes through JS: a value read and written chunk by chunk
-// cost 3 to 4 ms of CPU per MiB in local workerd. The bytes between two streams are one write.
+// cost 6 to 7 ms of CPU per MiB in local workerd. The bytes between two streams are one write.
 // If the client cancels the response, the writable errors: the pipe in progress cancels its
 // stream, and the streams not reached yet are cancelled here.
 export async function pump(

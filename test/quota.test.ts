@@ -3,6 +3,7 @@ import { test } from 'vite-plus/test';
 import { bytes, harness, recount } from './helpers.ts';
 import {
   cleanup,
+  dropEntries,
   getScope,
   publish,
   recordUse,
@@ -10,7 +11,7 @@ import {
   selectEntries,
   unreserved,
 } from '../src/database.ts';
-import { Observations } from '../src/observations.ts';
+import { measured, Observations } from '../src/observations.ts';
 
 // D1 bills the rows a statement reads and writes, and its Free plan allows 5 million rows read and
 // 100,000 rows written a day. These tests fill a namespace and hold each operation to a number of
@@ -39,6 +40,9 @@ async function fill(h: Harness, count = ENTRIES, blobs = false): Promise<void> {
     .run();
   await recount(h.db);
 }
+
+// A key as a fetch names it to D1: its bytes in hex.
+const inHex = (key: string) => Buffer.from(key).toString('hex');
 
 async function count(h: Harness, table: string): Promise<number> {
   return (await h.db.prepare(`SELECT count(*) AS n FROM ${table}`).first<{ n: number }>())!.n;
@@ -104,6 +108,17 @@ function within(stats: Observations, read: number, written: number, what: string
   assert.ok(stats.d1_rows_read <= read, `${cost}, over ${read} read`);
   assert.ok(stats.d1_rows_written <= written, `${cost}, over ${written} written`);
 }
+
+// `db` for a statement that returns nothing: `stats` counts the rows it reads and writes.
+const metered = (db: D1Database, stats: Observations) =>
+  ({
+    prepare: (sql: string) => ({
+      bind: (...values: unknown[]) => {
+        const statement = db.prepare(sql).bind(...values);
+        return { run: () => measured(statement.run(), stats) };
+      },
+    }),
+  }) as unknown as D1Database;
 
 test('a store reads and writes a fixed number of rows in a namespace of thousands of entries', async () => {
   const h = await harness();
@@ -430,7 +445,7 @@ test('a fetch reads rows for the entries it returns, and recording their use wri
   try {
     await fill(h);
     const keys = Array.from({ length: 64 }, (_, i) =>
-      bytes(`key-${String(i + 1).padStart(6, '0')}`),
+      inHex(`key-${String(i + 1).padStart(6, '0')}`),
     );
     const stats = new Observations();
     const { entries, read } = await selectEntries(h.db, 'test', keys, 129, stats);
@@ -444,16 +459,28 @@ test('a fetch reads rows for the entries it returns, and recording their use wri
     assert.equal((await selectEntries(h.db, 'test', keys.slice(0, 1), 129, one)).entries.length, 1);
     within(one, 4, 0, 'a fetch of one key');
     await h.db.prepare(`UPDATE entries SET used_at = unixepoch() - 4 * 86400`).run();
+    const use = new Observations();
     await recordUse(
-      h.db,
+      metered(h.db, use),
       'test',
       keys,
       entries.map((entry) => `${entry.key}:${entry.seq}`),
     );
+    within(use, 64 * 7, 64 * 2, 'recording the use of 64 entries');
     const fresh = await h.db
       .prepare(`SELECT count(*) AS n FROM entries WHERE used_at > unixepoch() - 60`)
       .first<{ n: number }>();
     assert.equal(fresh!.n, 64);
+    // A fetch that finds no value object for its entries drops them.
+    const drop = new Observations();
+    await dropEntries(
+      metered(h.db, drop),
+      'test',
+      keys,
+      entries.map((entry) => entry.value_object),
+    );
+    within(drop, 64 * 7, 64 * 3, 'dropping 64 entries');
+    assert.equal(await count(h, 'entries'), ENTRIES - 64);
   } finally {
     await h.close();
   }
@@ -474,17 +501,11 @@ test("a fetch reads its keys in the request's order, stops after its limit of ro
     await recount(h.db);
     // The request names the keys in another order than the index holds them.
     const keys = Array.from({ length: 64 }, (_, i) =>
-      bytes(`key-${String(64 - i).padStart(6, '0')}`),
+      inHex(`key-${String(64 - i).padStart(6, '0')}`),
     );
     // The entries of the first `count` keys of the request, a key's newest first.
     const named = (count: number) =>
-      Array.from({ length: count }, (_, i) =>
-        Array.from(
-          { length: 8 },
-          (_, j) =>
-            `${Buffer.from(`key-${String(64 - i).padStart(6, '0')}`).toString('hex')}:${8 - j}`,
-        ),
-      ).flat();
+      keys.slice(0, count).flatMap((key) => Array.from({ length: 8 }, (_, j) => `${key}:${8 - j}`));
 
     // Under a limit that doesn't bind, the statement reads one row for each entry its keys hold.
     const whole = new Observations();

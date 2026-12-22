@@ -858,6 +858,86 @@ test('a fetch answers each key that holds entries once, in the order the request
   }
 });
 
+test('a fetch finds, renews and drops entries by the bytes of their keys', async () => {
+  const h = await harness();
+  try {
+    // Keys that a conversion to text could lose or take for one another: NUL bytes and how many,
+    // the hex of another key, two cases of one word, bytes that aren't UTF-8, every byte there is,
+    // and the longest key.
+    const keys = [
+      Uint8Array.of(0),
+      Uint8Array.of(0, 0),
+      bytes('00'),
+      Uint8Array.of(0xab),
+      bytes('ab'),
+      bytes('AB'),
+      Uint8Array.of(0xc3, 0x28),
+      Uint8Array.from({ length: 256 }, (_, i) => i),
+      Uint8Array.from({ length: 256 }, (_, i) => 255 - i),
+      new Uint8Array(defaults.key).fill(255),
+    ];
+    // Keys next to those, which hold nothing.
+    const near = [
+      new Uint8Array(),
+      Uint8Array.of(0, 0, 0),
+      bytes('0'),
+      Uint8Array.of(0xba),
+      bytes('Ab'),
+      new Uint8Array(defaults.key - 1).fill(255),
+    ];
+    const value = (i: number) => bytes(`value ${i}`);
+    for (const [i, key] of keys.entries()) await ok(h.store(key, value(i)));
+    const answered = (...which: number[]) => ({
+      results: which.map((i) => ({ key: keys[i]!, entries: [{ value: value(i), blob: null }] })),
+    });
+    // The keys of the entries that `where` holds for, in hex.
+    const stored = async (where = '1') =>
+      (
+        await rows<{ key: string }>(
+          h,
+          `SELECT lower(hex(key)) AS key FROM entries WHERE ${where} ORDER BY key`,
+        )
+      ).map((row) => row.key);
+    const inHex = (...which: number[]) =>
+      which.map((i) => Buffer.from(keys[i]!).toString('hex')).sort();
+
+    // One key a request, and all of them at once after the keys that hold nothing.
+    for (const [i, key] of keys.entries())
+      assert.deepEqual(await decodeResponse(await h.fetch(key)), answered(i));
+    for (const key of near) assert.equal(await statusOf(h.fetch(key)), 404);
+    assert.equal(await statusOf(h.fetch(near)), 404);
+    const backwards = [...keys.keys()].reverse();
+    const mixed = [...near, ...backwards.map((i) => keys[i]!)];
+    assert.deepEqual(await decodeResponse(await h.fetch(mixed)), answered(...backwards));
+
+    // The use is recorded for the entries that the fetch returned, and for no key like them.
+    await h.db.prepare(`UPDATE entries SET used_at = unixepoch() - ${4 * DAY}`).run();
+    const recent = `used_at > unixepoch() - ${HOUR}`;
+    assert.deepEqual(
+      await decodeResponse(await h.fetch([keys[0]!, keys[3]!, keys[7]!, keys[9]!])),
+      answered(0, 3, 7, 9),
+    );
+    await eventually(async () => (await stored(recent)).length > 0, 'the use of the entries');
+    assert.deepEqual(await stored(recent), inHex(0, 3, 7, 9));
+
+    // R2 lost the values of two keys. The fetch leaves both out, and their rows alone go.
+    for (const i of [1, 6]) {
+      const [lost] = await rows<{ value_object: string }>(
+        h,
+        `SELECT value_object FROM entries WHERE hex(key) = upper('${inHex(i)[0]}')`,
+      );
+      await h.bucket.delete(lost!.value_object);
+    }
+    const rest = [0, 2, 3, 4, 5, 7, 8, 9];
+    assert.deepEqual(await decodeResponse(await h.fetch(keys)), answered(...rest));
+    await eventually(async () => (await count(h, 'entries')) < keys.length, 'the removal');
+    assert.deepEqual(await stored(), inHex(...rest));
+    await audit(h);
+  } finally {
+    await h.close();
+  }
+});
+
 test('a fetch without keys or with a key that is not a byte string is 400, and a key over 1024 bytes is 413', async () => {
   const h = await harness();
   try {
@@ -2240,7 +2320,7 @@ test('a late record of a use revives no entry that expired, was purged or was di
     await used(h, 'A', 4 * DAY, 'other');
     const other = await usedAt(h, 'A', 'other');
     // What a fetch does after its response: `41` is the key in hex, then the entry's `seq`.
-    const record = (...entries: string[]) => recordUse(h.db, 'test', [bytes('A')], entries);
+    const record = (...entries: string[]) => recordUse(h.db, 'test', ['41'], entries);
     const unchanged = async (...entries: string[]) => {
       const before = await usedAt(h, 'A');
       await record(...entries);
@@ -3207,10 +3287,6 @@ test('by default a store has no upload, whatever the length of its value: one th
       entry_count: 4,
     });
     assert.equal(await count(h, 'garbage'), 0);
-    // A value one byte longer than the value limit is refused, so no value is long enough to
-    // reserve.
-    assert.equal(await statusOf(h.store(bytes('over'), new Uint8Array(defaults.value + 1))), 413);
-    assert.equal(await count(h, 'uploads'), 0);
     await audit(h);
   } finally {
     await h.close();

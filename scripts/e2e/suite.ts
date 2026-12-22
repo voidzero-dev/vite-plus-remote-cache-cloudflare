@@ -501,6 +501,17 @@ export async function runSuite(options: Options): Promise<Report> {
     assert.deepEqual(await body(await call('e2e', `blob/${fixture.blobName}`, 200)), fixture.blob);
     assert.deepEqual(await admin.sql(row), before);
     assert.deepEqual(await admin.sql(accounting), [{ bytes_delta: 0, entries_delta: 0 }]);
+    // Half a retention later a fetch does record one, after its response, so the check waits for it.
+    const entry = `scope_id = 'e2e' AND key = ${sqlBytes(fixture.key)}`;
+    await admin.sql(`UPDATE entries SET used_at = unixepoch() -
+      (SELECT retention_seconds / 2 FROM scopes WHERE scope_id = 'e2e') WHERE ${entry}`);
+    await envelope(await lookup([fixture.key]));
+    const recorded = `SELECT used_at FROM entries WHERE ${entry} AND used_at > unixepoch() - 60`;
+    const until = Date.now() + 30000;
+    while (!(await admin.sql(recorded)).length) {
+      assert.ok(Date.now() < until, 'The server did not record the use');
+      await delay(options.pollMs ?? 1000);
+    }
   });
   const listed = await check(
     'a fetch answers several keys in their order, newest entry first',
