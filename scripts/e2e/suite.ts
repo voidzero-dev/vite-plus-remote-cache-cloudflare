@@ -39,9 +39,10 @@ export interface Options {
   readLimit?: number;
   cronTimeoutMs?: number;
   pollMs?: number;
-  // How long the deployment has to answer every request before the checks start. A Worker that
-  // was just created needs it: for its first half minute or so, an edge server now and then
-  // answers in its place. Unset, the first answer from the deployment starts the checks.
+  // How long the deployment has to answer every request before the checks start. Unset, its first
+  // answer starts them. For about half a minute after a deployment, an edge server now and then
+  // gives another answer: its own in place of a Worker that was just created, or the previous
+  // deployment's on shared staging.
   settleMs?: number;
   // How long a write that states a length over a limit waits for its answer before it sends the
   // rest of its body: 5 seconds unless given.
@@ -747,9 +748,9 @@ export async function runSuite(options: Options): Promise<Report> {
       assert.deepEqual(await body(await call('e2e', `blob/${blobName(blob)}`, 200)), blob);
     });
 
-  // Where the edge states the length, the server takes these writes. The check therefore needs a
-  // token that may store: a push's, or a pull request's while the namespace takes those.
-  if (options.writes || options.pullRequest !== undefined)
+  // These two checks need a token that may store: a push's, or a pull request's while the namespace
+  // takes those. Where the edge states a missing length, the server takes the writes of the first.
+  if (options.writes || options.pullRequest !== undefined) {
     await check(
       'a store or an upload without Content-Length gets 411, unless the edge states its length',
       async () => {
@@ -758,10 +759,9 @@ export async function runSuite(options: Options): Promise<Report> {
         const value = bytes('unsized');
         const blob = bytes(`unsized-blob:${prefix}`);
         const before = new Set(await uploads());
-        // A streamed body states no length, and workerd passes the request on as it is. Cloudflare's
-        // edge is reported to buffer such a body and to add the header before the Worker runs, which
-        // its documentation doesn't say. There the Worker sees a write that states its length and
-        // takes it.
+        // A streamed body states no length, and workerd passes the request on as it is. On
+        // Cloudflare this store and this upload, bodies of 7 and 49 bytes, reached the Worker with a
+        // length and got `200` in every run so far. Nobody has tried longer bodies.
         const stored = await store(key, value, undefined, { stream: true, status: [411, 200] });
         if (stored.status === 411) {
           assert.equal(await text(stored), 'Length required');
@@ -791,6 +791,122 @@ export async function runSuite(options: Options): Promise<Report> {
         assert.ok((await uploads()).every((id) => before.has(id)));
       },
     );
+    await check(
+      'an upload whose client leaves in the middle of its body ends its lease and leaves no bytes',
+      async () => {
+        const key = bytes(`${prefix}-left`);
+        const blob = new Uint8Array(4 * MiB);
+        blob.set(bytes(`left-blob:${prefix}`));
+        const name = blobName(blob);
+        const before = new Set(await uploads());
+        const row = async () =>
+          (
+            await admin.sql(
+              `SELECT upload_id, blob_object, lease_until <= unixepoch() AS ended FROM uploads
+              WHERE scope_id = 'e2e' AND blob = ?`,
+              [name],
+            )
+          )[0];
+
+        // The request states the blob's length and sends its bytes a part at a time. The last byte
+        // never goes, so the upload is on its way until its client leaves.
+        // - The request doesn't go through `call`: it has no answer to check, and a stream can't be
+        //   sent twice.
+        // - The edge can hold back the start of a body, so more of it follows until the upload's
+        //   row shows that the Worker runs.
+        // - Cloudflare's tail can report the invocation as `canceled`. The CPU report counts that
+        //   outcome, and it fails no run.
+        const client = new AbortController();
+        let arriving!: ReadableStreamDefaultController<Uint8Array>;
+        const stream = new ReadableStream<Uint8Array>({
+          start: (controller) => {
+            arriving = controller;
+          },
+        });
+        let sent = 0;
+        const send = (length: number) => {
+          const part = blob.subarray(sent, Math.min(sent + length, blob.length - 1));
+          if (part.length) arriving.enqueue(part);
+          sent += part.length;
+        };
+        let end: { answer: Response } | { error: unknown } | undefined;
+        const request = options
+          .request(`${origin}/projects/e2e/blob/${name}`, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/octet-stream',
+              'Content-Length': String(blob.length),
+              Authorization: `Bearer ${await storeToken()}`,
+              'VP-Remote-Cache-Protocol': '2',
+            },
+            body: stream,
+            duplex: 'half',
+            redirect: 'error',
+            signal: client.signal,
+          } as RequestInit)
+          .then(
+            (answer) => void (end = { answer }),
+            (error: unknown) => void (end = { error }),
+          );
+        // An upload that ended before its client left proves nothing.
+        const onItsWay = async () => {
+          if (end && 'error' in end) throw end.error;
+          if (end)
+            assert.fail(
+              `HTTP status ${end.answer.status} before the client left (${await answerer(end.answer)})`,
+            );
+        };
+        let reserved: Awaited<ReturnType<typeof row>>;
+        try {
+          send(MiB);
+          const until = Date.now() + 30000;
+          while (!(reserved = await row())) {
+            assert.ok(
+              Date.now() < until,
+              `The upload has no row after ${sent} of its ${blob.length} bytes`,
+            );
+            await delay(options.pollMs ?? 250);
+            await onItsWay();
+            send(MiB / 4);
+          }
+          await onItsWay();
+          assert.equal(reserved['ended'], 0);
+        } finally {
+          client.abort();
+        }
+        await request;
+        assert.ok(end && 'error' in end, 'The upload got an answer as its client left');
+
+        // The Worker has 30 seconds to end the lease: Cloudflare stops the work given to
+        // `waitUntil` that long after a client left. The request's signal ends the upload at once.
+        // An upload that hears nothing of its client goes on for the two minutes of a write. One
+        // that the runtime drops keeps its lease of 15 minutes, and its slot in the isolate for
+        // good.
+        const until = Date.now() + 30000;
+        while ((await row())?.['ended'] !== 1) {
+          assert.ok(Date.now() < until, 'The lease still ran 30 seconds after the client left');
+          await delay(options.pollMs ?? 250);
+        }
+
+        // R2 kept nothing of the body, so the name is a miss for a store and for a download.
+        assert.equal(await admin.exists(String(reserved['blob_object'])), false);
+        await body(await store(key, bytes('rejected'), undefined, { blobName: name, status: 404 }));
+        await body(await lookup([key], 404));
+        await body(await call('e2e', `blob/${name}`, 404));
+        // The next upload of the blob is a normal one.
+        assert.deepEqual(await envelope(await store(key, bytes('stored'), blob)), {});
+        assert.deepEqual(entries(await envelope(await lookup([key]))), [
+          { value: bytes('stored'), blob: name },
+        ]);
+        assert.equal(digest(await body(await call('e2e', `blob/${name}`, 200))), digest(blob));
+        // The row of the upload whose client left stays, and Cron removes it after the grace period.
+        assert.deepEqual(
+          (await uploads()).filter((id) => !before.has(id)),
+          [reserved['upload_id']],
+        );
+      },
+    );
+  }
 
   if (options.writes) {
     await check('real GitHub OIDC permits opaque and empty HTTP stores', async () => {
@@ -1034,8 +1150,8 @@ export async function runSuite(options: Options): Promise<Report> {
         // - The first holds more bytes than the upload below reserves.
         // - The second holds 16 bytes, a few more than the value of the store below. A
         //   publication that counted what uploads reserve would need more room than that, and
-        //   would go on to the entries used since: the older upload that an earlier check left
-        //   for Cron still reserves its bytes.
+        //   would go on to the entries used since: the uploads that earlier checks left for Cron
+        //   still reserve their bytes.
         const idle = await Promise.all(
           [8192, 16].map((size, i) =>
             seed(admin, 'e2e', `${prefix}-idle-${i}`, new Uint8Array(size)),

@@ -80,36 +80,31 @@ export async function recount(db: {
 
 // A Worker in front of the cache, for a client that leaves. Closing a socket to local workerd
 // cancels no request, and a caller that aborts its request over a service binding does.
-// - A request with `X-Client` goes on with a body that is a byte short of the length it states, so
-//   it stays in the cache until its client leaves. A `GET` has no body.
-// - `PUT /leave` makes every such client leave, and each that arrives later leaves at once.
-// - Other requests pass through.
-const front = `let left = false;
+// - `X-Client` names the client of a request. The request goes on without the header, and its
+//   client gets the cache's answer.
+// - `PUT /leave/{name}` makes that client leave: the caller aborts its request to the cache, and
+//   answers with an `X-Left` header. `PUT /leave/` makes every client leave, and each that arrives
+//   later leaves at once.
+// - A request without the header passes through.
+const front = `const left = new Set();
 export default {
   async fetch(request, env) {
-    if (new URL(request.url).pathname === '/leave') {
-      left = true;
+    const leaving = /^\\/leave\\/(.*)$/.exec(new URL(request.url).pathname);
+    if (leaving) {
+      left.add(leaving[1]);
       return new Response('left');
     }
     const headers = new Headers(request.headers);
-    if (!headers.has('X-Client')) return env.CACHE.fetch(request);
+    const name = headers.get('X-Client');
+    if (name === null) return env.CACHE.fetch(request);
     headers.delete('X-Client');
     const client = new AbortController();
-    const init = { method: request.method, headers, signal: client.signal };
-    if (request.method !== 'GET') {
-      const sent = new Uint8Array(await request.arrayBuffer());
-      const { readable, writable } = new FixedLengthStream(sent.length + 1);
-      const writer = writable.getWriter();
-      writer.write(sent).catch(() => {});
-      writer.closed.catch(() => {});
-      init.body = readable;
-    }
-    const timer = setInterval(() => left && client.abort(), 10);
+    const timer = setInterval(() => (left.has('') || left.has(name)) && client.abort(), 10);
     try {
-      const response = await env.CACHE.fetch(request.url, init);
-      return new Response('answered ' + response.status);
-    } catch {
-      return new Response('left');
+      return await env.CACHE.fetch(new Request(request, { headers, signal: client.signal }));
+    } catch (error) {
+      if (!client.signal.aborted) throw error;
+      return new Response('left', { headers: { 'X-Left': '1' } });
     } finally {
       clearInterval(timer);
     }
@@ -435,7 +430,8 @@ export async function harness(
       });
     }
     // Send a request of a client that will leave: `left` once it did, and the status of the answer
-    // if one came before.
+    // if one came before. The body is a byte short of the length it states, so the request stays in
+    // the cache until its client leaves. A `GET` has no body.
     async function client(
       method: string,
       path: string,
@@ -444,15 +440,28 @@ export async function harness(
     ): Promise<string> {
       const response = await mf.dispatchFetch(`${endpoint}/${path}`, {
         method,
-        headers: { ...protocol, ...headers, 'X-Client': '1' },
-        ...(method === 'GET' ? {} : { body }),
+        headers: {
+          ...protocol,
+          ...headers,
+          'X-Client': 'client',
+          ...(method === 'GET' ? {} : { 'Content-Length': String(body.length + 1) }),
+        },
+        ...(method === 'GET'
+          ? {}
+          : {
+              body: new ReadableStream<Uint8Array>({
+                start: (controller) => controller.enqueue(body),
+              }),
+              duplex: 'half' as const,
+            }),
       });
-      return response.text();
+      await response.arrayBuffer();
+      return response.headers.has('X-Left') ? 'left' : `answered ${response.status}`;
     }
-    // Make the clients of these requests leave.
-    async function leave(): Promise<void> {
+    // Make the client that `X-Client` names leave, or the clients of all these requests.
+    async function leave(name = ''): Promise<void> {
       await (
-        await mf.dispatchFetch('https://cache.example.com/leave', { method: 'PUT' })
+        await mf.dispatchFetch(`https://cache.example.com/leave/${name}`, { method: 'PUT' })
       ).arrayBuffer();
     }
     // Run the Cron handler once.

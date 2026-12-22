@@ -1,10 +1,11 @@
 import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
 import { test } from 'vite-plus/test';
 import { harness } from './helpers.ts';
 import { failureDetail, runSuite, type Report } from '../scripts/e2e/suite.ts';
 import { retireTestData, seedManual, type Admin } from '../scripts/e2e/fixtures.ts';
 import { githubTokens, settingsFrom } from '../scripts/ci.ts';
-import { defaults } from '../src/limits.ts';
+import { defaults, MiB } from '../src/limits.ts';
 
 // The event of a run decides what its token may do. A manual run's is refused, a pull request's
 // stores while the namespace takes pull request uploads, and a push's stores.
@@ -12,15 +13,15 @@ import { defaults } from '../src/limits.ts';
 // and the maximum payloads: nothing else uses those resources.
 const modes = [
   { mode: 'manual smoke', event: 'workflow_dispatch', full: false, checks: 11, runs: 2 },
-  { mode: 'pull request smoke', event: 'pull_request', full: false, checks: 13, runs: 2 },
-  { mode: 'push smoke', event: 'push', full: false, checks: 19, runs: 2 },
-  { mode: 'push full', event: 'push', full: true, cron: true, checks: 20, runs: 1 },
+  { mode: 'pull request smoke', event: 'pull_request', full: false, checks: 14, runs: 2 },
+  { mode: 'push smoke', event: 'push', full: false, checks: 20, runs: 2 },
+  { mode: 'push full', event: 'push', full: true, cron: true, checks: 21, runs: 1 },
   {
     mode: 'pull request on a deployment of its own',
     event: 'pull_request',
     stores: true,
     full: true,
-    checks: 21,
+    checks: 22,
     runs: 1,
   },
 ];
@@ -59,7 +60,9 @@ function administrator(h: Harness): { admin: Admin; written: () => number } {
   return { admin, written: () => written };
 }
 
-// The suite's requests, sent to the harness.
+// The suite's requests, sent to the harness. Each one names a client of its own. When the suite
+// aborts a request, its client leaves: aborting the request to local workerd would cancel nothing.
+// That takes a harness with `clients`.
 function requests(h: Harness): (url: string, init?: RequestInit) => Promise<Response> {
   return async (url, init) => {
     // A body of bytes crosses Miniflare's fetch implementation whole, with its length stated.
@@ -72,15 +75,21 @@ function requests(h: Harness): (url: string, init?: RequestInit) => Promise<Resp
         : init?.body instanceof ReadableStream
           ? { body: request.body, duplex: 'half' as const }
           : { body: await request.arrayBuffer() };
-    const response = await h.mf.dispatchFetch(url, {
-      method: request.method,
-      headers: Object.fromEntries(request.headers),
-      ...body,
-    });
-    return new Response(await response.arrayBuffer(), {
-      status: response.status,
-      headers: response.headers,
-    });
+    const client = randomUUID();
+    const leave = () => void h.leave(client);
+    init?.signal?.addEventListener('abort', leave, { once: true });
+    try {
+      const response = await h.mf.dispatchFetch(url, {
+        method: request.method,
+        headers: { ...Object.fromEntries(request.headers), 'X-Client': client },
+        ...body,
+      });
+      const answer = await response.arrayBuffer();
+      init?.signal?.throwIfAborted();
+      return new Response(answer, { status: response.status, headers: response.headers });
+    } finally {
+      init?.signal?.removeEventListener('abort', leave);
+    }
   };
 }
 
@@ -104,6 +113,7 @@ for (const { mode, event, full, checks, runs, cron = false, stores = false } of 
       deploymentId: 'suite-local',
       namespaces: ['test', 'other', 'e2e', 'manual', 'limited'],
       readLimit,
+      clients: true,
     });
     try {
       await staging(h);
@@ -148,8 +158,8 @@ for (const { mode, event, full, checks, runs, cron = false, stores = false } of 
           report.results.some((result) => result.name.startsWith('an uploaded blob')),
           writes,
         );
-        // No write that the server refused left an upload behind, and a store took every blob
-        // that waited: no lease runs.
+        // No write that the server refused left an upload behind, a store took every blob that
+        // waited, and the upload whose client left ended: no lease runs.
         assert.deepEqual(
           await admin.sql('SELECT count(*) AS live FROM uploads WHERE lease_until > unixepoch()'),
           [{ live: 0 }],
@@ -175,11 +185,13 @@ for (const { mode, event, full, checks, runs, cron = false, stores = false } of 
         await retireTestData(admin);
         assert.equal(written(), retired);
       }
-      // A run that stores leaves one upload: the older of two uploads of one name, whose lease
-      // ended when a store took the newer one.
+      // A run that stores leaves the upload whose client left. One whose own token stores also
+      // leaves the older of two uploads of one name, whose lease ended when a store took the newer
+      // one.
+      const left = runs * (writes ? 2 : pullRequest ? 1 : 0);
       assert.deepEqual(
         await admin.sql('SELECT count(*) AS left, count(blob) AS named FROM uploads'),
-        [{ left: writes ? runs : 0, named: writes ? runs : 0 }],
+        [{ left, named: left }],
       );
       // Cron removes what the runs retired: each run takes a batch of entries with their value
       // objects, and the blobs' objects and the uploads once their grace periods end. The
@@ -204,13 +216,16 @@ test('the suite passes behind an edge that reads a streamed body whole before th
   const h = await harness({
     deploymentId: 'suite-local',
     namespaces: ['test', 'other', 'e2e', 'manual', 'limited'],
+    clients: true,
   });
   try {
     await staging(h);
     const { admin } = administrator(h);
     await seedManual(admin, 'suite-local');
     const send = requests(h);
-    // The streamed bodies: the length each stated, the bytes the edge read, and the answer.
+    // How much the edge held back of the upload whose client leaves, and the other streamed bodies:
+    // the length each stated, the bytes the edge read, and the answer.
+    let held = 0;
     const streamed: { stated: number | null; read: number; status: number }[] = [];
     const report = await runSuite({
       origin: 'https://cache.example.com',
@@ -225,6 +240,21 @@ test('the suite passes behind an edge that reads a streamed body whole before th
       token: (aud) => h.token({ aud, event_name: 'push' }),
       async request(url, init) {
         if (!(init?.body instanceof ReadableStream)) return send(url, init);
+        const length = Number(new Headers(init.headers).get('Content-Length'));
+        // The body of the upload whose client leaves never ends, so an edge that read it whole
+        // would never run the Worker. This edge holds 2 MiB of it back, twice what the suite sends
+        // first, and passes the rest on as it comes.
+        if (length > 0 && length <= defaults.blob && url.includes('/blob/')) {
+          const reader = init.body.getReader();
+          const parts: Uint8Array[] = [];
+          for (; held < 2 * MiB; held += parts.at(-1)!.length)
+            parts.push((await reader.read()).value as Uint8Array);
+          const body = new ReadableStream<Uint8Array>({
+            start: (controller) => parts.forEach((part) => controller.enqueue(part)),
+            pull: async (controller) => controller.enqueue((await reader.read()).value),
+          });
+          return send(url, { ...init, body });
+        }
         const whole = new Uint8Array(await new Response(init.body).arrayBuffer());
         const headers = new Headers(init.headers);
         const stated = headers.get('Content-Length');
@@ -252,8 +282,9 @@ test('the suite passes behind an edge that reads a streamed body whole before th
         return response;
       },
     });
-    assert.equal(report.results.length, 18);
+    assert.equal(report.results.length, 19);
     assert.ok(report.results.every((result) => result.status === 'passed'));
+    assert.ok(held >= 2 * MiB && held < 4 * MiB, `${held} bytes held back`);
     // The Worker took the store and the upload that stated no length, and refused the value and
     // the blob over their limits once the edge had every byte of them.
     assert.deepEqual(
@@ -280,6 +311,7 @@ test("the suite sends a request again when Cloudflare's edge answers 404 in the 
   const h = await harness({
     deploymentId: 'suite-local',
     namespaces: ['test', 'other', 'e2e', 'manual', 'limited'],
+    clients: true,
   });
   try {
     await staging(h);
@@ -315,7 +347,7 @@ test("the suite sends a request again when Cloudflare's edge answers 404 in the 
       replaced++;
       return edge(404);
     });
-    assert.equal(report.results.length, 18);
+    assert.equal(report.results.length, 19);
     assert.ok(report.results.every((result) => result.status === 'passed'));
     assert.ok(replaced > 30, `${replaced} requests replaced`);
     assert.equal(report.resent, replaced);
@@ -546,6 +578,75 @@ test('a failed check tells the job log the status it got, who answered and where
     // Another error tells nothing.
     assert.equal(failureDetail(new Error('Use deploy staging', { cause: new Error(secret) })), '');
     assert.equal(failureDetail('text'), '');
+  } finally {
+    await h.close();
+  }
+});
+
+test('an upload that ends before its client leaves fails its check, and the job log gets no token and no address', async () => {
+  const h = await harness({
+    deploymentId: 'suite-local',
+    namespaces: ['test', 'other', 'e2e', 'manual', 'limited'],
+  });
+  try {
+    await staging(h);
+    const { admin } = administrator(h);
+    await seedManual(admin, 'suite-local');
+    const send = requests(h);
+    // The suite against a deployment that ends this upload itself, with the request's `init`.
+    const failure = async (end: (url: string, init: RequestInit) => Promise<Response>) => {
+      try {
+        await runSuite({
+          origin: 'https://cache.example.com',
+          deployment: 'suite-local',
+          admin,
+          writes: false,
+          pullRequest: 'feature/cache',
+          full: false,
+          cron: false,
+          pollMs: 1,
+          answerMs: 20,
+          token: (aud) =>
+            h.token({
+              aud,
+              event_name: 'pull_request',
+              ref: 'refs/pull/718/merge',
+              head_ref: 'feature/cache',
+              base_ref: 'main',
+            }),
+          request: (url, init) =>
+            init?.body instanceof ReadableStream && new Headers(init.headers).has('Content-Length')
+              ? end(url, init)
+              : send(url, init),
+        });
+      } catch (error) {
+        assert.match(
+          (error as Error).message,
+          /^Cloudflare e2e failed: an upload whose client leaves/,
+        );
+        return failureDetail(error);
+      }
+      return assert.fail('The suite passed');
+    };
+    // An answer, and a request that fails. Both carry what the request sent.
+    const said = (url: string, init: RequestInit) => `${url} ${JSON.stringify(init.headers)}`;
+    const answered = await failure(
+      async (url, init) =>
+        new Response(said(url, init), {
+          status: 503,
+          headers: { 'VP-Remote-Cache-Protocol': '2' },
+        }),
+    );
+    assert.match(
+      answered,
+      /^HTTP status 503 before the client left \(the Worker's answer\) at suite\.ts:\d+( < suite\.ts:\d+)*$/,
+    );
+    const failed = await failure(async (url, init) => {
+      throw new TypeError(said(url, init), {
+        cause: Object.assign(new Error(said(url, init)), { code: 'EPIPE' }),
+      });
+    });
+    assert.match(failed, /^TypeError EPIPE( at suite\.ts:\d+( < suite\.ts:\d+)*)?$/);
   } finally {
     await h.close();
   }
