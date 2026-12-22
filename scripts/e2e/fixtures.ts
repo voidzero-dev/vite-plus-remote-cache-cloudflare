@@ -22,7 +22,6 @@ export function blobName(value: Uint8Array): string {
 }
 
 export interface Fixture {
-  scope: string;
   key: Uint8Array;
   value: Uint8Array;
   blob: Uint8Array | undefined;
@@ -33,7 +32,7 @@ export interface Fixture {
 
 // Add an entry to the key `label`, as a store does: no test endpoint or signing-key bypass exists.
 // The objects are written before the rows that name them, so a fetch never finds an entry whose
-// value is missing. The schema's triggers charge the namespace.
+// value is missing.
 export async function seed(
   admin: Admin,
   scope: string,
@@ -73,7 +72,7 @@ export async function seed(
       ?2, ?3, ?4, unixepoch()`,
     [scope, valueObject, value.length, name],
   );
-  return { scope, key, value, blob, blobName: name, valueObject, blobObject };
+  return { key, value, blob, blobName: name, valueObject, blobObject };
 }
 
 // An entry whose recorded use is a retention and a half old is gone for a fetch. Cron
