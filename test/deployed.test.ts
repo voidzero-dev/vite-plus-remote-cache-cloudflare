@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { randomUUID } from 'node:crypto';
+import { setTimeout as delay } from 'node:timers/promises';
 import { test } from 'vite-plus/test';
 import { harness } from './helpers.ts';
 import { failureDetail, runSuite, type Report } from '../scripts/e2e/suite.ts';
@@ -212,100 +213,142 @@ for (const { mode, event, full, checks, runs, cron = false, stores = false } of 
     }
   });
 
-test('the suite passes behind an edge that reads a streamed body whole before the Worker runs, and states its length', async () => {
-  const h = await harness({
-    deploymentId: 'suite-local',
-    namespaces: ['test', 'other', 'e2e', 'manual', 'limited'],
-    clients: true,
-  });
-  try {
-    await staging(h);
-    const { admin } = administrator(h);
-    await seedManual(admin, 'suite-local');
-    const send = requests(h);
-    // How much the edge held back of the upload whose client leaves, and the other streamed bodies:
-    // the length each stated, the bytes the edge read, and the answer.
-    let held = 0;
-    const streamed: { stated: number | null; read: number; status: number }[] = [];
-    const report = await runSuite({
-      origin: 'https://cache.example.com',
-      deployment: 'suite-local',
-      admin,
-      writes: true,
-      full: false,
-      cron: false,
-      pollMs: 1,
-      // No answer comes while the edge reads, so the suite sends the rest of a body after this.
-      answerMs: 20,
-      token: (aud) => h.token({ aud, event_name: 'push' }),
-      async request(url, init) {
-        if (!(init?.body instanceof ReadableStream)) return send(url, init);
-        const length = Number(new Headers(init.headers).get('Content-Length'));
-        // The body of the upload whose client leaves never ends, so an edge that read it whole
-        // would never run the Worker. This edge holds 2 MiB of it back, twice what the suite sends
-        // first, and passes the rest on as it comes.
-        if (length > 0 && length <= defaults.blob && url.includes('/blob/')) {
-          const reader = init.body.getReader();
-          const parts: Uint8Array[] = [];
-          for (; held < 2 * MiB; held += parts.at(-1)!.length)
-            parts.push((await reader.read()).value as Uint8Array);
-          const body = new ReadableStream<Uint8Array>({
-            start: (controller) => parts.forEach((part) => controller.enqueue(part)),
-            pull: async (controller) => controller.enqueue((await reader.read()).value),
-          });
-          return send(url, { ...init, body });
-        }
-        const whole = new Uint8Array(await new Response(init.body).arrayBuffer());
-        const headers = new Headers(init.headers);
-        const stated = headers.get('Content-Length');
-        // A body without a length gets the length the edge counted. A body that states one over
-        // a limit keeps it. The Worker refuses that body by its length and reads none of it, and
-        // workerd closes the connection on a client that still writes: the edge here passes on
-        // the first byte alone.
-        const response = await send(
-          url,
-          stated === null
-            ? { ...init, headers, body: whole }
-            : {
-                ...init,
-                headers,
-                body: new ReadableStream<Uint8Array>({
-                  start: (controller) => controller.enqueue(whole.subarray(0, 1)),
-                }),
-              },
-        );
-        streamed.push({
-          stated: stated === null ? null : Number(stated),
-          read: whole.length,
-          status: response.status,
-        });
-        return response;
-      },
+// How much of a long body the edge reads before the Worker runs. Cloudflare's held all but the last
+// byte of a 4 MiB upload, started no Worker for 15 seconds, and reset the connection.
+for (const holds of [2 * MiB, defaults.blob])
+  test(`the suite passes behind an edge that reads a streamed body whole before the Worker runs, and states its length: ${holds / MiB} MiB of an upload`, async () => {
+    const h = await harness({
+      deploymentId: 'suite-local',
+      namespaces: ['test', 'other', 'e2e', 'manual', 'limited'],
+      clients: true,
     });
-    assert.equal(report.results.length, 19);
-    assert.ok(report.results.every((result) => result.status === 'passed'));
-    assert.ok(held >= 2 * MiB && held < 4 * MiB, `${held} bytes held back`);
-    // The Worker took the store and the upload that stated no length, and refused the value and
-    // the blob over their limits once the edge had every byte of them.
-    assert.deepEqual(
-      streamed.map(({ stated, status }) => [stated, status]),
-      [
-        [null, 200],
-        [null, 200],
-        [defaults.value + 1, 413],
-        [defaults.blob + 1, 413],
-      ],
-    );
-    assert.ok(streamed.every(({ stated, read }) => stated === null || read === stated));
-    // A store took the blob whose upload stated no length: no upload still waits.
-    assert.deepEqual(
-      await admin.sql('SELECT count(*) AS live FROM uploads WHERE lease_until > unixepoch()'),
-      [{ live: 0 }],
-    );
-  } finally {
-    await h.close();
-  }
-});
+    try {
+      await staging(h);
+      const { admin } = administrator(h);
+      await seedManual(admin, 'suite-local');
+      const send = requests(h);
+      // How much the edge held back of the upload whose client leaves, and the other streamed bodies:
+      // the length each stated, the bytes the edge read, and the answer.
+      let held = 0;
+      // How many uploads the edge read to their last byte.
+      let wholes = 0;
+      const streamed: { stated: number | null; read: number; status: number }[] = [];
+      const report = await runSuite({
+        origin: 'https://cache.example.com',
+        deployment: 'suite-local',
+        admin,
+        writes: true,
+        full: false,
+        cron: false,
+        pollMs: 1,
+        // No answer comes while the edge reads, so the suite sends the rest of a body after this.
+        answerMs: 20,
+        token: (aud) => h.token({ aud, event_name: 'push' }),
+        async request(url, init) {
+          if (!(init?.body instanceof ReadableStream)) return send(url, init);
+          const length = Number(new Headers(init.headers).get('Content-Length'));
+          // The upload whose client leaves. The edge reads `holds` bytes of it, and then passes them
+          // on with the rest as it comes. It resets the connection of a body that stalls.
+          if (length > 0 && length <= defaults.blob && url.includes('/blob/')) {
+            const reader = init.body.getReader();
+            const parts: Uint8Array[] = [];
+            const read = async () => {
+              const stalled = new AbortController();
+              try {
+                const part = await Promise.race([
+                  reader.read(),
+                  delay(2000, undefined, { signal: stalled.signal }).then(() => {
+                    throw new TypeError('fetch failed', {
+                      cause: Object.assign(new Error(), { code: 'ERR_HTTP2_STREAM_ERROR' }),
+                    });
+                  }),
+                ]);
+                return part.value;
+              } finally {
+                stalled.abort();
+              }
+            };
+            held = 0;
+            while (held < holds) {
+              const part = (await read())!;
+              parts.push(part);
+              held += part.length;
+            }
+            // R2 takes a while to store a long body: its last part arrives half a second later.
+            const last = held === length ? parts.pop() : undefined;
+            const body = new ReadableStream<Uint8Array>({
+              start: (controller) => parts.forEach((part) => controller.enqueue(part)),
+              async pull(controller) {
+                if (!last) return controller.enqueue((await reader.read()).value);
+                await delay(500);
+                controller.enqueue(last);
+                controller.close();
+              },
+            });
+            // The first of these is stored before the Worker hears that its client left.
+            if (last && ++wholes === 1) {
+              await send(url, { ...init, body, signal: null });
+              init.signal!.throwIfAborted();
+            }
+            return send(url, { ...init, body });
+          }
+          const whole = new Uint8Array(await new Response(init.body).arrayBuffer());
+          const headers = new Headers(init.headers);
+          const stated = headers.get('Content-Length');
+          // A body without a length gets the length the edge counted. A body that states one over
+          // a limit keeps it. The Worker refuses that body by its length and reads none of it, and
+          // workerd closes the connection on a client that still writes: the edge here passes on
+          // the first byte alone.
+          const response = await send(
+            url,
+            stated === null
+              ? { ...init, headers, body: whole }
+              : {
+                  ...init,
+                  headers,
+                  body: new ReadableStream<Uint8Array>({
+                    start: (controller) => controller.enqueue(whole.subarray(0, 1)),
+                  }),
+                },
+          );
+          streamed.push({
+            stated: stated === null ? null : Number(stated),
+            read: whole.length,
+            status: response.status,
+          });
+          return response;
+        },
+      });
+      assert.equal(report.results.length, 19);
+      assert.ok(report.results.every((result) => result.status === 'passed'));
+      assert.ok(held >= holds && held < holds + 4 * MiB, `${held} bytes held back`);
+      // The report says how much of the upload was sent when the Worker had its row.
+      assert.equal(report.left!.length, defaults.blob);
+      assert.ok(report.left!.sent >= holds, `${report.left!.sent} bytes sent`);
+      assert.equal(report.left!.sent === defaults.blob, holds === defaults.blob);
+      // The Worker took the store and the upload that stated no length, and refused the value and
+      // the blob over their limits once the edge had every byte of them.
+      assert.deepEqual(
+        streamed.map(({ stated, status }) => [stated, status]),
+        [
+          [null, 200],
+          [null, 200],
+          [defaults.value + 1, 413],
+          [defaults.blob + 1, 413],
+        ],
+      );
+      assert.ok(streamed.every(({ stated, read }) => stated === null || read === stated));
+      // A store took the blob whose upload stated no length. The upload that was stored before the
+      // Worker heard of its client still waits for a store, and another took its place in the check.
+      assert.equal(wholes, holds === defaults.blob ? 2 : 0);
+      assert.deepEqual(
+        await admin.sql('SELECT count(*) AS live FROM uploads WHERE lease_until > unixepoch()'),
+        [{ live: wholes ? 1 : 0 }],
+      );
+    } finally {
+      await h.close();
+    }
+  });
 
 test("the suite sends a request again when Cloudflare's edge answers 404 in the Worker's place, and no other answer of the edge's", async () => {
   const h = await harness({
@@ -646,7 +689,10 @@ test('an upload that ends before its client leaves fails its check, and the job 
         cause: Object.assign(new Error(said(url, init)), { code: 'EPIPE' }),
       });
     });
-    assert.match(failed, /^TypeError EPIPE( at suite\.ts:\d+( < suite\.ts:\d+)*)?$/);
+    assert.match(
+      failed,
+      /^TypeError after \d+ of 67108864 bytes EPIPE( at suite\.ts:\d+( < suite\.ts:\d+)*)?$/,
+    );
   } finally {
     await h.close();
   }

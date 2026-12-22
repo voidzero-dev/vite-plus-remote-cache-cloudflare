@@ -21,6 +21,9 @@ export interface Report {
   results: Result[];
   // How many requests went again because Cloudflare's edge answered `404` in the Worker's place.
   resent: number;
+  // The upload whose client left: the bytes sent when the Worker had its row, of the length that
+  // the upload stated. The two are equal when the edge read the body whole first.
+  left?: { sent: number; length: number };
 }
 export interface Options {
   origin: string;
@@ -44,8 +47,8 @@ export interface Options {
   // gives another answer: its own in place of a Worker that was just created, or the previous
   // deployment's on shared staging.
   settleMs?: number;
-  // How long a write that states a length over a limit waits for its answer before it sends the
-  // rest of its body: 5 seconds unless given.
+  // How long a write whose body is incomplete waits for the Worker before it sends the rest: 5
+  // seconds unless given. An edge can read the body whole before the Worker runs.
   answerMs?: number;
   record?: (report: Report) => Promise<void>;
 }
@@ -792,118 +795,175 @@ export async function runSuite(options: Options): Promise<Report> {
       },
     );
     await check(
-      'an upload whose client leaves in the middle of its body ends its lease and leaves no bytes',
+      'an upload whose client leaves before its answer ends its lease and leaves no bytes to take',
       async () => {
-        const key = bytes(`${prefix}-left`);
-        const blob = new Uint8Array(4 * MiB);
-        blob.set(bytes(`left-blob:${prefix}`));
-        const name = blobName(blob);
-        const before = new Set(await uploads());
-        const row = async () =>
-          (
-            await admin.sql(
-              `SELECT upload_id, blob_object, lease_until <= unixepoch() AS ended FROM uploads
-              WHERE scope_id = 'e2e' AND blob = ?`,
-              [name],
-            )
-          )[0];
-
-        // The request states the blob's length and sends its bytes a part at a time. The last byte
-        // never goes, so the upload is on its way until its client leaves.
-        // - The request doesn't go through `call`: it has no answer to check, and a stream can't be
-        //   sent twice.
-        // - The edge can hold back the start of a body, so more of it follows until the upload's
-        //   row shows that the Worker runs.
+        // The upload states the longest length, and sends zeros a part at a time until its row
+        // shows that the Worker runs. Its client leaves then.
+        // - Cloudflare's edge held 4 MiB less one byte of an upload and started no Worker. It reset
+        //   the connection 15 seconds after the last byte that came. So the body is long, and no
+        //   pause in it is.
+        // - The last byte waits, so that an edge that passes a part of the body on has a client
+        //   that leaves in the middle. Behind an edge that reads the body whole, the last byte
+        //   goes too, and the client leaves while the Worker writes to R2.
+        // - The Worker compares no bytes with a name, so the upload goes under the name of a short
+        //   blob, which the last part of this check stores.
+        // - The requests don't go through `call`: they have no answer to check, and a stream can't
+        //   be sent twice.
         // - Cloudflare's tail can report the invocation as `canceled`. The CPU report counts that
         //   outcome, and it fails no run.
-        const client = new AbortController();
-        let arriving!: ReadableStreamDefaultController<Uint8Array>;
-        const stream = new ReadableStream<Uint8Array>({
-          start: (controller) => {
-            arriving = controller;
-          },
-        });
-        let sent = 0;
-        const send = (length: number) => {
-          const part = blob.subarray(sent, Math.min(sent + length, blob.length - 1));
-          if (part.length) arriving.enqueue(part);
-          sent += part.length;
-        };
-        let end: { answer: Response } | { error: unknown } | undefined;
-        const request = options
-          .request(`${origin}/projects/e2e/blob/${name}`, {
-            method: 'PUT',
-            headers: {
-              'Content-Type': 'application/octet-stream',
-              'Content-Length': String(blob.length),
-              Authorization: `Bearer ${await storeToken()}`,
-              'VP-Remote-Cache-Protocol': '2',
+        const length = defaults.blob;
+        const zeros = new Uint8Array(2 * MiB);
+        const leave = async (name: string) => {
+          const row = async () =>
+            (
+              await admin.sql(
+                `SELECT upload_id, blob_object, lease_until <= unixepoch() AS ended FROM uploads
+                WHERE scope_id = 'e2e' AND blob = ?`,
+                [name],
+              )
+            )[0];
+          const client = new AbortController();
+          let arriving!: ReadableStreamDefaultController<Uint8Array>;
+          const stream = new ReadableStream<Uint8Array>({
+            start: (controller) => {
+              arriving = controller;
             },
-            body: stream,
-            duplex: 'half',
-            redirect: 'error',
-            signal: client.signal,
-          } as RequestInit)
-          .then(
-            (answer) => void (end = { answer }),
-            (error: unknown) => void (end = { error }),
-          );
-        // An upload that ended before its client left proves nothing.
-        const onItsWay = async () => {
-          if (end && 'error' in end) throw end.error;
-          if (end)
-            assert.fail(
-              `HTTP status ${end.answer.status} before the client left (${await answerer(end.answer)})`,
+          });
+          let sent = 0;
+          const send = (size: number) => {
+            arriving.enqueue(zeros.subarray(0, size));
+            sent += size;
+            if (sent === length) arriving.close();
+          };
+          let end: { answer: Response } | { error: unknown } | undefined;
+          const request = options
+            .request(`${origin}/projects/e2e/blob/${name}`, {
+              method: 'PUT',
+              headers: {
+                'Content-Type': 'application/octet-stream',
+                'Content-Length': String(length),
+                Authorization: `Bearer ${await storeToken()}`,
+                'VP-Remote-Cache-Protocol': '2',
+              },
+              body: stream,
+              duplex: 'half',
+              redirect: 'error',
+              signal: client.signal,
+            } as RequestInit)
+            .then(
+              (answer) => void (end = { answer }),
+              (error: unknown) => void (end = { error }),
             );
-        };
-        let reserved: Awaited<ReturnType<typeof row>>;
-        try {
-          send(MiB);
-          const until = Date.now() + 30000;
-          while (!(reserved = await row())) {
-            assert.ok(
-              Date.now() < until,
-              `The upload has no row after ${sent} of its ${blob.length} bytes`,
-            );
-            await delay(options.pollMs ?? 250);
-            await onItsWay();
-            send(MiB / 4);
+          // An upload that ended before its client left proves nothing. One that failed says how
+          // far it got: a count is safe in a public log.
+          const onItsWay = async () => {
+            if (end && 'error' in end) {
+              const { error } = end;
+              const failure = new Error('The upload failed before its client left', {
+                cause: error instanceof Error ? (error.cause ?? error) : undefined,
+              });
+              failure.name = `${error instanceof Error ? error.name : 'Error'} after ${sent} of ${length} bytes`;
+              throw failure;
+            }
+            // Another upload takes the place of one that was stored, and of one that Cloudflare's
+            // edge answered with a `404` of its own.
+            const status = end?.answer.status;
+            if (
+              end &&
+              status !== 200 &&
+              (status !== 404 || end.answer.headers.has('VP-Remote-Cache-Protocol'))
+            )
+              assert.fail(
+                `HTTP status ${end.answer.status} before the client left (${await answerer(end.answer)})`,
+              );
+            return end === undefined;
+          };
+          let reserved: Awaited<ReturnType<typeof row>>;
+          try {
+            const until = Date.now() + 90000;
+            let waited: number | undefined;
+            while (!(reserved = await row())) {
+              if (!(await onItsWay())) return null;
+              assert.ok(
+                Date.now() < until,
+                `The upload has no row after ${sent} of its ${length} bytes`,
+              );
+              if (sent < length - 1) {
+                send(Math.min(zeros.length, length - 1 - sent));
+                await delay(options.pollMs ?? 250);
+              } else if (sent < length) {
+                waited ??= Date.now();
+                if (Date.now() - waited < (options.answerMs ?? 5000))
+                  await delay(options.pollMs ?? 250);
+                else send(1);
+              }
+            }
+            if (!(await onItsWay())) return null;
+            assert.equal(reserved['ended'], 0);
+          } finally {
+            client.abort();
           }
-          await onItsWay();
-          assert.equal(reserved['ended'], 0);
-        } finally {
-          client.abort();
-        }
-        await request;
-        assert.ok(end && 'error' in end, 'The upload got an answer as its client left');
+          await request;
+          if (!end || 'answer' in end) return null;
+          // The Worker has 30 seconds to end the lease: Cloudflare stops the work given to
+          // `waitUntil` that long after a client left. The request's signal ends the upload at
+          // once. An upload that hears nothing of its client keeps its lease of 15 minutes, once
+          // its bytes are in R2 or the runtime drops it. A dropped one also keeps its slot in the
+          // isolate for good.
+          const until = Date.now() + 30000;
+          const object = String(reserved['blob_object']);
+          let stored: number | undefined;
+          while ((await row())?.['ended'] !== 1) {
+            assert.ok(Date.now() < until, 'The lease still ran 30 seconds after the client left');
+            // The Worker can store a body that arrived whole before it hears that the client left.
+            // R2 holds the object then, and the lease runs on for the store that names the blob.
+            if (sent === length && (stored !== undefined || (await admin.exists(object)))) {
+              stored ??= Date.now();
+              if (Date.now() - stored >= (options.answerMs ?? 5000)) return null;
+            }
+            await delay(options.pollMs ?? 250);
+          }
+          report.left = { sent, length };
+          // R2 keeps nothing of a body that never ended. It can keep one that arrived whole, until
+          // Cron removes the upload.
+          if (sent < length) assert.equal(await admin.exists(object), false);
+          return reserved['upload_id'];
+        };
 
-        // The Worker has 30 seconds to end the lease: Cloudflare stops the work given to
-        // `waitUntil` that long after a client left. The request's signal ends the upload at once.
-        // An upload that hears nothing of its client goes on for the two minutes of a write. One
-        // that the runtime drops keeps its lease of 15 minutes, and its slot in the isolate for
-        // good.
-        const until = Date.now() + 30000;
-        while ((await row())?.['ended'] !== 1) {
-          assert.ok(Date.now() < until, 'The lease still ran 30 seconds after the client left');
-          await delay(options.pollMs ?? 250);
+        // An upload that was stored before its client left proves nothing, so another one follows.
+        for (let attempt = 1; ; attempt++) {
+          const key = bytes(`${prefix}-left-${attempt}`);
+          const blob = bytes(`left-blob:${prefix}:${attempt}`);
+          const name = blobName(blob);
+          const before = new Set(await uploads());
+          const left = await leave(name);
+          if (left === null) {
+            assert.ok(
+              attempt < 3,
+              'Three uploads ended before their clients left, or kept their leases',
+            );
+            continue;
+          }
+          // No bytes wait under the name: it is a miss for a store and for a download.
+          await body(
+            await store(key, bytes('rejected'), undefined, { blobName: name, status: 404 }),
+          );
+          await body(await lookup([key], 404));
+          await body(await call('e2e', `blob/${name}`, 404));
+          // The next upload of the blob is a normal one.
+          assert.deepEqual(await envelope(await store(key, bytes('stored'), blob)), {});
+          assert.deepEqual(entries(await envelope(await lookup([key]))), [
+            { value: bytes('stored'), blob: name },
+          ]);
+          assert.deepEqual(await body(await call('e2e', `blob/${name}`, 200)), blob);
+          // The row of the upload whose client left stays, and Cron removes it after the grace
+          // period.
+          assert.deepEqual(
+            (await uploads()).filter((id) => !before.has(id)),
+            [left],
+          );
+          break;
         }
-
-        // R2 kept nothing of the body, so the name is a miss for a store and for a download.
-        assert.equal(await admin.exists(String(reserved['blob_object'])), false);
-        await body(await store(key, bytes('rejected'), undefined, { blobName: name, status: 404 }));
-        await body(await lookup([key], 404));
-        await body(await call('e2e', `blob/${name}`, 404));
-        // The next upload of the blob is a normal one.
-        assert.deepEqual(await envelope(await store(key, bytes('stored'), blob)), {});
-        assert.deepEqual(entries(await envelope(await lookup([key]))), [
-          { value: bytes('stored'), blob: name },
-        ]);
-        assert.equal(digest(await body(await call('e2e', `blob/${name}`, 200))), digest(blob));
-        // The row of the upload whose client left stays, and Cron removes it after the grace period.
-        assert.deepEqual(
-          (await uploads()).filter((id) => !before.has(id)),
-          [reserved['upload_id']],
-        );
       },
     );
   }

@@ -386,6 +386,10 @@ async function verify(settings: Settings): Promise<void> {
         lines.push(
           `Cloudflare's edge answered 404 in the Worker's place ${report.resent} times. Those requests went again.`,
         );
+      if (report?.left)
+        lines.push(
+          `The Worker had the row of an upload of ${report.left.length} bytes once ${report.left.sent} of them were sent. Its client left then.`,
+        );
       for (const line of lines) console.log(line);
       if (process.env['GITHUB_STEP_SUMMARY'] && report)
         await appendFile(
