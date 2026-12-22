@@ -452,10 +452,18 @@ export async function runOperator(
     // `upgrade` would deploy without this namespace, which is registered below: repeat the setup.
     await requireMigrations(io, config, 'Run the command again');
     // Repeated setup only creates a missing policy; it never re-enables a withdrawn scope.
+    const policy = [
+      ['pull-requests', 'pull_requests', toggle(values['pull-requests']) ?? 0],
+      ['retention-days', 'retention_seconds', positive(values['retention-days'], 7) * 86400],
+      ['byte-limit', 'byte_limit', positive(values['byte-limit'], 8000000000)],
+      ['entry-limit', 'entry_limit', positive(values['entry-limit'], 20000)],
+      ['entries-per-key', 'entries_per_key', entriesPerKey(values['entries-per-key']) ?? 8],
+    ] as const;
+    const columns = policy.map(([, column]) => column).join(', ');
     await query(
       io,
       config,
-      `INSERT INTO scopes (scope_id, endpoint, repository, repository_id, repository_owner_id, pull_requests, retention_seconds, byte_limit, entry_limit, entries_per_key)
+      `INSERT INTO scopes (scope_id, endpoint, repository, repository_id, repository_owner_id, ${columns})
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(scope_id) DO NOTHING`,
       [
         namespace,
@@ -463,11 +471,7 @@ export async function runOperator(
         repo.name,
         repo.id,
         repo.owner,
-        toggle(values['pull-requests']) ?? 0,
-        positive(values['retention-days'], 7) * 86400,
-        positive(values['byte-limit'], 8000000000),
-        positive(values['entry-limit'], 20000),
-        entriesPerKey(values['entries-per-key']) ?? 8,
+        ...policy.map(([, , value]) => value),
       ],
     );
     await query(
@@ -476,12 +480,20 @@ export async function runOperator(
       `UPDATE deployment SET byte_limit = coalesce(?, byte_limit), entry_limit = coalesce(?, entry_limit)`,
       [optionalPositive(values['byte-limit']), optionalPositive(values['entry-limit'])],
     );
-    const scopes = await query(io, config, 'SELECT scope_id, endpoint FROM scopes');
+    const scopes = await query(io, config, `SELECT scope_id, endpoint, ${columns} FROM scopes`);
+    const registered = scopes.find((row) => row['scope_id'] === namespace);
+    const ignored = policy.filter(
+      ([option, column, value]) => values[option] !== undefined && registered?.[column] !== value,
+    );
+    if (ignored.length)
+      io.print(
+        `Namespace ${namespace} exists and keeps its policy. Change it with \`pnpm operator policy\`: ${ignored.map(([option]) => `--${option}`).join(', ')}.`,
+      );
     config.vars['NAMESPACES'] = JSON.stringify(scopes.map((row) => text(row['scope_id'])));
     await io.writeConfig(config);
     await updateLifecycle(io, config);
     await io.cf(deployCommand);
-    io.print(text(scopes.find((row) => row['scope_id'] === namespace)?.['endpoint']));
+    io.print(text(registered?.['endpoint']));
     return;
   }
   const config = await io.readConfig();

@@ -148,7 +148,7 @@ Omitting `--profile` selects `free`, with a cleanup batch of 16 per run. Default
 --retention-days 30 --byte-limit 30000000000 --entry-limit 50000
 ```
 
-These options set the policy of a new namespace. A repeated setup ignores them for a namespace that exists, without a notice, and changes only the deployment's byte and entry limits. Change an existing namespace with `pnpm operator policy --namespace <namespace>` and the same options. A limit below what the namespace holds [costs written D1 rows](README.md#limits-and-eviction).
+These options set the policy of a new namespace. A repeated setup ignores them for a namespace that exists, prints the ones that differ from its policy, and changes only the deployment's byte and entry limits. Change an existing namespace with `pnpm operator policy --namespace <namespace>` and the same options. A limit below what the namespace holds [costs written D1 rows](README.md#limits-and-eviction).
 
 ### Limit reads without a token
 

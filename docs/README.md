@@ -113,7 +113,7 @@ Setup discovers resources by name, creates missing resources, applies migrations
 
 A repeated setup differs from the first one in two ways:
 
-- **It keeps the policy of a namespace that exists.** It ignores `--retention-days`, `--byte-limit`, `--entry-limit`, `--entries-per-key` and `--pull-requests` for that namespace and prints no notice: change them with `pnpm operator policy`. `--byte-limit` and `--entry-limit` still set the limits of the deployment.
+- **It keeps the policy of a namespace that exists.** It ignores `--retention-days`, `--byte-limit`, `--entry-limit`, `--entries-per-key` and `--pull-requests` for that namespace, and names each one that differs from the policy it kept: change them with `pnpm operator policy`. `--byte-limit` and `--entry-limit` still set the limits of the deployment.
 - **It writes `wrangler.operator.json` anew from the template.** Repeat `--profile` and `--anonymous-reads`, or they return to their defaults. Your own `LIMITS` and `LOG_SAMPLE_RATE` are gone: add them again and run `pnpm operator upgrade`, which keeps them.
 
 Start with Workers Free. The operator defaults to the `free` resource profile: an 8 GB budget, 20,000 entries, and a cleanup batch of 16 per Cron run. Under protocol version 2 each input state of a task is a key, and so is each index list, so a namespace holds more entries than before. A namespace at a limit drops its least recently used entries, so a limit that is too small costs hits: raise `--entry-limit` or `--byte-limit` when `status` shows a namespace at one. Set both above what a day of stores adds (see [Limits and eviction](#limits-and-eviction)). A paid subscription is optional. Setup does not purchase or change a Workers subscription, and R2 must be enabled separately.

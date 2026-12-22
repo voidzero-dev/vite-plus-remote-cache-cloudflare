@@ -313,6 +313,20 @@ test('operator setup validates before writes and preserves withdrawal on retries
     retentionAt.length = 0;
     await runOperator(['policy', '--namespace', 'retry', '--entry-limit', '100'], watching);
     assert.deepEqual(retentionAt, []);
+
+    // A repeated setup keeps the policy of a namespace that exists. It names the options that ask
+    // for another one, and says nothing of those that match: `new` keeps its entries for 60 days.
+    output.length = 0;
+    const repeated = ['--retention-days', '60', '--entry-limit', '500', '--pull-requests', 'off'];
+    await runOperator([...args, ...repeated], io);
+    assert.deepEqual(output, [
+      'Namespace new exists and keeps its policy. Change it with `pnpm operator policy`: --pull-requests, --entry-limit.',
+      'https://cache.example.com/projects/new',
+    ]);
+    const kept = await h.db
+      .prepare("SELECT pull_requests, entry_limit FROM scopes WHERE scope_id = 'new'")
+      .first();
+    assert.deepEqual(kept, { pull_requests: 1, entry_limit: 20000 });
   } finally {
     await h.close();
   }
