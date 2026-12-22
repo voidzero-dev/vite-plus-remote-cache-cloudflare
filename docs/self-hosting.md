@@ -2,13 +2,20 @@
 
 This guide deploys the service in your Cloudflare account and gives your repository its own cache endpoint. You can bind any **public repository on GitHub.com**. The server permits uploads from GitHub Actions `push` jobs on any branch of that repository. You can also [allow pull request uploads](#allow-pull-request-uploads), with the risk described there. All cache reads are public. Private repositories and other Git providers are not supported.
 
-**Status:** Experimental. This repository provides the Cloudflare remote cache server and operator CLI for Vite+ (`vp run`), which supports remote caching for sharing task outputs across CI runs. See the [Vite+ Remote Caching guide](https://viteplus.dev/guide/remote-caching) for full client setup details.
+<!-- README.md, docs/README.md and docs/self-hosting.md hold this same block. Delete it from all three when a released Vite+ speaks protocol version 2. -->
+
+> [!WARNING]
+> This server speaks protocol version 2, and as of December 2026 no released Vite+ does (the latest is 1.11.1). `vp run` gets `400` for each request, runs its tasks and stores nothing in this cache. Keep a deployment that is in use at commit [`8cf6b7c`](https://github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/tree/8cf6b7c66b18c5b7a23aa78f5f481a11ca442851), and don't run `pnpm operator upgrade` from a newer checkout before a release speaks version 2.
+
+**Status:** Experimental. This repository provides the Cloudflare remote cache server and operator CLI for Vite+ (`vp run`), which shares task outputs across CI runs through a remote cache. See the [Vite+ Remote Caching guide](https://viteplus.dev/guide/remote-caching) for full client setup details.
 
 ## Quick start: Deploy to Cloudflare
 
 [![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https%3A%2F%2Fgithub.com%2Fvoidzero-dev%2Fvite-plus-remote-cache-cloudflare)
 
 The button copies this package into a new GitHub repository in your account and connects it to Workers Builds. It provisions a Worker, a D1 database, and an R2 bucket. You do not need a local checkout or GitHub Actions secrets. The repository that hosts the Worker can differ from the application repository that uses its cache. See [Cloudflare's deployment-button guide](https://developers.cloudflare.com/workers/platform/deploy-buttons/).
+
+As of December 2026 nobody has tried the button with protocol version 2. Its template adds a rate limit binding and the variable `CACHE_ANONYMOUS_READS`, which Cloudflare's setup page has to accept. If the button fails, use the [CLI deployment](#cli-deployment).
 
 1. Enable R2 in your Cloudflare account and create a [Workers subdomain](https://developers.cloudflare.com/workers/configuration/routing/workers-dev/). Workers Free is the default; R2 has separate usage allowances and billing.
 2. Click the button and connect your GitHub and Cloudflare accounts. Choose a name for the new source repository, Worker, D1 database, and R2 bucket. Use dedicated storage. The storage names can differ from the Worker name.
@@ -21,7 +28,7 @@ The button copies this package into a new GitHub repository in your account and 
    | `CACHE_PROFILE`         | Keep `free`; choose `paid` only when you want the larger cleanup batch                               |
    | `CACHE_ANONYMOUS_READS` | Keys a minute that one address may read without a token; defaults to `6000`, `off` removes the limit |
 
-4. Use `pnpm build` as the build command and `pnpm deploy` as the deploy command. The copied package includes its own dependency versions and lockfile. Use the Node.js version in `.node-version` and the pinned pnpm version. Supported Node.js versions are `^22.18.0 || ^24.11.0 || >=26.0.0`. The root directory in this new repository is `/`.
+4. Use `pnpm build` as the build command and `pnpm deploy` as the deploy command. The copied package includes its own dependency versions and lockfile. Use the Node.js version in `.node-version` and the pinned pnpm version. Supported Node.js versions are `^22.19.0 || ^24.11.0 || >=26.0.0`. The root directory in this new repository is `/`.
 5. Check the selected build API token's permissions. Deployment needs Workers, D1, and Workers R2 Storage write access. Cloudflare manages the build token, but its [documented default permissions](https://developers.cloudflare.com/workers/ci-cd/builds/configuration/#api-token) do not include D1. Add D1 Edit / Write to that token under **My Profile → API Tokens**, or select a token with these permissions under **Worker → Settings → Build**. Keep the token in Cloudflare; do not add it as a Worker variable or commit it.
 6. Deploy. If you changed the token after the first build started, retry the build. The deploy command applies migrations, configures private storage and cleanup, binds your application repository, and checks the public endpoint. A successful log ends with `Deployment checks passed. Cache endpoint: ...`.
 
@@ -33,9 +40,20 @@ https://acme-build-cache.my-team.workers.dev/projects/cache
 
 Use that complete URL as the client endpoint and upload-token audience. Continue with [Connect your application build](#5-connect-your-application-build) below. Opening `/` in a browser returns `404`; the service has no dashboard.
 
-Workers Builds deploys subsequent pushes to the selected production branch. Disable non-production branch builds for this service so preview code does not share production storage. To change the deployment inputs, edit `vars.CACHE_REPOSITORY`, `vars.CACHE_NAMESPACE`, or `vars.CACHE_PROFILE` in the copied `wrangler.jsonc`, or set the same names as **build variables**. Build variables override the file. Runtime dashboard variable edits alone do not configure the deployment script.
+Workers Builds deploys subsequent pushes to the selected production branch. Disable non-production branch builds for this service so preview code does not share production storage. To change the deployment inputs, edit `vars.CACHE_REPOSITORY`, `vars.CACHE_NAMESPACE`, `vars.CACHE_PROFILE`, or `vars.CACHE_ANONYMOUS_READS` in the copied `wrangler.jsonc`, or set the same names as **build variables**. Build variables override the file. Runtime dashboard variable edits alone do not configure the deployment script.
 
-Keep the generated D1 ID and R2 name in `wrangler.jsonc`. Each build reconstructs `wrangler.operator.json` from those bindings and the stored policies. Repeat deployments preserve disabled namespaces and storage budgets. A namespace cannot be reassigned to a different repository. Repository transfers or default-branch changes require an explicit `operator bind`, as described below. Use the CLI path for custom domains.
+Keep the generated D1 ID and R2 name in `wrangler.jsonc`. Each build reconstructs `wrangler.operator.json` from those bindings and the stored policies. Repeat deployments preserve disabled namespaces and storage budgets. A namespace cannot be reassigned to a different repository. A repository transfer requires an explicit `operator bind`, as described below. Use the CLI path for custom domains.
+
+### Update a repository that the button created
+
+The button creates a separate repository, which gets no updates from this one. To take a newer version:
+
+1. If your copy speaks protocol version 1, do steps 1 to 4 of [the upgrade to version 2](README.md#from-protocol-version-1-to-2). Your `LIMITS` variable is in `wrangler.jsonc`. The backup in step 3 needs the operator CLI: see [CLI deployment](#cli-deployment).
+2. Replace the files of your repository with those of this one, and keep your `wrangler.jsonc`. It holds the names of your Worker, database and bucket, the D1 ID and your variables. With the template's file in its place, `pnpm deploy` stops at the placeholder ID.
+3. Copy `compatibility_date` and `compatibility_flags` from this repository's `wrangler.jsonc` into yours. `pnpm deploy` takes both from your file and adds nothing to it. A copy made before protocol version 2 lacks the flag `enable_request_signal`, with which the Worker stops the work of a client that left.
+4. Push to the production branch. The push is the upgrade: Workers Builds runs `pnpm deploy`, and `cf` applies the migrations without a question.
+
+A `wrangler.jsonc` without `ratelimits` and `CACHE_ANONYMOUS_READS` gets the default [limit on reads](#limit-reads-without-a-token), 6,000 keys a minute.
 
 The automatic checks verify the new deployment ID, disabled HTTP caching, rejected anonymous uploads, invalid requests, and cache misses. They do not upload data or prove authorized GitHub OIDC writes. The [e2e plan](e2e-plan.md#deploy-to-cloudflare-button) covers the full acceptance checks.
 
@@ -45,7 +63,7 @@ Use the following steps for direct deployment or custom domains. If you already 
 
 ## 1. Prepare the deployment checkout
 
-Clone this repository. Install Node.js 22.18 or newer (`^22.18.0 || ^24.11.0 || >=26.0.0`) and the pnpm version in `package.json`. From the repository root, run:
+Clone this repository. Install Node.js 22.19 or newer (`^22.19.0 || ^24.11.0 || >=26.0.0`) and the pnpm version in `package.json`. From the repository root, run:
 
 ```sh
 pnpm install --frozen-lockfile
@@ -122,13 +140,15 @@ https://acme-build-cache.my-team.workers.dev/projects/web-app
 
 Use that complete endpoint, without a trailing slash, in your client. It is also the exact audience required for upload tokens. The namespace does not have to match the repository name.
 
-Setup writes `wrangler.operator.json`, an ignored file containing resource IDs and deployment settings. Keep it for later operator commands and back it up. It contains no API token. Repeating setup preserves an existing repository binding and does not re-enable a disabled namespace. Use a separate service checkout and configuration file for each deployment.
+Setup writes `wrangler.operator.json`, an ignored file containing resource IDs and deployment settings. Keep it for later operator commands and back it up. It contains no API token. Repeating setup preserves an existing repository binding and does not re-enable a disabled namespace. It writes the file anew: repeat `--profile` and `--anonymous-reads`, and add your own `LIMITS` and `LOG_SAMPLE_RATE` again. Use a separate service checkout and configuration file for each deployment.
 
 Omitting `--profile` selects `free`, with a cleanup batch of 16 per run. Defaults are seven days of retention after an entry's last use (an entry that nothing reads stays up to 10.5 days), an 8 GB byte budget, and 20,000 entries. R2 deletes every object 90 days after its creation, or later for a retention of 59 days or more, so an entry in constant use is stored again once in that time. A blob's upload reserves its length in the byte budget when it starts, beside the entries, the blobs and the other uploads, until a store names the blob or cleanup removes it. A store's value counts once its entry exists, and the namespace then drops entries until entries and blobs fit the budget. A namespace can therefore hold more than its budget for a while: by 4 MiB at most for each store in flight, and by what its uploads reserve. A namespace at a limit drops its least recently used entries to admit a store, by the time the server last recorded for each, which lags the last use by up to a day near a limit. Set both limits above what a day of stores adds, so that no entry read or stored within the day is dropped. The deployment has the same limits by default, shared by every namespace: see [Limits and eviction](README.md#limits-and-eviction) before you bind several repositories. To choose different limits during setup, add options such as:
 
 ```text
 --retention-days 30 --byte-limit 30000000000 --entry-limit 50000
 ```
+
+These options set the policy of a new namespace. A repeated setup ignores them for a namespace that exists, without a notice, and changes only the deployment's byte and entry limits. Change an existing namespace with `pnpm operator policy --namespace <namespace>` and the same options. A limit below what the namespace holds [costs written D1 rows](README.md#limits-and-eviction).
 
 ### Limit reads without a token
 
@@ -141,7 +161,7 @@ Choose another number, or no limit, with one more setup flag:
 --anonymous-reads off
 ```
 
-Repeat the flag whenever you rerun setup: without it, setup deploys the default again. Developers who share one office or VPN address share one count. Cloudflare counts in each of its locations and approximately, so treat the number as a brake on one reader, and watch `d1_rows_read` in the request logs for the real use.
+Repeat the flag whenever you rerun setup: without it, setup deploys the default again. In a repository created by the button, set `CACHE_ANONYMOUS_READS` instead: every build deploys that value. Developers who share one office or VPN address share one count. Cloudflare counts in each of its locations and approximately, so treat the number as a brake on one reader, and watch D1's metrics for the real use. The request logs hold `d1_rows_read` for about 1 request in 100: see [Operations](README.md#operations).
 
 The limit doesn't keep a Workers Free deployment available. Cloudflare stops an account's Workers after 100,000 requests a day, refused ones included, which one sender reaches in minutes, and D1 after 5 million rows read. If a flood of reads would hurt you, serve the Worker from a custom domain behind a Cloudflare rate limiting rule, which applies before the Worker, or use Workers Paid. Reads are billed there, and the limit bounds what one address adds to the bill.
 
@@ -149,7 +169,7 @@ The limit doesn't keep a Workers Free deployment available. Cloudflare stops an 
 
 Measure your deployed workload before choosing higher allowances. Workers Free currently allows [10 ms of CPU per invocation](https://developers.cloudflare.com/workers/platform/limits/). The Worker's JS reads no byte of a value or a blob on its way to R2, so a write at the full 4 MiB value and 64 MiB blob limits costs the CPU of a small one. The measurements below come from seven CI runs on 2026-12-21 and 2026-12-22, each on a new Cloudflare deployment ([RFC 0004](../rfcs/0004-protocol-version-2.md#11-costs-and-risks) names their commits). An upload of a 64 MiB blob took 1 to 4 ms and the store of a 4 MiB value 1 to 8 ms. At any size, an upload took at most 7 ms and a store at most 10 ms. Cloudflare reported the CPU time of 505 requests, about a third of those sent, and of no Cron run. Three of the 505 took more than 10 ms, each within half a minute of its deployment's creation: a fetch of 64 keys took 12 ms, and two fetches of one key took 11 and 12 ms. A cold start is the likely cause, and a server with little traffic may have many. Cloudflare documents [some flexibility](https://developers.cloudflare.com/workers/platform/limits/#cpu-time) for a Worker that passes the limit now and then, and ends the requests of one that passes it consistently. Local benchmark results cannot establish Cloudflare's billed CPU usage. If your workload exceeds Free limits, choose Workers Paid in Cloudflare, then deploy the Worker again with `pnpm operator upgrade`: a version deployed before the change of plan [keeps the Free limit](https://developers.cloudflare.com/workers/platform/limits/#cpu-time).
 
-After choosing Workers Paid, you can rerun your setup command with `--profile paid` to raise the cleanup batch to 256 per run. Preserve your deployment, namespace, repository, and origin arguments. The flag changes cleanup batch size only; it does not purchase a subscription or raise storage and retention budgets. You can keep the smaller `free` cleanup profile on a Paid account.
+After choosing Workers Paid, you can rerun your setup command with `--profile paid` to raise the cleanup batch to 256 per run. Preserve your deployment, namespace, repository, origin, and `--anonymous-reads` arguments. The flag changes cleanup batch size only; it does not purchase a subscription or raise storage and retention budgets. You can keep the smaller `free` cleanup profile on a Paid account.
 
 ### Use a custom domain
 
@@ -185,9 +205,9 @@ An empty cache also returns `404` for a valid lookup until an authorized client 
 
 ## 5. Connect your application build
 
-`vp run` needs the complete namespace endpoint and a remote cache mode (`off`, `read`, or `read-write`). Pull request and other read-only CI jobs can read without credentials. For uploads, the job must run in the bound public repository on a `push` to one of its branches. Grant that job `id-token: write`; GitHub documents this [OIDC permission and custom audiences](https://docs.github.com/en/actions/reference/security/oidc). The server speaks protocol version 2 and refuses older clients with a message to upgrade Vite+.
+`vp run` needs the complete namespace endpoint and a remote cache mode (`off`, `read`, or `read-write`). Pull request and other read-only CI jobs can read without credentials. For uploads, the job must run in the bound public repository on a `push` to one of its branches. Grant that job `id-token: write`; GitHub documents this [OIDC permission and custom audiences](https://docs.github.com/en/actions/reference/security/oidc). The server speaks protocol version 2 and refuses older clients with a message to upgrade Vite+. Vite+ 1.11.1 shows that message only in `vp run -v` and `vp run --last-details`.
 
-`vp run` requests a GitHub OIDC token whose audience is the endpoint (without a trailing slash), then sends the token as `Authorization: Bearer <token>` with each write: the upload of a blob (`PUT /blob/<name>`) and `/store`. `GITHUB_TOKEN`, personal access tokens, and Cloudflare API tokens are not accepted as cache upload credentials. Tag, merge queue, scheduled and `workflow_dispatch` tokens cannot upload, and neither can a `push` to a merge queue's `gh-readonly-queue/` branch. PR tokens cannot upload unless the namespace [allows pull request uploads](#allow-pull-request-uploads).
+`vp run` requests a GitHub OIDC token whose audience is the endpoint (without a trailing slash), then sends the token as `Authorization: Bearer <token>` with each write. In protocol version 2 the writes are the upload of a blob (`PUT /blob/<name>`) and `/store`. `GITHUB_TOKEN`, personal access tokens, and Cloudflare API tokens are not accepted as cache upload credentials. Tag, merge queue, scheduled and `workflow_dispatch` tokens cannot upload, and neither can a `push` to a merge queue's `gh-readonly-queue/` branch. PR tokens cannot upload unless the namespace [allows pull request uploads](#allow-pull-request-uploads).
 
 ### Vite+ configuration
 
@@ -219,7 +239,7 @@ env:
 
 Keep the job's checkout, Vite+ setup, dependency installation, and `vp run` build steps. For PR builds, keep `VP_REMOTE_CACHE: read` (the default when an endpoint is configured) and omit `id-token: write`, unless the namespace [allows pull request uploads](#allow-pull-request-uploads). Fork PR runs get no token and only read. Use `VP_REMOTE_CACHE=off` or `--remote-cache off` to disable remote caching. The URL is public and can also be stored as a GitHub repository variable (`VP_REMOTE_CACHE_URL`). No Cloudflare secrets or GitHub environment are required for application cache access. See the [Vite+ Remote Caching guide](https://viteplus.dev/guide/remote-caching) for custom headers, per-task opt-out (`cache: { remote: false }`), and verification steps.
 
-A fork has none of your repository's variables, so the variable is empty in a workflow that runs in a fork. `vp run` treats an empty `VP_REMOTE_CACHE_URL` as unset and, with `VP_REMOTE_CACHE` set to `read` or `read-write`, exits with `Remote caching requires cache.remote.url or VP_REMOTE_CACHE_URL`. Either put the URL in `vite.config.ts`, which a fork copies, or turn the cache off where the variable is empty: `VP_REMOTE_CACHE: ${{ vars.VP_REMOTE_CACHE_URL && 'read-write' || 'off' }}`. With the URL set, the server refuses a fork's uploads (`403` for the fork's token, `401` without one), `vp run` prints a warning for each, and the tasks succeed.
+A fork has none of your repository's variables, so the variable is empty in a workflow that runs in a fork. `vp run` treats an empty `VP_REMOTE_CACHE_URL` as unset and, with `VP_REMOTE_CACHE` set to `read` or `read-write`, exits with `Remote caching requires cache.remote.url or VP_REMOTE_CACHE_URL`. Either put the URL in `vite.config.ts`, which a fork copies, or turn the cache off where the variable is empty: `VP_REMOTE_CACHE: ${{ vars.VP_REMOTE_CACHE_URL && 'read-write' || 'off' }}`. With the URL set, the server refuses a fork's uploads (`403` for the fork's token, `401` without one), `vp run` prints one line that counts them, and the tasks succeed.
 
 ## Add or update repository bindings
 
@@ -269,7 +289,7 @@ Fork PR runs carry your repository's IDs, so the server cannot tell them from sa
 | Setup cannot find the repository          | `--repo` must be an existing public GitHub.com `owner/repository`                                                                                                                                                                              |
 | Cloudflare API returns `403`              | Token permissions, account scope, and R2 activation                                                                                                                                                                                            |
 | Namespace requests return `404`           | Exact endpoint, namespace, and scope/deployment switches; fetch misses are also `404`                                                                                                                                                          |
-| Requests return `400` with a JSON `error` | The client speaks an older protocol version: upgrade Vite+                                                                                                                                                                                     |
+| A task prints `remote cache fetch failed` | `vp run --last-details` names the cause. `HTTP status 400` with a message to upgrade Vite+ means that the client speaks an older protocol version than the server: use a Vite+ release that speaks version 2                                   |
 | A read returns `429`                      | The address read more than its keys a minute without a token: wait a minute or raise `--anonymous-reads`; a client that sends the job's GitHub token on reads is not counted                                                                   |
 | A store or upload returns `400`           | Plain text, without the JSON `error`: the write's headers. A store and a blob upload need `Content-Type: application/octet-stream`, and a store a `VP-Remote-Cache-Key` in base64url without padding                                           |
 | A store or upload returns `401`           | Missing, invalid, or expired GitHub OIDC token                                                                                                                                                                                                 |
