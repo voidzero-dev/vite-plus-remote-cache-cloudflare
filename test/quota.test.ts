@@ -171,11 +171,11 @@ test('an upload writes one row, and the store that takes its bytes charges its e
     assert.equal(fresh.d1_rows_written, small.d1_rows_written + 3);
     within(fresh, 40, 6, 'a small store that takes a waiting blob');
     assert.equal(await count(h, 'uploads'), 0);
-    // By default no store reserves, so a value of 669 KB costs the same again: 33 rows read, 6
+    // By default no store reserves, so a value of 669 KB costs the same again: 34 rows read, 6
     // written, 8 queries.
     await upload(h, 'large', 400);
     const large = await store(h, 'large', 0, 'large', VALUE);
-    within(large, 33, 6, 'a store of a 669 KB value that takes a waiting blob, by default');
+    within(large, 34, 6, 'a store of a 669 KB value that takes a waiting blob, by default');
     assert.equal(large.d1_queries, 8);
     assert.deepEqual(
       [large.d1_rows_read, large.d1_rows_written, large.d1_queries],

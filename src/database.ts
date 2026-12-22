@@ -364,12 +364,13 @@ function shareable(name: string): string {
 const WAITING_UPLOADS = 4;
 // The upload `upload` is one of a blob named `name`, whose bytes a store of namespace `scope` may
 // take once R2 holds them: it reserved under the namespace's present policy and after its last
-// purge, and its lease still runs. The time it reserved is the lease's end less its length.
+// purge, and its lease runs at the time `at`. The time it reserved is the lease's end less its
+// length.
 // - The row carries the name from its reservation, and no statement marks the row when the bytes
 //   have arrived: that mark was a written row per upload. The store asks R2 for the object.
-function waiting(upload: string, scope: string, name: string): string {
+function waiting(upload: string, scope: string, name: string, at = 'unixepoch()'): string {
   return `${upload}.scope_id = ${scope}.scope_id AND ${upload}.blob = ${name}
-    AND ${upload}.lease_until > unixepoch() AND ${upload}.policy_version = ${scope}.policy_version
+    AND ${upload}.lease_until > ${at} AND ${upload}.policy_version = ${scope}.policy_version
     AND ${upload}.lease_until - ${LEASE_SECONDS} > ${scope}.purged_at`;
 }
 // 1 when namespace `s` has bytes for a blob named `?2`: a blob that a store may share, or the
@@ -673,6 +674,14 @@ export async function reserve(
 //   object the store found in R2. The entry's blob takes them: the name moves to the upload's
 //   object, the `replace_blob` trigger queues the object the name held before, and the upload's
 //   row goes. Another store that took the upload first leaves this one the blob it published.
+// - The clock moves between the statements of a batch. Only the first one compares the upload's
+//   lease with it, and the entry it adds holds the time it read. The statements that charge the
+//   blob and move its name compare the lease with that time, so they take the upload when the
+//   first one accepted it. A lease that ended between two of them would leave an entry whose blob
+//   has no row, or bytes that stay charged for no blob.
+// - They can't leave the lease out. The first statement also accepts a store whose upload has ended
+//   when the name holds a blob, and a publication of newer bytes ends the leases of the older
+//   uploads: taken without its lease, such an upload would move the name back to older bytes.
 // - The name's uploads that reserved no later than the one taken end their leases then, and
 //   Cron removes them. Left to wait, one of them would take the name from the bytes just
 //   published at the next store, and its bytes are older or the same. An upload that reserved
@@ -731,8 +740,15 @@ export async function publish(
       ORDER BY e.seq DESC LIMIT 1) = ?6${
         direct ? '' : ` AND EXISTS (SELECT 1 FROM uploads own WHERE own.upload_id = ?5)`
       }`;
-  // The waiting upload `p`, while namespace `scope` can take its bytes.
-  const taken = (scope: string) => `p.upload_id = ?3 AND ${waiting('p', scope, '?2')}`;
+  // The waiting upload `p`, when namespace `scope` can take its bytes at the time `at`.
+  const taken = (scope: string, at?: string) =>
+    `p.upload_id = ?3 AND ${waiting('p', scope, '?2', at)}`;
+  // The time at which the first statement accepted the store: the recorded use of the entry it
+  // added. It is null when that statement added none, and no lease compares with null. `NOW` puts
+  // the time a second past the last purge when the clock is behind that, and the lease of an upload
+  // that reserved after the purge ends later still.
+  const accepted = `(SELECT CASE WHEN e.value_object = ?6 THEN e.used_at END FROM entries e
+      WHERE e.scope_id = ?1 AND e.key = ?4 ORDER BY e.seq DESC LIMIT 1)`;
   const statements = [
     statement(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
       SELECT s.scope_id, ?4,
@@ -755,14 +771,14 @@ export async function publish(
         charged_bytes = charged_bytes + ?7 + coalesce((
           SELECT p.blob_size - coalesce((SELECT b.size FROM blobs b
             WHERE b.scope_id = p.scope_id AND b.name = p.blob), 0)
-          FROM uploads p WHERE ${taken('scopes')}), 0)
+          FROM uploads p WHERE ${taken('scopes', accepted)}), 0)
       WHERE scope_id = ?1 AND ${published}`),
     ...(takes
       ? [
           statement(`INSERT INTO blobs (scope_id, name, object, size, stored_at)
         SELECT s.scope_id, p.blob, p.blob_object, p.blob_size, ${NOW}
         FROM uploads p JOIN scopes s ON s.scope_id = p.scope_id
-        WHERE s.scope_id = ?1 AND ${taken('s')} AND ${published}
+        WHERE s.scope_id = ?1 AND ${taken('s', accepted)}
         ON CONFLICT (scope_id, name) DO UPDATE
           SET object = excluded.object, size = excluded.size, stored_at = excluded.stored_at`),
         ]

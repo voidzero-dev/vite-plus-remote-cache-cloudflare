@@ -2167,6 +2167,88 @@ test('a publication ends the leases of the uploads of its blob that reserved bef
   }
 });
 
+test('a lease that ends while a publication runs leaves the entry, its blob, the counters and the upload in agreement', async () => {
+  const h = await harness();
+  try {
+    // The statements of a batch each read the clock. No test can set it, so an hour passes after
+    // the statement `after` of a publication by moving every recorded time an hour back.
+    const hour = [
+      'UPDATE uploads SET lease_until = lease_until - 3600',
+      'UPDATE entries SET used_at = used_at - 3600',
+      'UPDATE blobs SET stored_at = stored_at - 3600',
+    ];
+    const passing = (after: number) =>
+      ({
+        prepare: (sql: string) => h.db.prepare(sql),
+        batch: async (statements: D1PreparedStatement[]) => {
+          assert.ok(after < statements.length);
+          const results = await h.db.batch([
+            ...statements.slice(0, after),
+            ...hour.map((sql) => h.db.prepare(sql)),
+            ...statements.slice(after),
+          ]);
+          results.splice(after, hour.length);
+          return results;
+        },
+      }) as unknown as D1Database;
+    // The publication of a store that takes an upload has seven statements. The name holds nothing
+    // at first, and then the blob of the store before.
+    for (let after = 1; after < 7; after++)
+      for (const size of [7, 9]) {
+        const at = `after statement ${after}, ${size} bytes`;
+        const name = `blob-${after}`;
+        const scope = await getScope(h.db, 'test');
+        const taken = await reserve(h.db, scope, writer(), size, undefined, name);
+        await publish(passing(after), unreserved(scope, writer()), {
+          key: bytes(`${name}-${size}`),
+          valueSize: 5,
+          blob: name,
+          waiting: taken.upload_id,
+        });
+        assert.deepEqual(
+          await h.db.prepare('SELECT object, size FROM blobs WHERE name = ?').bind(name).first(),
+          { object: taken.blob_object, size },
+          at,
+        );
+        // The entry's value and the blob are charged, and nothing else.
+        const charged = await state(h);
+        assert.ok(charged.includes(' uploads=0 '), `${at}: ${charged}`);
+        await recount(h.db);
+        assert.equal(await state(h), charged, at);
+      }
+  } finally {
+    await h.close();
+  }
+});
+
+test('a store whose upload lost its lease to newer bytes shares the blob that holds them, and moves no name back', async () => {
+  const h = await harness();
+  try {
+    const add = async (key: string, waiting: string) =>
+      publish(h.db, unreserved(await getScope(h.db, 'test'), writer()), {
+        key: bytes(key),
+        valueSize: 5,
+        blob: 'archive',
+        waiting,
+      });
+    const [older, newer] = [
+      await reserve(h.db, await getScope(h.db, 'test'), writer(), 7, undefined, 'archive'),
+      await reserve(h.db, await getScope(h.db, 'test'), writer(), 9, undefined, 'archive'),
+    ];
+    // Two stores chose their uploads before either published. The first takes the newer upload,
+    // which ends the lease of the older one, and the second had chosen that one.
+    await add('A', newer.upload_id);
+    await add('B', older.upload_id);
+    assert.deepEqual((await h.db.prepare('SELECT name, object, size FROM blobs').all()).results, [
+      { name: 'archive', object: newer.blob_object, size: 9 },
+    ]);
+    assert.deepEqual(await uploadRows(h), [{ published: 0, named: 1, charged_bytes: 7, ended: 1 }]);
+    assert.equal(await state(h), 'entries=2 blobs=1 uploads=1 garbage=0 charged=26');
+  } finally {
+    await h.close();
+  }
+});
+
 test('a second publication of a store that reserved changes no counter and no row', async () => {
   const h = await harness();
   try {
