@@ -344,13 +344,17 @@ test('operator upgrade moves a version 1 deployment to this version, and keeps i
       },
     });
     const template = structuredClone(config);
-    // The file that version 1 wrote has no limit on reads, and another compatibility date and
-    // flags. The operator set `LIMITS`. A setup that stopped early left no namespace in the file.
-    delete config.ratelimits;
+    // The file that version 1 wrote has no limit on reads by this version's name, and another
+    // compatibility date and flags. Until November 2026 version 1 wrote two limits of its own. The
+    // operator set `LIMITS`. A setup that stopped early left no namespace in the file.
+    config.ratelimits = [
+      { name: 'READ_LIMITER', namespace_id: '1001', simple: { limit: 600, period: 60 } },
+      { name: 'STORE_LIMITER', namespace_id: '1002', simple: { limit: 30, period: 60 } },
+    ];
     delete config.vars['CACHE_ANONYMOUS_READS'];
     Object.assign(config, { name: 'version-one', compatibility_date: '2026-01-01' });
     config.compatibility_flags = [];
-    config.vars['LIMITS'] = '{"keys":32}';
+    config.vars['LIMITS'] = '{"value":1048576}';
     config.vars['NAMESPACES'] = '[]';
     const saved = structuredClone(config);
     let written: Config | undefined;
@@ -362,6 +366,12 @@ test('operator upgrade moves a version 1 deployment to this version, and keeps i
           written = structuredClone(value);
         },
       });
+
+    // A `LIMITS` that this version's Worker refuses stops the upgrade before the migration.
+    config.vars['LIMITS'] = '{"store":75497472}';
+    await assert.rejects(upgrade(), /refuses the `LIMITS` variable/);
+    assert.deepEqual(steps, []);
+    config.vars['LIMITS'] = saved.vars['LIMITS']!;
 
     await upgrade();
     assert.deepEqual(steps, [

@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parse, type ParseError } from 'jsonc-parser';
 import { readJson, readStart } from './http.ts';
-import { objectAge } from '../src/limits.ts';
+import { limitsFrom, objectAge } from '../src/limits.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const configPath = join(root, 'wrangler.operator.json');
@@ -122,6 +122,19 @@ function limitReads(config: Config, limit: number | null): void {
       { name: 'READS', namespace_id: limitNamespace(config.name), simple: { limit, period: 60 } },
     ];
   config.vars['CACHE_ANONYMOUS_READS'] = limit === null ? 'off' : String(limit);
+}
+// The Worker answers every request with `500` under a `LIMITS` that it refuses. A deployment with
+// one stops before its migration, which has no way back.
+function requireLimits(config: Config): void {
+  try {
+    // A configuration without the variable deploys an empty one, which the Worker refuses too.
+    limitsFrom(config.vars['LIMITS'] ?? '');
+  } catch (error) {
+    throw new Error(
+      'This version refuses the `LIMITS` variable. Set it to `{}`, or to names and values that "Limits and authorization" in docs/README.md allows.',
+      { cause: error },
+    );
+  }
 }
 function toggle(value: string | undefined): number | null {
   if (value === undefined) return null;
@@ -417,6 +430,7 @@ export async function runOperator(
     }
     if (!db) throw new Error('D1 creation did not return the database');
     const config = await readTemplate();
+    requireLimits(config);
     config.name = name;
     config.d1_databases[0] = {
       binding: 'INDEX',
@@ -498,6 +512,7 @@ export async function runOperator(
   }
   const config = await io.readConfig();
   if (command === 'upgrade') {
+    requireLimits(config);
     await io.cf(migrateCommand(config));
     await requireMigrations(io, config);
     // The saved file holds the operator's choices, and an earlier version may have written it. What
@@ -505,9 +520,12 @@ export async function runOperator(
     const template = await readTemplate();
     config.compatibility_date = template.compatibility_date;
     config.compatibility_flags = template.compatibility_flags;
-    // A file with neither of the two is older than the limit on reads. One without a limit by
-    // choice says `off`.
-    if (!config.ratelimits && config.vars['CACHE_ANONYMOUS_READS'] === undefined) {
+    // A file with neither of the two is older than the limit on reads, also when it holds the
+    // limits that version 1 had until November 2026. One without a limit by choice says `off`.
+    if (
+      !config.ratelimits?.some((entry) => entry.name === 'READS') &&
+      config.vars['CACHE_ANONYMOUS_READS'] === undefined
+    ) {
       const limit = defaultReads(template);
       limitReads(config, limit);
       if (limit !== null)
@@ -523,8 +541,9 @@ export async function runOperator(
     await io.cf(deployCommand);
     return;
   }
-  // `deployment`, `teardown` and a `policy` that keeps the retention also work on the schema of an
-  // earlier version: an operator can stop a deployment from any checkout.
+  // `deployment` and `teardown` also work on the schema of every earlier version, and a `policy`
+  // that keeps the retention from migration 0003 on: an operator can stop a deployment from any
+  // checkout.
   if (
     ['bind', 'status', 'purge'].includes(command) ||
     (command === 'policy' && values['retention-days'])
