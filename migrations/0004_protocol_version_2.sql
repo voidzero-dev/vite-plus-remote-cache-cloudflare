@@ -25,8 +25,8 @@ UPDATE scopes SET charged_bytes = 0, entry_count = 0;
 -- cleanup removed its rows: an entry last used by then, and a blob stored by then.
 ALTER TABLE scopes ADD COLUMN purged_at INTEGER NOT NULL DEFAULT 0;
 -- The last time a store found the deployment within a fifth of one of its limits, to the hour.
--- While the time is recent, a fetch records a use that is a day old. A namespace needs no such
--- column: a fetch reads its row and sees how full it is.
+-- While the time is recent, a fetch records a use that is a day old, or a seventh of a retention
+-- under a week. A namespace needs no such column: a fetch reads its row and sees how full it is.
 ALTER TABLE deployment ADD COLUMN near_limit_at INTEGER NOT NULL DEFAULT 0;
 
 -- Direct policy edits must invalidate uploads that captured the previous policy.
@@ -71,11 +71,13 @@ CREATE TABLE blobs (
   PRIMARY KEY (scope_id, name)
 ) WITHOUT ROWID;
 -- One row per entry. `seq` numbers the stores of a key in order, so the newest sort first even
--- within one second. `used_at` is the time of the store, then of the last fetch that returned the
--- entry, recorded at most once a day. `blob` is the name of the entry's blob, if it has one. No
--- foreign key ties it to `blobs`: deleting a blob would then search the namespace's entries for
--- rows that name it, by a plan that reads all of them. The publication's guard and the
--- `release_entry` trigger keep every entry's blob in place inside their transactions.
+-- within one second. `used_at` is the time of the store, then of a fetch that returned the entry: a
+-- fetch records its use when the recorded time is half a retention old. Near a limit it does when
+-- that time is a day old, or a seventh of a retention under a week. `blob` is the name of the
+-- entry's blob, if it has one. No foreign key ties it to `blobs`: deleting a blob would then search
+-- the namespace's entries for rows that name it, by a plan that reads all of them. The
+-- publication's guard and the `release_entry` trigger keep every entry's blob in place inside their
+-- transactions.
 CREATE TABLE entries (
   scope_id TEXT NOT NULL REFERENCES scopes(scope_id),
   key BLOB NOT NULL CHECK (typeof(key) = 'blob'),

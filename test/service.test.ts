@@ -2307,6 +2307,26 @@ test('a namespace with a retention of a day records a use after half a day, or a
   }
 });
 
+test('a namespace with a retention of 30 days records a use after a day near a limit', async () => {
+  const h = await harness();
+  try {
+    // A seventh of the retention is more than four days. Near a limit the day is the bound.
+    await h.db
+      .prepare("UPDATE scopes SET retention_seconds = ?1, entry_limit = 2 WHERE scope_id = 'test'")
+      .bind(30 * DAY)
+      .run();
+    for (const key of ['A', 'B']) await ok(h.store(bytes(key), bytes(key)));
+    await used(h, 'A', 23 * HOUR);
+    await used(h, 'B', 25 * HOUR);
+    const before = await usedAt(h, 'A');
+    assert.deepEqual(await read(h, ['A', 'B']), ['A=A', 'B=B']);
+    await recorded(h, 'B');
+    assert.deepEqual(await usedAt(h, 'A'), before);
+  } finally {
+    await h.close();
+  }
+});
+
 test('a late record of a use revives no entry that expired, was purged or was disabled since the fetch', async () => {
   const h = await harness();
   try {

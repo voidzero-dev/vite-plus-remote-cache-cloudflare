@@ -84,15 +84,26 @@ interface Usage {
 // Objects of this version live under a prefix that no namespace's name can equal, apart from the
 // objects of earlier versions, which the bucket's lifecycle rules delete by namespace prefix.
 const OBJECT_PREFIX = 'v2_/';
-// The least recently used entries a round looks at when a store needs bytes: the first round reads
+// The least recently used entries a round looks at when a write needs bytes: the first round reads
 // a few, each of the next four reads four times as many, and every later round reads the last
-// size. A round that drops entries by count reads as many as it drops. Each entry a round looks at
-// costs 7 rows read, and up to 11 when it is the last of the round to name its blob.
+// size. A round that drops entries by count reads as many as it drops, and the last size at most.
+// Each entry a round looks at costs 7 rows read, and up to 11 when it is the last of the round to
+// name its blob. Each entry it drops costs 3 rows written, and 5 with its blob.
 const EVICTION_SCAN = [16, 64, 256, 1024, 4096];
-// How many rounds drop entries for a store: before it reserves, and after it published.
-// - Ten rounds before a reservation look at 25,936 entries in all, more than the 20,000 that a
-//   namespace or the deployment holds by default. A store that needs more gets `503 (capacity)`.
+// How many rounds drop entries for a write: before it reserves, and after it published. A round is
+// one statement and drops 4,096 entries at most.
+// - Ten rounds before a reservation look at 25,936 entries for its bytes, more than the 20,000 that
+//   a namespace or the deployment holds by default, or at up to 4,096 each while the namespace is
+//   over its entry limit too. A write that still doesn't fit gets `503 (capacity)`, and the next
+//   one goes on from there.
+// - Each round drops from one namespace: the write's own, or in a full deployment the one that
+//   holds the most. After the deployment's byte limit was lowered far below what many namespaces
+//   hold, a round can empty one of them and free too little, and a write gets `503 (capacity)`
+//   after far fewer than 25,936 drops.
 // - The rounds after a publication are best effort: the next store continues where they stopped.
+//   They look at 1,360 entries for bytes, and at the ones over an entry limit: one for a store into
+//   a full namespace. The first store after an entry limit was lowered drops 16,384 at most, which
+//   writes 49,152 rows, or 81,920 with a blob each. D1 Free allows 100,000 a day.
 // D1 Free allows 50 queries an invocation, and a batch counts as one query. A store runs 46 at
 // most: 1 reads the namespace, 11 try to reserve, 10 rounds between them take 2 each (the fullest
 // namespace and the drop), 1 publishes, 1 records that the deployment is near a limit, and 4
@@ -951,8 +962,9 @@ export async function cleanup(
     failed('expiry');
   }
 
-  // Stores that failed or stopped before publication. Each left up to two objects. A failed
-  // delete keeps the uploads and their reservations for the next run.
+  // Stores and uploads that failed or stopped, and uploaded blobs that no store took. Each wrote
+  // one object at most, the value or the blob, under one of the two names in its row. A failed
+  // delete keeps the rows and their reservations for the next run.
   try {
     const abandoned = await measured(
       env.INDEX.prepare(`SELECT upload_id, value_object, blob_object FROM uploads

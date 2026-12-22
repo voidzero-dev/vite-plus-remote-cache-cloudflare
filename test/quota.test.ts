@@ -20,7 +20,8 @@ import { measured, Observations } from '../src/observations.ts';
 
 type Harness = Awaited<ReturnType<typeof harness>>;
 const ENTRIES = 5000;
-// The length of a common value: one production deployment averages 669 KB.
+// The length of a long value. One deployment averaged it on Vite+ 1.5.0, which sent values
+// uncompressed: since 1.6.0 they are compressed, and RFC 0003 measured 191 KB at most.
 const VALUE = 669_000;
 const exp = Math.floor(Date.now() / 1000) + 300;
 
@@ -107,6 +108,29 @@ function within(stats: Observations, read: number, written: number, what: string
   const cost = `${what}: ${stats.d1_rows_read} rows read, ${stats.d1_rows_written} written`;
   assert.ok(stats.d1_rows_read <= read, `${cost}, over ${read} read`);
   assert.ok(stats.d1_rows_written <= written, `${cost}, over ${written} written`);
+}
+
+// `h` with a binding that counts its queries as D1 does for an invocation: a batch is one.
+function counting(h: Harness): { h: Harness; queries: () => number } {
+  let queries = 0;
+  const statements = new Map<unknown, D1PreparedStatement>();
+  const wrap = (statement: D1PreparedStatement): D1PreparedStatement => {
+    const wrapped = {
+      bind: (...values: unknown[]) => wrap(statement.bind(...values)),
+      all: () => (queries++, statement.all()),
+      run: () => (queries++, statement.run()),
+    } as unknown as D1PreparedStatement;
+    statements.set(wrapped, statement);
+    return wrapped;
+  };
+  const db = {
+    prepare: (sql: string) => wrap(h.db.prepare(sql)),
+    batch: (batch: D1PreparedStatement[]) => (
+      queries++,
+      h.db.batch(batch.map((statement) => statements.get(statement)!))
+    ),
+  };
+  return { h: { ...h, db } as unknown as Harness, queries: () => queries };
 }
 
 // `db` for a statement that returns nothing: `stats` counts the rows it reads and writes.
@@ -331,6 +355,46 @@ test('a store in a full namespace drops what it must for a fixed number of rows'
     within(await store(h, 'small-at-byte-limit', 0), 400, 9, 'a small store at the byte limit');
     assert.equal(await count(h, 'entries'), ENTRIES);
     assert.equal(await count(h, 'uploads'), 0);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a write that needs every round of eviction stays under the 50 queries of an invocation', async () => {
+  const h = await harness();
+  try {
+    // A full deployment costs a round a query more than a full namespace: it looks for the
+    // namespace that holds the most. `held` entries of 10 bytes fill the deployment.
+    const full = async (held: number, entries: number) => {
+      await h.db.prepare(`DELETE FROM entries`).run();
+      await h.db.prepare(`UPDATE scopes SET entry_limit = 100000 WHERE scope_id = 'test'`).run();
+      await h.db
+        .prepare('UPDATE deployment SET near_limit_at = 0, entry_limit = ?1, byte_limit = ?2')
+        .bind(entries, held * 10)
+        .run();
+      await fill(h, held);
+    };
+    // An upload that needs the bytes of more entries than ten rounds look at: 1 query reads the
+    // namespace, 11 try to reserve, and the rounds take 2 each.
+    await full(26_000, 100_000);
+    const refused = counting(h);
+    await assert.rejects(upload(refused.h, 'archive', 260_000), { status: 503, code: 'capacity' });
+    assert.equal(await count(h, 'entries'), 26_000 - 25_936);
+    assert.equal(refused.queries(), 32);
+    // A store of a value that needs as many: its four rounds look at 1,360 entries.
+    await full(1500, 100_000);
+    const plain = counting(h);
+    await store(plain.h, 'plain', 0, null, 15_000);
+    assert.equal(await count(h, 'entries'), 1500 - 1360 + 1);
+    assert.equal(plain.queries(), 15);
+    // A store that reserves, under a lowered `unreserved`. Ten rounds free the bytes that it
+    // needs, and the entries left are so far over the entry limit that four more rounds drop
+    // 4,096 each at most.
+    await full(35_000, 100);
+    const reserving = counting(h);
+    await store(reserving.h, 'reserving', 218_500, null, 218_500);
+    assert.equal(await count(h, 'entries'), 100);
+    assert.equal(reserving.queries(), 46);
   } finally {
     await h.close();
   }

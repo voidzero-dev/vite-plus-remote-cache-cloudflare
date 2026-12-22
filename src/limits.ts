@@ -60,9 +60,10 @@ export const defaults = {
   // A store whose value is at most this long reserves no bytes and writes no row before its
   // entry, which saves two written rows and a round trip to D1. Until it publishes, its bytes are
   // outside the namespace's byte limit.
-  // - The default is the value limit: no store reserves, and only an upload does. A store's
-  //   body is its value, 4 MiB at most, and values of several hundred KiB are common. They paid
-  //   the two rows on every store while this length was 64 KiB.
+  // - The default is the value limit: no store reserves, and only an upload does. `vp run`
+  //   compresses its values since Vite+ 1.6.0: RFC 0003 measured 9.1 KB at the median, 123 KB at
+  //   the 90th percentile and 191 KB at most. A length of 64 KiB would leave the two rows and the
+  //   round trip to the longer ones.
   // - A deployment that lowers it makes a store of a longer value reserve its length first: the
   //   byte limits then hold while the store is in flight, and Cron finds the object of a store
   //   that failed.
