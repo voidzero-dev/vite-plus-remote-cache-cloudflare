@@ -360,8 +360,13 @@ const SHAREABLE_BLOB = (name: string) =>
 function shareable(name: string): string {
   return `EXISTS (SELECT 1 FROM blobs b WHERE ${SHAREABLE_BLOB(name)})`;
 }
-// How many uploads of one name a store looks at for bytes to take.
-const WAITING_UPLOADS = 4;
+// How many uploads of one name a store looks at for bytes to take: as many as an isolate admits
+// writes at once. Jobs that build one output together upload it under one name, and a store finds
+// its own upload behind every one that started later. Past this number it answers `404` although
+// its bytes have arrived.
+// - The number changes no row read: the statement reads and sorts every upload of the name.
+// - The list is 57 characters an upload at most, 1.8 KB in all.
+const WAITING_UPLOADS = 32;
 // The upload `upload` is one of a blob named `name`, whose bytes a store of namespace `scope` may
 // take once R2 holds them: it reserved under the namespace's present policy and after its last
 // purge, and its lease runs at the time `at`. The time it reserved is the lease's end less its

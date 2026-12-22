@@ -144,7 +144,8 @@ export async function upload(
 // whose object R2 holds, at the length the upload reserved. Null when no upload's bytes wait.
 // - An upload has its row before its bytes arrive, so a row alone doesn't say that they did. R2
 //   keeps an object only of a `put` that completed, so the object does: one `head` for each
-//   upload looked at, which is one for a store that follows its own upload.
+//   upload looked at. A store that follows its own upload needs one, and one more for each upload
+//   of the name that started later and is still on its way.
 async function waitingBytes(
   env: Env,
   uploads: WaitingUpload[],

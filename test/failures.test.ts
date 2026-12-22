@@ -2006,10 +2006,10 @@ test('a store that names a blob whose only upload is still on its way gets 404 a
     assert.deepEqual(await download(h, name), archive);
     assert.equal(await state(h), 'entries=1 blobs=1 uploads=0 garbage=0 charged=12');
 
-    // A store looks at the four newest uploads of a name, and no further: with five on their
-    // way, it asks R2 four times.
+    // A store looks at the 32 newest uploads of a name, and no further: with 33 on their way, it
+    // asks R2 32 times.
     const many = [];
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < 33; i++) {
       const upload = await reserve(
         h.db,
         await getScope(h.db, 'test'),
@@ -2018,18 +2018,24 @@ test('a store that names a blob whose only upload is still on its way gets 404 a
         undefined,
         'many',
       );
-      // Each a minute older than the one before.
+      // Each ten seconds older than the one before.
       await h.db
         .prepare('UPDATE uploads SET lease_until = lease_until - ?1 WHERE upload_id = ?2')
-        .bind(60 * i, upload.upload_id)
+        .bind(10 * i, upload.upload_id)
         .run();
       many.push({ upload_id: upload.upload_id, size: 10 + i, object: upload.blob_object });
     }
     assert.deepEqual(
       (await getScope(h.db, 'test', undefined, 'many')).blob_waiting,
-      many.slice(0, 4),
+      many.slice(0, 32),
     );
-    assert.deepEqual(await naming(h, 'B', 'many'), [404, 'blob_missing', 0, 1, 4]);
+    assert.deepEqual(await naming(h, 'B', 'many'), [404, 'blob_missing', 0, 1, 32]);
+    // The bytes of the tenth have arrived: a store takes them beside nine newer uploads on their
+    // way, for ten questions to R2 and the `put` of its value.
+    await h.bucket.put(many[9]!.object, new Uint8Array(many[9]!.size));
+    const [status, outcome, , , operations] = await naming(h, 'B', 'many');
+    assert.deepEqual([status, outcome, operations], [200, 'stored', 11]);
+    assert.deepEqual(await download(h, 'many'), new Uint8Array(many[9]!.size));
   } finally {
     await h.close();
   }
