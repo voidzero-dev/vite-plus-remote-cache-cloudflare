@@ -394,11 +394,12 @@ const USAGE = `SELECT s.policy_version,
 // What must leave for `scope` to hold `bytes` more: how many bytes, how many entries, and whose.
 // Null when everything fits. A namespace past its own limits drops its own entries. When the
 // deployment as a whole is full, `scope` is null: the namespace that holds the most gives up its
-// least recently used entries.
+// least recently used entries. `own` is the part of `bytes` that only this write needs.
 interface Room {
   scope: string | null;
   bytes: number;
   entries: number;
+  own: number;
 }
 // An entry that eviction leaves alone.
 interface Kept {
@@ -423,11 +424,11 @@ function overflow(scope: string, usage: Usage, bytes: number, published = false)
   const count = usage.entry_count - usage.entry_limit;
   const size = usage.charged_bytes + bytes - usage.byte_limit;
   if (count > 0 || size > 0)
-    return { scope, bytes: Math.max(size, 0), entries: Math.max(count, 0) };
+    return { scope, bytes: Math.max(size, 0), entries: Math.max(count, 0), own: bytes };
   const allSize = usage.deployment_bytes + bytes - usage.deployment_byte_limit;
-  if (allSize > 0) return { scope: null, bytes: allSize, entries: 0 };
+  if (allSize > 0) return { scope: null, bytes: allSize, entries: 0, own: bytes };
   const allCount = usage.deployment_entries - usage.deployment_entry_limit;
-  if (allCount > 0) return { scope: null, bytes: 0, entries: allCount };
+  if (allCount > 0) return { scope: null, bytes: 0, entries: allCount, own: bytes };
   return null;
 }
 
@@ -461,13 +462,18 @@ async function makeRoom(
   keep?: Kept,
 ): Promise<number> {
   const scope = room.scope ?? (await fullest(db, room.bytes > 0, stats));
-  return scope ? evict(db, scope, room.bytes, room.entries, round, stats, keep) : 0;
+  return scope ? evict(db, scope, room, round, stats, keep) : 0;
 }
 
-// Drop the least recently used entries of `scope`: enough to free `bytes`, and `entries` of them at
-// least. Returns how many it dropped. The `release_entry` trigger queues each value object for
-// deletion and drops a blob with the last entry that names it.
-// - The statement reads the first rows of the namespace's index by use, as many as `entries` and
+// Drop the least recently used entries of `scope` that `room` asks for: enough to free its bytes,
+// and its count of them at least. Returns how many it dropped. The `release_entry` trigger queues
+// each value object for deletion and drops a blob with the last entry that names it.
+// - Writes that arrive together each read what all of them added, so `room` can ask for entries
+//   that another write has dropped meanwhile. The statement reads again what is over the limits
+//   when it runs, the namespace's or the deployment's, and drops no more than that: 16 stores into
+//   a namespace at its entry limit would drop 1 + 2 + ... + 16 entries otherwise. A write that is
+//   about to reserve makes room for its own bytes on top, since no other write does.
+// - The statement reads the first rows of the namespace's index by use, as many as the count and
 //   as `round` allows for bytes, so its cost follows what it reads and never what the namespace
 //   holds. `+used_at` keeps the outer ordering from picking another plan.
 // - An entry frees its value. It frees its blob too when no entry of the namespace that names the
@@ -485,21 +491,30 @@ async function makeRoom(
 //   names its blob, so the search takes it for a later entry.
 // - `count` and `sum` share one frame, so SQLite computes both in one pass over the round. Beside
 //   `row_number()`, whose frame differs, the sum takes a pass of its own: 2 rows read per entry.
-// - The rows read may free too little, so a round can free less than `bytes`: the caller checks
-//   and runs another, which reads more.
+// - The rows read may free too little, so a round can free less than `room` asks for: the caller
+//   checks and runs another, which reads more.
 async function evict(
   db: D1Database,
   scope: string,
-  bytes: number,
-  entries: number,
+  room: Room,
   round: number,
   stats?: Observations,
   keep?: Kept,
 ): Promise<number> {
   const scan = Math.max(
-    Math.min(entries, EVICTION_SCAN.at(-1)!),
-    bytes > 0 ? EVICTION_SCAN[Math.min(round, EVICTION_SCAN.length - 1)]! : 0,
+    Math.min(room.entries, EVICTION_SCAN.at(-1)!),
+    room.bytes > 0 ? EVICTION_SCAN[Math.min(round, EVICTION_SCAN.length - 1)]! : 0,
   );
+  // What the namespace or the deployment holds over a limit when the statement runs. The bytes that
+  // uploads reserve count before a reservation, and not after a publication: see `overflow`.
+  const deployment = room.scope === null;
+  const over = (held: string, limit: string) =>
+    deployment
+      ? `(SELECT sum(${held}) FROM scopes) - (SELECT ${limit} FROM deployment)`
+      : `(SELECT ${held} - ${limit} FROM scopes WHERE scope_id = ?1)`;
+  const reserved = keep
+    ? ''
+    : ` + (SELECT coalesce(sum(charged_bytes), 0) FROM uploads${deployment ? '' : ' WHERE scope_id = ?1'})`;
   const { results } = await measured(
     db
       .prepare(`DELETE FROM entries WHERE scope_id = ?1 AND (key, seq) IN (
@@ -523,15 +538,17 @@ async function evict(
               WHERE e.scope_id = ?1 AND NOT (e.scope_id IS ?5 AND e.key IS ?6 AND e.seq IS ?7)
               ORDER BY e.used_at, e.key, e.seq LIMIT ?4)) w)
         WINDOW lru AS (ORDER BY +used_at, key, seq ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING))
-      WHERE freed < ?2 OR earlier < ?3) RETURNING seq`)
+      WHERE (?2 > 0 AND freed < min(?2, ?8 + max(0, ${over('charged_bytes', 'byte_limit')}${reserved})))
+        OR (?3 > 0 AND earlier < min(?3, ${over('entry_count', 'entry_limit')}))) RETURNING seq`)
       .bind(
         scope,
-        bytes,
-        entries,
+        room.bytes,
+        room.entries,
         scan,
         keep?.scope ?? null,
         keep ? binary(keep.key) : null,
         keep?.seq ?? null,
+        room.own,
       )
       .all(),
     stats,
@@ -633,8 +650,9 @@ export async function reserve(
         throw new HttpError(503, 'capacity');
       room = overflow(scope.scope_id, usage, bytes);
       if (!room) unavailable();
-      if (round === RESERVE_ROUNDS || !(await makeRoom(db, room, round, stats)))
-        throw new HttpError(503, 'capacity');
+      if (round === RESERVE_ROUNDS) throw new HttpError(503, 'capacity');
+      // A round that drops nothing found that another write had made the room.
+      await makeRoom(db, room, round, stats);
     } catch (error) {
       if (error instanceof HttpError) throw error;
       unavailable();

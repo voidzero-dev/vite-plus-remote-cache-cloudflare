@@ -113,6 +113,23 @@ function failingStatements(
   });
 }
 
+// A D1 binding whose batches answer once `count` of them ran. Writes that arrive together then all
+// read what every one of them added, before the first of them drops an entry.
+function together(db: D1Database, count: number): D1Database {
+  let ran = 0;
+  let release!: () => void;
+  const all = new Promise<void>((resolve) => (release = resolve));
+  return {
+    prepare: (sql: string) => db.prepare(sql),
+    batch: async (statements: D1PreparedStatement[]) => {
+      const results = await db.batch(statements);
+      if (++ran === count) release();
+      await all;
+      return results;
+    },
+  } as unknown as D1Database;
+}
+
 // What a verified token gives a write: its expiry and its repository.
 const writer = () => ({ exp: Math.floor(Date.now() / 1000) + 300, repository_id: '123' });
 
@@ -2404,6 +2421,81 @@ test('the entries a store drops after its publication free no blob that its new 
     });
     assert.equal(await state(h), 'entries=85 blobs=1 uploads=0 garbage=362 charged=1994');
     assert.deepEqual((await keysOf(h)).slice(0, 2), ['new', 'plain-0017']);
+  } finally {
+    await h.close();
+  }
+});
+
+test('stores that publish together into a full namespace or a full deployment drop one entry for each of them', async () => {
+  const h = await harness();
+  try {
+    const STORES = 16;
+    // `test` holds 60 entries of 10 bytes and `other` 20. Each case fills one limit, and names the
+    // namespace that the stores go to. In a full deployment `test` holds the most, so it gives up
+    // the entries for the stores of `other`.
+    for (const [scope, limit] of [
+      ['test', "UPDATE scopes SET entry_limit = 60 WHERE scope_id = 'test'"],
+      ['test', "UPDATE scopes SET byte_limit = 600 WHERE scope_id = 'test'"],
+      ['other', 'UPDATE deployment SET entry_limit = 80'],
+      ['other', 'UPDATE deployment SET byte_limit = 800'],
+    ] as const) {
+      await h.db.prepare('DELETE FROM entries').run();
+      await h.db.prepare('UPDATE scopes SET entry_limit = 1000, byte_limit = 10000').run();
+      await h.db.prepare('UPDATE deployment SET entry_limit = 1000, byte_limit = 10000').run();
+      await fill(h, 'test', 'old', 60, 10, null, 1000);
+      await fill(h, 'other', 'old', 20, 10, null, 1000);
+      await h.db.prepare(limit).run();
+      const policy = await getScope(h.db, scope);
+      const db = together(h.db, STORES);
+      const added = Array.from({ length: STORES }, (_, i) => `new-${String(i).padStart(2, '0')}`);
+      await Promise.all(
+        added.map((key) =>
+          publish(db, unreserved(policy, writer()), {
+            key: bytes(key),
+            valueSize: 10,
+            blob: null,
+            waiting: null,
+          }),
+        ),
+      );
+      // The 16 entries that `test` used the longest ago left, and every new one stayed.
+      const kept = Array.from({ length: 44 }, (_, i) => `old-${String(i + 17).padStart(4, '0')}`);
+      assert.deepEqual(
+        await keysOf(h, 'test'),
+        scope === 'test' ? [...added, ...kept] : kept,
+        limit,
+      );
+      assert.equal((await counts(h)).entries, 80, limit);
+      assert.equal((await counts(h)).charged, 800, limit);
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('uploads that reserve together in a namespace over a lowered byte limit drop the excess once, and the room of each upload', async () => {
+  const h = await harness();
+  try {
+    // 40 entries of 10 bytes, 10 more than the lowered limit takes. Each of 4 uploads finds the
+    // namespace 100 bytes over its limit and needs 10 more.
+    await fill(h, 'test', 'old', 40, 10, null, 1000);
+    await h.db.prepare("UPDATE scopes SET byte_limit = 300 WHERE scope_id = 'test'").run();
+    const policy = await getScope(h.db, 'test');
+    const db = together(h.db, 4);
+    await Promise.all(
+      ['a', 'b', 'c', 'd'].map((name) => reserve(db, policy, writer(), 10, undefined, name)),
+    );
+    assert.equal(await state(h), 'entries=26 blobs=0 uploads=4 garbage=14 charged=300');
+    // An empty blob needs no room of its own. Beside an upload that makes the room for both, it
+    // finds nothing left to drop, and reserves.
+    await h.db.prepare("UPDATE scopes SET byte_limit = 250 WHERE scope_id = 'test'").run();
+    const lowered = await getScope(h.db, 'test');
+    const pair = together(h.db, 2);
+    await Promise.all([
+      reserve(pair, lowered, writer(), 0, undefined, 'e'),
+      reserve(pair, lowered, writer(), 0, undefined, 'f'),
+    ]);
+    assert.equal(await state(h), 'entries=21 blobs=0 uploads=6 garbage=19 charged=250');
   } finally {
     await h.close();
   }
