@@ -11,7 +11,7 @@ import { Observations } from './observations.ts';
 const keys = githubKeys();
 const admission = new Admission();
 
-export default {
+const handler = {
   async fetch(request, env, ctx) {
     const started = Date.now();
     const id = crypto.randomUUID();
@@ -51,7 +51,11 @@ export default {
       release = await admission.acquire(operation === 'store', deadline.abortSignal);
       const scope = await deadline.run(getScope(env.INDEX, scopeId, stats));
       if (operation === 'store') {
-        identity = await deadline.run(authorize(request, scope, keys));
+        // The keys this loads serve the whole isolate, so the load finishes even when its client
+        // disconnects.
+        const authorized = authorize(request, scope, keys);
+        ctx.waitUntil(authorized.catch(() => {}));
+        identity = await deadline.run(authorized);
         response = await store(request, env, ctx, scope, identity, limits, deadline, stats);
         outcome = 'stored';
       } else if (operation === 'fetch') {
@@ -113,6 +117,16 @@ export default {
             : {}),
         }),
       );
+    return response;
+  },
+} satisfies ExportedHandler<Env>;
+
+export default {
+  fetch(request, env, ctx) {
+    const response = handler.fetch(request, env, ctx);
+    // The runtime cancels a request whose client disconnects. The handler must still reach its
+    // `finally`, which releases the slot.
+    ctx.waitUntil(response);
     return response;
   },
   async scheduled(_event, env) {
