@@ -1,0 +1,38 @@
+name: Version 2 staging probe
+
+# Lives on this branch only and is never merged. A push to the branch, or a re-run, writes to the
+# standing version 2 staging with this run's own GitHub token. No Cloudflare credentials.
+on:
+  push:
+    branches: [probe/v2-staging]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: v2-staging-probe
+  cancel-in-progress: false
+
+jobs:
+  probe:
+    name: Store and read with a branch's push token
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: voidzero-dev/setup-vp@18364cd6654b7cbd8e66ce9e864c858e19681f28 # v1.23.1
+        with:
+          node-version-file: .node-version
+          cache: true
+          cache-save: false
+          run-install: |
+            - args: ['--frozen-lockfile', '--ignore-scripts']
+      - run: node_modules/.bin/vpx scripts/probe.ts
+        env:
+          PROBE_ENDPOINT: https://vp-remote-cache-v2-staging.voidzero-docs.workers.dev/projects/remote-cache
+          PROBE_DEPLOYMENT: 2987d73de9bdc90efe4ef95da209a97fbd4e9509
