@@ -2,12 +2,13 @@ import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { URL } from 'node:url';
 import { test, vi } from 'vite-plus/test';
-import { cloudflareAdmin } from '../scripts/ci.ts';
+import { cloudflareAdmin, settingsFrom, stagingTarget } from '../scripts/ci.ts';
 import { deployTarget, runContext, type Target } from '../scripts/ci/deploy.ts';
 import { removeDeployment, type Objects } from '../scripts/ci/remove.ts';
 import { parseRepositories, production, productionTarget } from '../scripts/ci/production.ts';
+import { seed, type Admin } from '../scripts/e2e/fixtures.ts';
 import { readTemplate, type Config, type OperatorIO } from '../scripts/operator.ts';
-import { harness } from './helpers.ts';
+import { harness, policies, reaching, versionOne } from './helpers.ts';
 
 const sha = 'a'.repeat(40);
 const deployment = `${sha}-42-1`;
@@ -55,6 +56,7 @@ test('CI deployments set up every namespace before one Worker deployment and pre
     deploymentId: deployment,
   });
   const repositories: Record<string, number> = { 'acme/one': 1, 'acme/two': 2 };
+  let lookups = 0;
   let config: Config | undefined;
   let migrated = false;
   const log: string[] = [];
@@ -80,6 +82,7 @@ test('CI deployments set up every namespace before one Worker deployment and pre
       throw new Error(`Unexpected API request: ${path}`);
     },
     async github(repository) {
+      lookups++;
       return {
         id: repositories[repository],
         full_name: repository,
@@ -184,38 +187,34 @@ test('CI deployments set up every namespace before one Worker deployment and pre
     assert.deepEqual(deploys(), ['prepare', 'deploy --mode']);
     assert.equal(retry.endpoints[1]!.enabled, false);
 
+    // What refuses one of the namespaces stops the run before the first setup migrates the
+    // database: a namespace that belongs to another repository, and a repository that GitHub
+    // doesn't know.
     log.length = 0;
     repositories['acme/two'] = 3;
     await assert.rejects(run(), /different repository/);
-    assert.deepEqual(deploys(), []);
+    delete repositories['acme/two'];
+    await assert.rejects(run(), /Invalid GitHub IDs/);
+    assert.deepEqual([...log], []);
 
     log.length = 0;
     await assert.rejects(run({ subdomain: 'other' }), /Workers subdomain/);
     assert.deepEqual([...log], []);
 
-    // verify runs before setup changes anything and again right before prepare.
+    // `verify` runs once, after the lookups and before setup changes anything. Past that moment the
+    // run finishes: a run that stops after a migration leaves the earlier Worker on the new schema.
     repositories['acme/two'] = 2;
     log.length = 0;
+    lookups = 0;
     await run({
       async verify() {
-        log.push('verify');
+        log.push(`verify after ${lookups} lookups`);
       },
     });
-    assert.equal(log[0], 'verify');
-    assert.equal(log[log.indexOf('prepare') - 1], 'verify');
-
-    // A branch that advances after the first check stops the deployment before prepare.
-    log.length = 0;
-    let checks = 0;
-    await assert.rejects(
-      run({
-        async verify() {
-          if (++checks > 1) throw new Error('main advanced');
-        },
-      }),
-      /main advanced/,
-    );
-    assert.deepEqual(deploys(), []);
+    assert.equal(log[0], 'verify after 2 lookups');
+    assert.equal(log.filter((entry) => entry.startsWith('verify')).length, 1);
+    // Setup got the answers of those lookups.
+    assert.equal(lookups, 2);
 
     // A stale run stops before setup changes anything.
     log.length = 0;
@@ -228,6 +227,81 @@ test('CI deployments set up every namespace before one Worker deployment and pre
       /stale run/,
     );
     assert.deepEqual(log, []);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a production deployment moves version 1 to this version and keeps its policies', async () => {
+  const h = await harness({
+    initializeDatabase: false,
+    namespaces: ['one', 'two', 'three'],
+    deploymentId: deployment,
+  });
+  let config: Config | undefined;
+  let deployed: Config | undefined;
+  const steps: string[] = [];
+  const io: OperatorIO = {
+    async api(path, _method, body) {
+      if (path === '/workers/subdomain') return { subdomain: 'team' };
+      if (path.startsWith('/d1/database?')) return [{ name: production.name, uuid: database }];
+      if (!path.endsWith('/query')) return { domains: [], enabled: false };
+      const { sql, params } = body as { sql: string; params: (string | number | null)[] };
+      return [
+        await h.db
+          .prepare(sql)
+          .bind(...params)
+          .all(),
+      ];
+    },
+    async github(repository) {
+      return {
+        id: { 'acme/one': 1, 'acme/two': 2 }[repository],
+        full_name: repository,
+        owner: { id: 456 },
+        private: false,
+        visibility: 'public',
+      };
+    },
+    async cf(args) {
+      steps.push(args.slice(0, 2).join(' '));
+      if (args[1] === 'migrations') await h.migrate();
+      if (args[0] === 'deploy') deployed = config;
+    },
+    async readConfig() {
+      return structuredClone(config!);
+    },
+    async writeConfig(value) {
+      config = structuredClone(value);
+    },
+    async lifecycle() {},
+    print() {},
+  };
+  try {
+    await versionOne(h, `https://${production.name}.team.workers.dev`);
+    const before = await policies(h);
+    // The list agrees with the policies: `three` was withdrawn, so it is not listed.
+    const list = '{ "one": { "repository": "acme/one", "pullRequests": true }, "two": "acme/two" }';
+    const { endpoints } = await deployTarget(
+      productionTarget(dispatch, production, list, async () => sha),
+      { deployment },
+      io,
+      reaching(h),
+      async () => {},
+    );
+    assert.deepEqual(steps, ['d1 migrations', 'd1 migrations', 'deploy --mode']);
+    assert.deepEqual(
+      endpoints.map(({ namespace, enabled }) => [namespace, enabled]),
+      [
+        ['one', true],
+        ['two', true],
+      ],
+    );
+    assert.deepEqual(await policies(h), before);
+    assert.deepEqual((await h.db.prepare('PRAGMA foreign_key_check').all()).results, []);
+    assert.equal(deployed!.ratelimits![0]!.name, 'READS');
+    assert.deepEqual(deployed!.ratelimits![0]!.simple, { limit: 6000, period: 60 });
+    assert.deepEqual(JSON.parse(deployed!.vars['NAMESPACES']!).sort(), ['one', 'three', 'two']);
   } finally {
     await h.close();
   }
@@ -253,7 +327,11 @@ test('production deploys only the commit main points to when it checks', async (
     heads.shift()!,
   );
   await target.verify!();
-  await assert.rejects(target.verify!(), /refs\/heads\/main is at b{40}.*revert/);
+  // A revert is the way back only while no migration changed the schema.
+  await assert.rejects(
+    target.verify!(),
+    /refs\/heads\/main is at b{40}.*revert.*migration.*0004.*docs\/e2e-plan\.md/,
+  );
 });
 
 test('production repository lists map namespaces to public owner/repo names', () => {
@@ -291,6 +369,7 @@ test('production repository lists map namespaces to public owner/repo names', ()
 });
 
 // The production prepare step against the harness database, with every other operator call refused.
+// `head` is the commit that main points to then: the run's own unless given.
 async function productionDatabase() {
   const h = await harness();
   const config = await readTemplate();
@@ -317,8 +396,8 @@ async function productionDatabase() {
     lifecycle: unexpected,
     print: (message) => printed.push(message),
   };
-  const prepare = (repositories: string) =>
-    productionTarget(dispatch, production, repositories).prepare!(config, io);
+  const prepare = (repositories: string, head = async () => sha) =>
+    productionTarget(dispatch, production, repositories, head).prepare!(config, io);
   return { h, printed, prepare };
 }
 
@@ -392,6 +471,121 @@ test('production deployments accept pull request uploads only for opted-in names
       { scope_id: 'test', pull_requests: 0, policy_version: 3 },
     ]);
     assert.deepEqual(printed, ['Disabled pull request uploads for namespace test']);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a production deployment switches nothing back on once main has moved, and still finishes', async () => {
+  const { h, printed, prepare } = await productionDatabase();
+  const list = '{ "test": { "repository": "owner/repo", "pullRequests": true } }';
+  try {
+    // An operator withdrew `test` and its opt-in by hand while the run was under way, and the
+    // commit that removes them from the list reached main.
+    await h.db
+      .prepare(
+        `UPDATE scopes SET enabled = (scope_id = 'other'), writes_enabled = (scope_id = 'other'),
+        pull_requests = (scope_id = 'other')`,
+      )
+      .run();
+    const heads = [
+      async () => 'b'.repeat(40),
+      async () => {
+        throw new Error('GitHub is unreachable');
+      },
+    ];
+    for (const head of heads) {
+      printed.length = 0;
+      await prepare(list, head);
+      assert.match(printed[0]!, /switches no namespace or pull request opt-in back on/);
+      assert.deepEqual(
+        (await policies(h)).map((row) => [
+          row['scope_id'],
+          row['enabled'],
+          row['writes_enabled'],
+          row['pull_requests'],
+        ]),
+        [
+          ['other', 0, 0, 0],
+          ['test', 0, 0, 0],
+        ],
+      );
+    }
+  } finally {
+    await h.close();
+  }
+});
+
+test('a staging deployment sets the counters from the rows, whatever an interrupted run left', async () => {
+  const h = await harness({ initializeDatabase: false });
+  const settings = settingsFrom({
+    REMOTE_CACHE_WORKERS_SUBDOMAIN: 'team',
+    GITHUB_REPOSITORY: 'owner/repo',
+    GITHUB_REPOSITORY_ID: '123',
+    GITHUB_SHA: sha,
+    GITHUB_RUN_ID: '42',
+    GITHUB_RUN_ATTEMPT: '1',
+    GITHUB_EVENT_NAME: 'push',
+    GITHUB_REF: 'refs/heads/main',
+    REMOTE_CACHE_DEFAULT_BRANCH: 'main',
+  });
+  const config = await readTemplate();
+  config.name = settings.name;
+  config.d1_databases[0]!.database_name = settings.name;
+  config.r2_buckets[0]!.bucket_name = settings.name;
+  const all = async (sql: string, params: (string | number | null)[] = []) =>
+    h.db
+      .prepare(sql)
+      .bind(...params)
+      .all();
+  let fail = false;
+  const admin: Admin = {
+    async sql(sql, params) {
+      if (fail && sql.startsWith('INSERT INTO entries')) throw new Error('Injected API error');
+      return (await all(sql, params)).results;
+    },
+    async put() {},
+    async delete() {},
+    exists: async () => true,
+  };
+  let written = 0;
+  const io = {
+    async api(_path: string, _method: string, body: { sql: string; params: string[] }) {
+      const result = await all(body.sql, body.params);
+      written += result.meta.rows_written;
+      return [result];
+    },
+  } as unknown as OperatorIO;
+  const prepare = () => stagingTarget(settings).prepare!(config, io);
+  const counters = async () =>
+    (await all('SELECT scope_id, entry_count, charged_bytes FROM scopes ORDER BY scope_id'))
+      .results;
+  try {
+    await h.migrate();
+    await all(
+      `INSERT INTO scopes (scope_id, endpoint, repository, repository_id, repository_owner_id)
+      VALUES ('e2e', ?, 'owner/repo', '123', '456')`,
+      [`${settings.origin}/projects/e2e`],
+    );
+    await prepare();
+    // Two entries share one blob. The run that seeds the third stops after it charged it.
+    const [value, blob] = [new Uint8Array(5), new Uint8Array(7)];
+    await seed(admin, 'manual', 'one', value, blob);
+    await seed(admin, 'manual', 'two', value, blob);
+    fail = true;
+    await assert.rejects(seed(admin, 'manual', 'three', value), /Injected/);
+    assert.equal((await counters())[2]!['entry_count'], 3);
+    written = 0;
+    await prepare();
+    assert.deepEqual(await counters(), [
+      { scope_id: 'e2e', entry_count: 0, charged_bytes: 0 },
+      { scope_id: 'limited', entry_count: 0, charged_bytes: 0 },
+      { scope_id: 'manual', entry_count: 2, charged_bytes: 17 },
+      { scope_id: 'other', entry_count: 0, charged_bytes: 0 },
+    ]);
+    // The switches' own statement sets the counters, so they cost no row more: the deployment's
+    // row, and each namespace's row and its new policy version.
+    assert.equal(written, 9);
   } finally {
     await h.close();
   }

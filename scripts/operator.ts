@@ -134,7 +134,7 @@ function identifier(value: string | undefined): string {
   return value;
 }
 
-interface Repository {
+export interface Repository {
   name: string;
   id: string;
   owner: string;
@@ -334,6 +334,9 @@ export async function runOperator(
     database: Config['d1_databases'][number];
     bucket: Config['r2_buckets'][number];
   },
+  // The repository of every namespace that the caller sets up, as GitHub answered. Each setup then
+  // checks them all against the database before it changes anything, and asks GitHub nothing.
+  repositories: ReadonlyMap<string, Repository> = new Map(),
 ): Promise<void> {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -386,7 +389,7 @@ export async function runOperator(
     if (name.length < 3 || name.endsWith('-'))
       throw new Error('Use a deployment name of 3–63 characters that ends with a letter or digit');
     const namespace = identifier(values.namespace);
-    const repo = await resolveRepository(io, text(values.repo));
+    const repo = repositories.get(namespace) ?? (await resolveRepository(io, text(values.repo)));
     const origin = new URL(text(values.origin));
     if (
       origin.protocol !== 'https:' ||
@@ -430,9 +433,12 @@ export async function runOperator(
       );
       if (scopes.some((row) => new URL(text(row['endpoint'])).origin !== origin.origin))
         throw new Error('Use a separate deployment for a different public origin');
-      const prior = scopes.find((row) => row['scope_id'] === namespace);
-      if (prior && prior['repository_id'] !== repo.id)
-        throw new Error('Use a new namespace for a different repository');
+      const claimed = new Map([...repositories, [namespace, repo]]);
+      for (const row of scopes) {
+        const repository = claimed.get(text(row['scope_id']));
+        if (repository && repository.id !== row['repository_id'])
+          throw new Error('Use a new namespace for a different repository');
+      }
     }
     const bucketName = resources?.bucket.bucket_name ?? name;
     await ensurePrivateBucket(io, bucketName, !resources);

@@ -6,10 +6,12 @@ import {
   deployCommand,
   operatorIO,
   query,
+  resolveRepository,
   runOperator,
   updateLifecycle,
   type Config,
   type OperatorIO,
+  type Repository,
 } from '../operator.ts';
 
 export interface RunContext {
@@ -53,7 +55,7 @@ export interface Target {
   // Namespace to public GitHub owner/repository.
   bindings: Readonly<Record<string, string>>;
   setupArgs?: string[];
-  // Runs before setup changes anything and again just before prepare. Throw to stop the deployment.
+  // Runs once, right before setup changes anything. Throw to stop the deployment.
   verify?(): Promise<void>;
   // Runs after every namespace is set up, before the Worker deployment.
   prepare?(config: Config, io: OperatorIO): Promise<void>;
@@ -95,6 +97,16 @@ export async function deployTarget(
       await io.writeConfig(config);
     },
   };
+  // The first setup migrates the database, and the Worker is deployed after the last one. A run
+  // that stops in between leaves the earlier Worker on the new schema, which can break all its
+  // requests until a run finishes. Whatever can refuse this run therefore comes before the first
+  // setup: the lookup of each repository, `verify`, and setup's own check of every namespace.
+  // `verify` doesn't run again after the migration. A commit that reaches the branch during the run
+  // needs a run of its own either way, and the workflow starts that one when this one has ended.
+  // Production's `prepare` reads the branch again and stops nothing: see there.
+  const repositories = new Map<string, Repository>();
+  for (const namespace of namespaces)
+    repositories.set(namespace, await resolveRepository(io, target.bindings[namespace]!));
   await target.verify?.();
   for (const namespace of namespaces)
     await runOperator(
@@ -113,9 +125,10 @@ export async function deployTarget(
         ...(target.setupArgs ?? []),
       ],
       setupIO,
+      undefined,
+      repositories,
     );
   const config = await io.readConfig();
-  await target.verify?.();
   await target.prepare?.(config, io);
   // `prepare` may add namespaces that setup never saw. Each gets its lifecycle rule.
   await updateLifecycle(io, config);

@@ -8,6 +8,7 @@ import {
   runContext,
   type Deployment,
   type RunContext,
+  type Target,
 } from './ci/deploy.ts';
 import { CHECK_HEADER, cpuLines, leave, startTail, summarize, type Tail } from './ci/cpu.ts';
 import { productionTarget } from './ci/production.ts';
@@ -230,57 +231,63 @@ export function githubTokens(
   };
 }
 
-async function deploy(settings: Settings): Promise<Deployment> {
-  const result = await deployTarget(
-    {
-      name: settings.name,
-      subdomain: settings.subdomain,
-      profile: settings.profile,
-      bindings: { e2e: settings.repository },
-      setupArgs: ['--retention-days', '1', '--byte-limit', '2000000000', '--entry-limit', '1000'],
-      async prepare(config, io) {
-        checkConfig(config, settings);
-        const existing = await query(
-          io,
-          config,
-          'SELECT scope_id, repository_id, endpoint FROM scopes',
-        );
-        if (
-          existing.some(
-            (scope) =>
-              !['e2e', 'other', 'manual', 'limited'].includes(String(scope['scope_id'])) ||
-              scope['repository_id'] !== settings.repositoryId ||
-              scope['endpoint'] !== `${settings.origin}/projects/${String(scope['scope_id'])}`,
-          )
+// Shared staging, or a pull request's own deployment: the verification namespaces, with the policy
+// and the counters that every run starts from.
+export function stagingTarget(settings: Settings): Target {
+  return {
+    name: settings.name,
+    subdomain: settings.subdomain,
+    profile: settings.profile,
+    bindings: { e2e: settings.repository },
+    setupArgs: ['--retention-days', '1', '--byte-limit', '2000000000', '--entry-limit', '1000'],
+    async prepare(config, io) {
+      checkConfig(config, settings);
+      const existing = await query(
+        io,
+        config,
+        'SELECT scope_id, repository_id, endpoint FROM scopes',
+      );
+      if (
+        existing.some(
+          (scope) =>
+            !['e2e', 'other', 'manual', 'limited'].includes(String(scope['scope_id'])) ||
+            scope['repository_id'] !== settings.repositoryId ||
+            scope['endpoint'] !== `${settings.origin}/projects/${String(scope['scope_id'])}`,
         )
-          throw new Error(
-            'CI resources must contain only this repository’s verification namespaces',
-          );
-        // `limited` holds no data: it takes the flood of the check of the read limit.
-        for (const scope of ['other', 'manual', 'limited'])
-          await query(
-            io,
-            config,
-            `INSERT INTO scopes
-    (scope_id, endpoint, repository, repository_id, repository_owner_id, retention_seconds)
-    SELECT ?, ?, repository, repository_id, repository_owner_id, 86400 FROM scopes WHERE scope_id = 'e2e'
-    ON CONFLICT(scope_id) DO NOTHING`,
-            [scope, `${settings.origin}/projects/${scope}`],
-          );
-        // Recover policy changes left by an interrupted e2e run. These resources belong to CI only.
-        await query(io, config, 'UPDATE deployment SET enabled = 1, writes_enabled = 1');
-        // A namespace takes no pull request uploads by default. PR runs check that a pull request
-        // token stores, and that it can't once the namespace turns them off, so turn them on.
+      )
+        throw new Error('CI resources must contain only this repository’s verification namespaces');
+      // `limited` holds no data: it takes the flood of the check of the read limit.
+      for (const scope of ['other', 'manual', 'limited'])
         await query(
           io,
           config,
-          `UPDATE scopes SET enabled = 1, writes_enabled = 1, pull_requests = 1,
-    byte_limit = 2000000000, entry_limit = 1000`,
+          `INSERT INTO scopes
+    (scope_id, endpoint, repository, repository_id, repository_owner_id, retention_seconds)
+    SELECT ?, ?, repository, repository_id, repository_owner_id, 86400 FROM scopes WHERE scope_id = 'e2e'
+    ON CONFLICT(scope_id) DO NOTHING`,
+          [scope, `${settings.origin}/projects/${scope}`],
         );
-      },
+      // Recover policy changes left by an interrupted e2e run. These resources belong to CI only.
+      await query(io, config, 'UPDATE deployment SET enabled = 1, writes_enabled = 1');
+      // A namespace takes no pull request uploads by default. PR runs check that a pull request
+      // token stores, and that it can't once the namespace turns them off, so turn them on.
+      // `seed` charges a namespace in one call and inserts the rows in later ones. A run that
+      // stopped in between left the counters too high for good, so set them from the rows.
+      await query(
+        io,
+        config,
+        `UPDATE scopes SET enabled = 1, writes_enabled = 1, pull_requests = 1,
+    byte_limit = 2000000000, entry_limit = 1000,
+    (entry_count, charged_bytes) = (SELECT count(*), coalesce(sum(value_size), 0) +
+      (SELECT coalesce(sum(size), 0) FROM blobs WHERE blobs.scope_id = scopes.scope_id)
+      FROM entries WHERE entries.scope_id = scopes.scope_id)`,
+      );
     },
-    settings,
-  );
+  };
+}
+
+async function deploy(settings: Settings): Promise<Deployment> {
+  const result = await deployTarget(stagingTarget(settings), settings);
   const fixture = await seedManual(cloudflareAdmin(result.config), settings.deployment);
   await mkdir(resultsDir, { recursive: true });
   await writeFile(new URL('manual-fetch.cbor', resultsDir), encode({ keys: [fixture.key] }));
@@ -348,9 +355,9 @@ async function verify(settings: Settings): Promise<void> {
       // Shared staging has a byte budget that other runs use, so the maximum payloads run on a
       // deployment of the pull request's own only.
       full: settings.isolated !== undefined,
-      // A pull request's own deployment was created a moment ago, and Cloudflare's edge answers
-      // in its place now and then for about half a minute.
-      ...(settings.isolated === undefined ? {} : { settleMs: 30000 }),
+      // The deployment is a moment old. For about half a minute an edge server can still answer
+      // with the previous one, or in the place of a Worker that was just created.
+      settleMs: 30000,
       cron: false,
       ...(limit === undefined ? {} : { readLimit: limit }),
       async record(value) {

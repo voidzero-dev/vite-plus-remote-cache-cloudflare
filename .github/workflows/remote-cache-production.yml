@@ -21,8 +21,10 @@ jobs:
       url: ${{ steps.deploy.outputs.url }}
     steps:
       # A re-run deploys its original commit, including that commit's repository list and pull
-      # request opt-ins. Deploy only the current main head; roll back by reverting on main. This
-      # step fails early; `ci:deploy` checks again right before it changes production.
+      # request opt-ins. Deploy only the current main head; roll back by reverting on main, which
+      # can't go back past a migration that changes the schema (docs/e2e-plan.md, "Production
+      # deployment"). This step fails early; `ci:deploy` checks again right before it changes
+      # production.
       - name: Check that main still points to this commit
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
@@ -32,7 +34,9 @@ jobs:
             if (data.commit.sha !== context.sha) {
               core.setFailed(
                 `${branch} is at ${data.commit.sha}, but this run would deploy ${context.sha}. ` +
-                  `To roll back, revert the change on ${branch} and run the workflow again.`,
+                  `To roll back, revert the change on ${branch} and run the workflow again. ` +
+                  `A revert can't go back past a migration that changes the schema, such as 0004: ` +
+                  `see docs/e2e-plan.md, "Production deployment".`,
               );
             }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
