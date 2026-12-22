@@ -6,6 +6,7 @@ import {
   jwtVerify,
   type JWTVerifyGetKey,
   type JWTPayload,
+  type ProtectedHeaderParameters,
 } from 'jose';
 import { HttpError, unavailable } from './errors.ts';
 import { Deadline, readBody } from './streams.ts';
@@ -13,6 +14,9 @@ import type { Scope } from './database.ts';
 
 export const ISSUER = 'https://token.actions.githubusercontent.com';
 export const JWKS_URL = `${ISSUER}/.well-known/jwks`;
+
+// How long a request for GitHub's keys may take.
+const KEYS_MS = 5000;
 
 export function githubKeys(): JWTVerifyGetKey {
   // Only reusable public-key cache state lives across requests. Failed refreshes
@@ -22,41 +26,42 @@ export function githubKeys(): JWTVerifyGetKey {
   // that needs keys while a fetch runs calls this too. They share one fetch per 30
   // seconds instead of failing on the cooldown: a request that arrives during a fetch
   // waits for it, polling with its own timer so no request resolves another's promise,
-  // then reuses the body it fetched. A fetch whose request was cancelled without
-  // finishing stops counting as running after its five-second timeout.
-  let lastAttempt = -Infinity;
+  // then reuses the body it fetched. A fetch that hasn't ended half a second after its
+  // deadline never will: the runtime dropped the request that made it. It didn't fail
+  // either, so it has no cooldown, and the next request that needs keys fetches them.
+  let failedAt = -Infinity;
   let fetchingSince: number | undefined;
   let fetched: { body: Uint8Array; at: number } | undefined;
   const json = (body: Uint8Array) =>
     new Response(body.slice(), { headers: { 'Content-Type': 'application/json' } });
   return createRemoteJWKSet(new URL(JWKS_URL), {
-    timeoutDuration: 5000,
     cooldownDuration: 30_000,
     cacheMaxAge: 10 * 60_000,
     [customFetch]: async (url, options) => {
-      const deadline = new Deadline(5000, options.signal);
+      while (fetchingSince !== undefined && Date.now() - fetchingSince < KEYS_MS + 500)
+        await new Promise((resolve) => setTimeout(resolve, 25));
+      if (fetched && Date.now() - fetched.at < 30_000) return json(fetched.body);
+      if (Date.now() - failedAt < 30_000) unavailable();
+      const started = (fetchingSince = Date.now());
+      // jose's own signal counts the wait for another request's fetch too.
+      const deadline = new Deadline(KEYS_MS);
       try {
-        while (fetchingSince !== undefined && Date.now() - fetchingSince < 5000)
-          await deadline.run(new Promise((resolve) => setTimeout(resolve, 25)));
-        if (fetched && Date.now() - fetched.at < 30_000) return json(fetched.body);
-        if (Date.now() - lastAttempt < 30_000) unavailable();
-        lastAttempt = fetchingSince = Date.now();
-        try {
-          const response = await deadline.run(fetch(url, options));
-          if (response.status !== 200) {
-            void response.body?.cancel();
-            unavailable();
-          }
-          const bytes = await readBody(response.body, 64 * 1024, deadline);
-          fetched = { body: bytes, at: Date.now() };
-          return json(bytes);
-        } finally {
-          fetchingSince = undefined;
+        const response = await deadline.run(
+          fetch(url, { ...options, signal: deadline.abortSignal }),
+        );
+        if (response.status !== 200) {
+          void response.body?.cancel();
+          unavailable();
         }
+        const bytes = await readBody(response.body, 64 * 1024, deadline);
+        fetched = { body: bytes, at: Date.now() };
+        return json(bytes);
       } catch {
+        failedAt = started;
         unavailable();
       } finally {
         deadline.dispose();
+        fetchingSince = undefined;
       }
     },
   });
@@ -122,9 +127,15 @@ async function verified(
   token: string,
   keys: JWTVerifyGetKey,
 ): Promise<JWTPayload & { exp: number }> {
+  let header: ProtectedHeaderParameters;
+  try {
+    header = decodeProtectedHeader(token);
+  } catch {
+    // The first part is no JSON object.
+    throw new HttpError(401, 'invalid_token');
+  }
   let payload: JWTPayload;
   try {
-    const header = decodeProtectedHeader(token);
     if (
       header.alg !== 'RS256' ||
       typeof header.kid !== 'string' ||

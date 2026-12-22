@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict';
 import { connect } from 'node:net';
-import { test } from 'vite-plus/test';
+import { test, vi } from 'vite-plus/test';
 import { encode } from 'cborg';
+import { exportJWK, generateKeyPair } from 'jose';
 import {
   harness,
   bytes,
@@ -34,6 +35,8 @@ import { defaults, objectAge, type Limits } from '../src/limits.ts';
 import { Deadline } from '../src/streams.ts';
 import { Observations } from '../src/observations.ts';
 import { Admission } from '../src/admission.ts';
+import worker from '../src/index.ts';
+import { githubKeys } from '../src/auth.ts';
 import { errorResponse, HttpError } from '../src/errors.ts';
 
 type Harness = Awaited<ReturnType<typeof harness>>;
@@ -1395,10 +1398,11 @@ test('a cleanup run expires and removes at most GC_BATCH_SIZE rows, and deletes 
 test('a store or an upload without a stated length is refused with 411 before it reads a row or writes an object', async () => {
   const h = await harness({ log: true });
   try {
-    for (const refused of [
-      await h.store(bytes('A'), bytes('value'), undefined, { unsized: true }),
-      await h.upload('archive', bytes('archive'), { unsized: true }),
+    for (const send of [
+      () => h.store(bytes('A'), bytes('value'), undefined, { unsized: true }),
+      () => h.upload('archive', bytes('archive'), { unsized: true }),
     ]) {
+      const refused = await send();
       assert.equal(refused.status, 411);
       assert.equal(await refused.text(), 'Length required');
       // The request's headers say that it can't succeed, so it ends before its first query.
@@ -2741,6 +2745,58 @@ test('a store succeeds when recording that the deployment is near a limit fails,
   }
 });
 
+test('a fetch succeeds when recording its use fails, logs the failure, and the next fetch records the use', async () => {
+  const h = await harness();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  // The stream of a response in workerd, which Node lacks.
+  vi.stubGlobal(
+    'FixedLengthStream',
+    class extends TransformStream {
+      constructor() {
+        super();
+      }
+    },
+  );
+  const deadline = new Deadline(10000);
+  try {
+    const original = await bindings(h);
+    assert.equal(await statusOf(h.store(bytes('A'), bytes('value'))), 200);
+    // The recorded use is older than half the retention of a week.
+    await h.db.prepare('UPDATE entries SET used_at = unixepoch() - 4 * 86400').run();
+    const fetched = async (index: D1Database) => {
+      const after: Promise<unknown>[] = [];
+      const response = await fetchEntries(
+        fetchRequest(bytes('A')),
+        { ...original, INDEX: index },
+        { waitUntil: (promise) => after.push(promise) },
+        'test',
+        defaults,
+        deadline,
+        new Observations(),
+      );
+      const { results } = await decodeResponse(response);
+      assert.deepEqual(results[0].entries, [{ value: bytes('value'), blob: null }]);
+      await Promise.all(after);
+      const row = await h.db
+        .prepare('SELECT unixepoch() - used_at AS age FROM entries')
+        .first<{ age: number }>();
+      return row!.age;
+    };
+    const failing = failingStatements(original.INDEX, (sql) => sql.startsWith('UPDATE entries'));
+    assert.ok((await fetched(failing)) >= 4 * 86400);
+    assert.deepEqual(warn.mock.calls, [
+      [JSON.stringify({ operation: 'fetch', error: 'record_use_failed' })],
+    ]);
+    assert.ok((await fetched(original.INDEX)) < 60);
+    assert.equal(warn.mock.calls.length, 1);
+  } finally {
+    deadline.dispose();
+    vi.unstubAllGlobals();
+    warn.mockRestore();
+    await h.close();
+  }
+});
+
 test('a D1 failure is a 503, and a publication that fails adds no entry', async () => {
   const h = await harness();
   try {
@@ -3726,6 +3782,248 @@ test('a Worker serves 32 writes at once and makes the next one wait for a slot, 
     );
   } finally {
     await h.close();
+  }
+});
+
+// A deployment has the flags of `wrangler.jsonc`, with which a request's signal fires when its
+// client leaves. One whose configuration is older than that flag gets no signal.
+const deployments = [
+  { signal: true, name: 'with a request signal', options: {} },
+  { signal: false, name: 'without a request signal', options: { flags: ['nodejs_compat'] } },
+];
+
+for (const { signal, name, options } of deployments)
+  test(`requests whose clients leave give their slots back and end their leases, ${name}`, async () => {
+    const h = await harness({ ...options, clients: true, log: true });
+    try {
+      const stream = {
+        Authorization: `Bearer ${await h.token()}`,
+        'Content-Type': 'application/octet-stream',
+      };
+      // 32 fetches and 32 uploads hold every slot, each with a body that is still on its way.
+      const clients: Promise<string>[] = [];
+      for (let i = 0; i < 32; i++)
+        clients.push(
+          h.client('POST', 'fetch', { 'Content-Type': 'application/cbor' }, Uint8Array.of(0xa1)),
+          h.client('PUT', `blob/left-${i}`, stream, bytes('part')),
+        );
+      await eventually(async () => (await counts(h)).uploads === 32, 'the 32 uploads to reserve');
+      // A store waits for a slot, and its client leaves with the others.
+      clients.push(h.client('POST', 'store', { ...stream, [KEY_HEADER]: 'QQ' }, bytes('value')));
+      await pause(100);
+      await h.leave();
+      assert.deepEqual(await Promise.all(clients), Array(65).fill('left'));
+
+      // The isolate serves the next read and the next write at once.
+      const fetched = await h.fetch(bytes('A'));
+      assert.equal(fetched.status, 404, await fetched.text());
+      const stored = await h.store(bytes('A'), bytes('value'));
+      assert.equal(stored.status, 200, await stored.text());
+      for (const answer of [fetched, stored]) {
+        const waited = Number((await h.logged(answer))['admission_ms']);
+        assert.ok(waited < 2000, `A request waited ${waited} ms for a slot`);
+      }
+      await eventually(
+        async () => (await uploadRows(h)).every((row) => row.ended === 1),
+        'the leases to end',
+      );
+      assert.equal((await counts(h)).uploads, 32);
+      if (!signal) return;
+      // The signal takes the store out of the queue before it runs a query.
+      const [waiting] = h
+        .lines()
+        .filter((line) => line['operation'] === 'store' && line['status'] === 503);
+      assert.deepEqual([waiting?.['outcome'], waiting?.['d1_queries']], ['deadline', 0]);
+    } finally {
+      await h.close();
+    }
+  });
+
+for (const { name, options } of deployments)
+  test(`a request that loads the keys of GitHub and whose client leaves loads them for the next write, ${name}`, async () => {
+    const segment = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');
+    // A store with a valid token, and an anonymous download with a made-up one.
+    for (const loading of ['store', 'download']) {
+      const h = await harness({ ...options, clients: true, readLimit: 1000, jwksDelayMs: 300 });
+      try {
+        const left =
+          loading === 'store'
+            ? h.client(
+                'POST',
+                'store',
+                {
+                  Authorization: `Bearer ${await h.token()}`,
+                  'Content-Type': 'application/octet-stream',
+                  [KEY_HEADER]: 'QQ',
+                },
+                bytes('value'),
+              )
+            : h.client('GET', 'blob/none', {
+                Authorization: `Bearer ${segment({ alg: 'RS256', kid: 'x' })}.e30.e30`,
+              });
+        await eventually(async () => h.jwksRequests() === 1, 'the request for the keys');
+        await h.leave();
+        assert.equal(await left, 'left', loading);
+        // The next store finds the keys, and GitHub gets no second request for them.
+        const stored = await h.store(bytes('B'), bytes('value'));
+        assert.equal(stored.status, 200, `${loading}: ${await stored.text()}`);
+        assert.equal(h.jwksRequests(), 1, loading);
+      } finally {
+        await h.close();
+      }
+    }
+  });
+
+test('an attempt to load the keys of GitHub that never ended has no cooldown, and the next one gets its whole five seconds', async () => {
+  const { publicKey } = await generateKeyPair('RS256');
+  const jwks = { keys: [{ ...(await exportJWK(publicKey)), kid: 'k', alg: 'RS256' }] };
+  const started = Date.now();
+  const at = (now: number) =>
+    void vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'], now });
+  // On Workers, jose shares no attempt between requests.
+  vi.stubGlobal('WebSocketPair', class {});
+  let requests = 0;
+  let answer = (): Promise<Response> => new Promise(() => {});
+  vi.stubGlobal('fetch', () => {
+    requests++;
+    return answer();
+  });
+  try {
+    at(started);
+    const keys = githubKeys();
+    const load = async () => keys({ alg: 'RS256', kid: 'k' }, { payload: '', signature: '' });
+    // The runtime drops the request that makes the first attempt: neither its fetch nor a timer
+    // of it ever ends. The next line replaces the timers it waits for.
+    void load().catch(() => {});
+    assert.equal(requests, 1);
+    vi.useRealTimers();
+    at(started + 1000);
+    // A request that needs keys a second later waits until the attempt is over for sure, and
+    // makes its own. GitHub answers that one after four seconds.
+    answer = () => new Promise((resolve) => setTimeout(() => resolve(Response.json(jwks)), 4000));
+    const loaded = load();
+    await vi.advanceTimersByTimeAsync(4000);
+    assert.equal(requests, 1);
+    await vi.advanceTimersByTimeAsync(1000);
+    assert.equal(requests, 2);
+    await vi.advanceTimersByTimeAsync(4000);
+    assert.equal(((await loaded) as CryptoKey).type, 'public');
+  } finally {
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+// The Worker's handler, with a D1 that never answers: a request that got a slot holds it until its
+// deadline. The tests move its clock.
+function stalled() {
+  const never = () => new Promise(() => {});
+  const statement = { bind: () => statement, all: never, first: never, run: never };
+  const env = {
+    INDEX: { prepare: () => statement, batch: never },
+    LIMITS: '{}',
+    NAMESPACES: '["test"]',
+    LOG_SAMPLE_RATE: '1',
+  } as unknown as Env;
+  const ctx = { waitUntil: () => {} } as unknown as ExecutionContext;
+  const lines: Record<string, unknown>[] = [];
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  const log = vi.spyOn(console, 'log').mockImplementation((line) => {
+    lines.push(JSON.parse(line));
+  });
+  return {
+    // The answer to a request, and how long it took.
+    async answer(request: Request) {
+      const started = Date.now();
+      request.headers.set('VP-Remote-Cache-Protocol', '2');
+      const response = await worker.fetch(request as Parameters<typeof worker.fetch>[0], env, ctx);
+      return { text: await response.text(), ms: Date.now() - started };
+    },
+    lines,
+    restore() {
+      log.mockRestore();
+      vi.useRealTimers();
+    },
+  };
+}
+const downloading = () => new Request('https://cache.example.com/projects/test/blob/archive');
+
+test('a read ends after 15 seconds and a write after two minutes', async () => {
+  const handler = stalled();
+  try {
+    const answers = [
+      fetchRequest(bytes('A')),
+      downloading(),
+      storing(bytes('A'), bytes('value')),
+      uploading('archive', bytes('archive')),
+    ].map((request) => handler.answer(request));
+    await vi.advanceTimersByTimeAsync(120_000);
+    const text = 'Service unavailable (deadline)';
+    assert.deepEqual(
+      await Promise.all(answers),
+      [15_000, 15_000, 120_000, 120_000].map((ms) => ({ text, ms })),
+    );
+  } finally {
+    handler.restore();
+  }
+});
+
+test('a read waits 10 seconds for a slot and a write 30, and the log of a request that got none states the wait', async () => {
+  const handler = stalled();
+  try {
+    for (const { request, wait } of [
+      { request: downloading, wait: 10_000 },
+      { request: () => uploading('archive', bytes('archive')), wait: 30_000 },
+    ]) {
+      const held = Array.from({ length: 32 }, () => handler.answer(request()));
+      const refused = handler.answer(request());
+      await vi.advanceTimersByTimeAsync(wait);
+      assert.deepEqual(await refused, {
+        text: 'Service unavailable (concurrency_limit)',
+        ms: wait,
+      });
+      const line = handler.lines.at(-1)!;
+      assert.deepEqual([line['outcome'], line['admission_ms']], ['concurrency_limit', wait]);
+      await vi.advanceTimersByTimeAsync(120_000);
+      await Promise.all(held);
+    }
+  } finally {
+    handler.restore();
+  }
+});
+
+test("a fetch's body has five seconds to arrive, and one that fails is a 503", async () => {
+  const handler = stalled();
+  try {
+    const fetching = (source: UnderlyingSource<Uint8Array>) =>
+      new Request('https://cache.example.com/projects/test/fetch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/cbor' },
+        body: new ReadableStream(source),
+        duplex: 'half',
+      } as RequestInit);
+    // The first byte of a body, and no other.
+    let cancelled = false;
+    const answer = handler.answer(
+      fetching({
+        start: (controller) => controller.enqueue(Uint8Array.of(0xa1)),
+        cancel: () => {
+          cancelled = true;
+        },
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(15_000);
+    assert.deepEqual(await answer, { text: 'Service unavailable (deadline)', ms: 5000 });
+    assert.equal(cancelled, true);
+    // A body fails when its client leaves.
+    assert.deepEqual(
+      await handler.answer(
+        fetching({ start: (controller) => controller.error(new Error('The client left')) }),
+      ),
+      { text: 'Service unavailable (unavailable)', ms: 0 },
+    );
+  } finally {
+    handler.restore();
   }
 });
 

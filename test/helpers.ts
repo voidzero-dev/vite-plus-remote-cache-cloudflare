@@ -3,6 +3,7 @@ import { fileURLToPath, URL } from 'node:url';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { encode, decode } from 'cborg';
+import { parse } from 'jsonc-parser';
 import { build } from 'vite-plus/pack';
 import { ISSUER, JWKS_URL } from '../src/auth.ts';
 
@@ -77,6 +78,44 @@ export async function recount(db: {
     .run();
 }
 
+// A Worker in front of the cache, for a client that leaves. Closing a socket to local workerd
+// cancels no request, and a caller that aborts its request over a service binding does.
+// - A request with `X-Client` goes on with a body that is a byte short of the length it states, so
+//   it stays in the cache until its client leaves. A `GET` has no body.
+// - `PUT /leave` makes every such client leave, and each that arrives later leaves at once.
+// - Other requests pass through.
+const front = `let left = false;
+export default {
+  async fetch(request, env) {
+    if (new URL(request.url).pathname === '/leave') {
+      left = true;
+      return new Response('left');
+    }
+    const headers = new Headers(request.headers);
+    if (!headers.has('X-Client')) return env.CACHE.fetch(request);
+    headers.delete('X-Client');
+    const client = new AbortController();
+    const init = { method: request.method, headers, signal: client.signal };
+    if (request.method !== 'GET') {
+      const sent = new Uint8Array(await request.arrayBuffer());
+      const { readable, writable } = new FixedLengthStream(sent.length + 1);
+      const writer = writable.getWriter();
+      writer.write(sent).catch(() => {});
+      writer.closed.catch(() => {});
+      init.body = readable;
+    }
+    const timer = setInterval(() => left && client.abort(), 10);
+    try {
+      const response = await env.CACHE.fetch(request.url, init);
+      return new Response('answered ' + response.status);
+    } catch {
+      return new Response('left');
+    } finally {
+      clearInterval(timer);
+    }
+  },
+};`;
+
 export async function harness(
   options: {
     jwksStatus?: number;
@@ -89,8 +128,12 @@ export async function harness(
     // The limit on reads without a token of the repository, in keys a minute: the Worker gets the
     // `READS` binding. Without it the Worker has none, as a deployment that limits no read.
     readLimit?: number;
-    // Log every request, for `logged`.
+    // Log every request, for `logged` and `lines`.
     log?: boolean;
+    // Put `front` before the Worker, for `client` and `leave`.
+    clients?: boolean;
+    // The Worker's compatibility flags. Without it the Worker has those of `wrangler.jsonc`.
+    flags?: string[];
   } = {},
 ) {
   const pair = await generateKeyPair('RS256', { extractable: true });
@@ -113,6 +156,9 @@ export async function harness(
   const worker = bundles[0]?.chunks.find((chunk) => chunk.type === 'chunk' && chunk.isEntry);
   if (worker?.type !== 'chunk') throw new Error('The Worker bundle has no entry chunk');
   let jwksRequests = 0;
+  const template = parse(await readFile(new URL('../wrangler.jsonc', import.meta.url), 'utf8')) as {
+    compatibility_flags: string[];
+  };
   const mf = new Miniflare(
     convertV4MiniflareOptions({
       // Tests must not discover or restart other local dev sessions.
@@ -134,41 +180,58 @@ export async function harness(
             },
           }
         : {}),
-      modules: true,
-      script: worker.code,
-      compatibilityDate: '2026-09-11',
-      compatibilityFlags: ['nodejs_compat'],
-      d1Databases: ['INDEX'],
-      r2Buckets: ['ARTIFACTS'],
-      ...(options.readLimit === undefined
-        ? {}
-        : {
-            ratelimits: {
-              READS: { namespace_id: '1001', simple: { limit: options.readLimit, period: 60 } },
-            },
-          }),
-      bindings: {
-        DEPLOYMENT_ID: options.deploymentId ?? 'local',
-        NAMESPACES: JSON.stringify(options.namespaces ?? ['test', 'other']),
-        LIMITS: JSON.stringify(options.limits ?? {}),
-        GC_BATCH_SIZE: '16',
-        LOG_SAMPLE_RATE: options.log ? '1' : '0',
-      },
-      outboundService: async (request) => {
-        if (request.url !== JWKS_URL) throw new Error('Unexpected outbound request');
-        jwksRequests++;
-        if (options.jwksDelayMs)
-          await new Promise((resolve) => setTimeout(resolve, options.jwksDelayMs));
-        return new Response(JSON.stringify({ keys: [jwk] }), {
-          status: options.jwksStatus ?? 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
-      },
+      // The first Worker takes the requests.
+      workers: [
+        ...(options.clients
+          ? [
+              {
+                name: 'front',
+                modules: true,
+                script: front,
+                compatibilityDate: '2026-09-11',
+                serviceBindings: { CACHE: 'cache' },
+              },
+            ]
+          : []),
+        {
+          name: 'cache',
+          modules: true,
+          script: worker.code,
+          compatibilityDate: '2026-09-11',
+          compatibilityFlags: options.flags ?? template.compatibility_flags,
+          d1Databases: ['INDEX'],
+          r2Buckets: ['ARTIFACTS'],
+          ...(options.readLimit === undefined
+            ? {}
+            : {
+                ratelimits: {
+                  READS: { namespace_id: '1001', simple: { limit: options.readLimit, period: 60 } },
+                },
+              }),
+          bindings: {
+            DEPLOYMENT_ID: options.deploymentId ?? 'local',
+            NAMESPACES: JSON.stringify(options.namespaces ?? ['test', 'other']),
+            LIMITS: JSON.stringify(options.limits ?? {}),
+            GC_BATCH_SIZE: '16',
+            LOG_SAMPLE_RATE: options.log ? '1' : '0',
+          },
+          outboundService: async (request: { url: string }) => {
+            if (request.url !== JWKS_URL) throw new Error('Unexpected outbound request');
+            jwksRequests++;
+            if (options.jwksDelayMs)
+              await new Promise((resolve) => setTimeout(resolve, options.jwksDelayMs));
+            return new Response(JSON.stringify({ keys: [jwk] }), {
+              status: options.jwksStatus ?? 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          },
+        },
+      ],
     }),
   );
   try {
-    const db = await mf.getD1Database('INDEX');
-    const bucket = await mf.getR2Bucket('ARTIFACTS');
+    const db = await mf.getD1Database('INDEX', 'cache');
+    const bucket = await mf.getR2Bucket('ARTIFACTS', 'cache');
     // Apply every migration in order, like `cf d1 migrations apply`. Preserve complete
     // trigger bodies. Each prepared statement is a real D1 migration statement.
     const migrations = new URL('../migrations/', import.meta.url);
@@ -314,9 +377,30 @@ export async function harness(
         headers,
       });
     }
+    // Send a request of a client that will leave: `left` once it did, and the status of the answer
+    // if one came before.
+    async function client(
+      method: string,
+      path: string,
+      headers: Record<string, string> = {},
+      body: Uint8Array = new Uint8Array(),
+    ): Promise<string> {
+      const response = await mf.dispatchFetch(`${endpoint}/${path}`, {
+        method,
+        headers: { ...protocol, ...headers, 'X-Client': '1' },
+        ...(method === 'GET' ? {} : { body }),
+      });
+      return response.text();
+    }
+    // Make the clients of these requests leave.
+    async function leave(): Promise<void> {
+      await (
+        await mf.dispatchFetch('https://cache.example.com/leave', { method: 'PUT' })
+      ).arrayBuffer();
+    }
     // Run the Cron handler once.
     const cron = async () => {
-      await (await mf.getWorker()).scheduled();
+      await (await mf.getWorker('cache')).scheduled();
     };
     // The request log's line for a response. The line reaches the harness after the response.
     async function logged(response: {
@@ -338,8 +422,12 @@ export async function harness(
       upload,
       fetch,
       blob,
+      client,
+      leave,
       cron,
       logged,
+      // The request log's lines so far. A request whose client left has no response to ask with.
+      lines: () => [...lines.values()],
       jwksRequests: () => jwksRequests,
       close: () => mf.dispose(),
     };

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
-import { test } from 'vite-plus/test';
+import { setFlagsFromString } from 'node:v8';
+import { runInNewContext } from 'node:vm';
+import { test, vi } from 'vite-plus/test';
 import { decode, encode } from 'cborg';
 import { decodeFetch, encodeEnvelope } from '../src/cbor.ts';
 import type { Entry } from '../src/database.ts';
@@ -13,7 +15,7 @@ import {
   MiB,
   type Limits,
 } from '../src/limits.ts';
-import { parameters } from '../src/media.ts';
+import { mediaType } from '../src/media.ts';
 import { BLOB_HEADER, KEY_HEADER, storeRequest, uploadRequest } from '../src/store.ts';
 import { Deadline, readBody } from '../src/streams.ts';
 
@@ -112,6 +114,32 @@ test('a fetch keeps its first 64 distinct keys in order, and still checks the on
   const full = Array.from({ length: 64 }, (_, i) => new Uint8Array(defaults.key).fill(i));
   assert.ok(encode({ keys: full }).length <= defaults.fetch);
   assert.deepEqual(decoded(encode({ keys: full })), named(...full));
+});
+
+test('the names of a fetch are read with one text decoder, also after a name that is not UTF-8', () => {
+  let made = 0;
+  vi.stubGlobal(
+    'TextDecoder',
+    class extends TextDecoder {
+      constructor(...options: ConstructorParameters<typeof TextDecoder>) {
+        super(...options);
+        made++;
+      }
+    },
+  );
+  try {
+    // 1000 fields that this version doesn't know, each with an empty name and the value 0.
+    const a = bytes('a');
+    const unknown = '6000'.repeat(1000);
+    assert.deepEqual(decoded(hex(`bf${unknown}${KEYS}814161ff`)), named(a));
+    // A name that ends inside a character, and one that starts there.
+    for (const name of ['61c3', '6180'])
+      assert.throws(() => decodeFetch(hex(`a1${name}00`), defaults), { status: 400 }, name);
+    assert.deepEqual(decoded(hex(`a262c3a900${KEYS}814161`)), named(a));
+  } finally {
+    vi.unstubAllGlobals();
+  }
+  assert.equal(made, 0);
 });
 
 // A key as a client spells it in the key header: base64url without padding.
@@ -327,24 +355,13 @@ test('a write without a stated length is refused with 411, and no byte of its bo
   assert.equal(request.bodyUsed, false);
 });
 
-test('a media type is read without its case, and its parameters by name', () => {
-  const read = (raw: string) => {
-    const { type, params } = parameters(raw);
-    return [type, Object.fromEntries(params)];
-  };
-  assert.deepEqual(read('application/octet-stream'), ['application/octet-stream', {}]);
-  assert.deepEqual(read(' Application/CBOR '), ['application/cbor', {}]);
-  assert.deepEqual(read(''), ['', {}]);
-  assert.deepEqual(read('multipart/form-data; boundary=x'), [
-    'multipart/form-data',
-    { boundary: 'x' },
-  ]);
-  // A name is read without its case, and a value keeps its own. A quoted value loses its quotes
-  // and its escapes, and can hold a semicolon or nothing.
-  assert.deepEqual(read('text/plain;Charset=UTF-8 ; q="a;b \\"c\\""; empty=""'), [
-    'text/plain',
-    { charset: 'UTF-8', q: 'a;b "c"', empty: '' },
-  ]);
+test('a media type is read without its case and its parameters, and a malformed parameter is invalid', () => {
+  assert.equal(mediaType('application/octet-stream'), 'application/octet-stream');
+  assert.equal(mediaType(' Application/CBOR '), 'application/cbor');
+  assert.equal(mediaType(''), '');
+  assert.equal(mediaType('multipart/form-data; boundary=x'), 'multipart/form-data');
+  // A quoted value can hold a semicolon, an escaped quote, or nothing.
+  assert.equal(mediaType('text/plain;Charset=UTF-8 ; q="a;b \\"c\\""; empty=""'), 'text/plain');
   // A parameter named twice, one without a name or a value, and what is no parameter.
   for (const invalid of [
     'a/b; x=1; x=2',
@@ -357,7 +374,7 @@ test('a media type is read without its case, and its parameters by name', () => 
     'a/b; x=1;',
     'a/b; x="1" 2',
   ])
-    assert.throws(() => parameters(invalid), { status: 400, code: 'invalid_request' }, invalid);
+    assert.throws(() => mediaType(invalid), { status: 400, code: 'invalid_request' }, invalid);
 });
 
 // A body that arrives in `chunks`, one for each read. `state` records whether its reader
@@ -816,6 +833,31 @@ test('a response writes the bytes between two streams in one write, and pipes ea
   const empty = recorded();
   await pump([], empty.writable);
   assert.deepEqual([empty.record.writes, empty.record.closed], [[], 1]);
+});
+
+test('an answer that its client does not read holds the joined bytes and not the values they came from', async () => {
+  setFlagsFromString('--expose-gc');
+  const gc = runInNewContext('gc') as () => void;
+  const held: WeakRef<Uint8Array>[] = [];
+  const answer = () => {
+    const values = Array.from({ length: 4 }, (_, i) => new Uint8Array(1024).fill(i));
+    held.push(...values.map((value) => new WeakRef(value)));
+    // The framing after the last value, as in every answer.
+    return [...values, Uint8Array.of(246)];
+  };
+  // Nothing reads the answer, so its one write waits.
+  const { readable, writable } = new TransformStream<Uint8Array, Uint8Array>();
+  const done = pump(answer(), writable);
+  await new Promise((resolve) => setTimeout(resolve));
+  gc();
+  assert.deepEqual(
+    held.map((value) => value.deref()?.length),
+    Array(4).fill(undefined),
+  );
+  const reader = readable.getReader();
+  assert.equal((await reader.read()).value!.length, 4097);
+  await reader.read();
+  await done;
 });
 
 test('a value that fails on its way aborts the response, and cancels the values after it', async () => {

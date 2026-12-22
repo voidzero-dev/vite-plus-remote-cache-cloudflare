@@ -11,7 +11,7 @@ import {
 } from './database.ts';
 import { badRequest, HttpError, tooLarge, unavailable } from './errors.ts';
 import { BLOB_NAME, type Limits } from './limits.ts';
-import { parameters } from './media.ts';
+import { mediaType } from './media.ts';
 import { contentLength } from './streams.ts';
 import type { Deadline } from './streams.ts';
 import type { WriteIdentity } from './auth.ts';
@@ -33,7 +33,7 @@ export interface StoreRequest {
 // The body of a write is bytes that the Worker never reads, and R2 takes a stream only with its
 // length. A write therefore states `application/octet-stream` and a `Content-Length`.
 function bodyLength(request: Request, maximum: number): number {
-  if (parameters(request.headers.get('Content-Type') ?? '').type !== 'application/octet-stream')
+  if (mediaType(request.headers.get('Content-Type') ?? '') !== 'application/octet-stream')
     badRequest();
   const length = contentLength(request, maximum);
   if (length === null) throw new HttpError(411, 'length_required');

@@ -2,7 +2,7 @@ import { cborString, decodeFetch, header } from './cbor.ts';
 import { dropEntries, recordUse, selectEntries, type Entry } from './database.ts';
 import { badRequest, HttpError, unavailable } from './errors.ts';
 import { FETCH_ENTRIES, type Limits } from './limits.ts';
-import { parameters } from './media.ts';
+import { mediaType } from './media.ts';
 import type { Observations } from './observations.ts';
 import { contentLength, Deadline, readBody } from './streams.ts';
 
@@ -41,6 +41,12 @@ export function answered(
 // A value up to this size is read whole into the answer. A longer one is piped from R2.
 const SMALL_VALUE = 64 * 1024;
 
+// How long a fetch's body may take to arrive. The fetch holds a slot meanwhile, and the read limit
+// counts it only afterwards. Another read waits 10 seconds for a slot, so 32 bodies that never end
+// delay it, where a fetch's whole deadline of 15 seconds would refuse it. In 5 seconds the longest
+// body, 128 KiB, arrives over a link of 210 kbit/s.
+const BODY_MS = 5000;
+
 export async function fetchEntries(
   request: Request,
   env: Pick<Env, 'INDEX' | 'ARTIFACTS'>,
@@ -52,10 +58,16 @@ export async function fetchEntries(
   // Admits the fetch as a read of this many keys, or throws. It runs before any row is read.
   admit: (keys: number) => Promise<void> = async () => {},
 ): Promise<Response> {
-  if (parameters(request.headers.get('Content-Type') ?? '').type !== 'application/cbor')
-    badRequest();
+  if (mediaType(request.headers.get('Content-Type') ?? '') !== 'application/cbor') badRequest();
   contentLength(request, limits.fetch);
-  const body = await readBody(request.body, limits.fetch, deadline);
+  const arrival = new Deadline(BODY_MS, deadline.abortSignal);
+  const body = await readBody(request.body, limits.fetch, arrival)
+    .catch((error: unknown) => {
+      // The body failed: its client left.
+      if (error instanceof HttpError) throw error;
+      unavailable();
+    })
+    .finally(() => arrival.dispose());
   stats.request_bytes = body.length;
   const { keys: bytes } = decodeFetch(body, limits);
   const keys = [...bytes.keys()];
@@ -206,6 +218,9 @@ export async function pump(
     }
   }
   flush();
+  // The joined copies replace the bytes. A client that doesn't read its answer would make the
+  // isolate hold both.
+  parts.length = 0;
   let next = 0;
   try {
     for (; next < steps.length; next++) {

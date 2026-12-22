@@ -385,6 +385,7 @@ test('a token that fails a check makes the read anonymous: served below the limi
     const cases: [what: string, authorization: string][] = [
       ['text that is no token', 'Bearer not-a-token'],
       ['two segments', 'Bearer e30.e30'],
+      ['a first segment that is no JSON', 'Bearer a.b.c'],
       ['another scheme', `Basic ${valid}`],
       ['a token and more', `Bearer ${valid} more`],
       ['a header over 16 KiB', `Bearer ${valid}${'A'.repeat(16 * 1024)}`],
@@ -531,10 +532,11 @@ test('the first read with a token runs one D1 query more, for the row of its nam
     assert.deepEqual(await fetch(other, 'other'), { ...elsewhere, reader: 'token' });
     // A store and an upload are no reads: their logs name no reader.
     const headers = { 'Content-Type': 'application/octet-stream', ...from(sender) };
-    for (const written of [
-      await h.store(bytes('A'), bytes('V'), undefined, { headers }),
-      await h.upload('uploaded', bytes('archive'), { headers }),
+    for (const write of [
+      () => h.store(bytes('A'), bytes('V'), undefined, { headers }),
+      () => h.upload('uploaded', bytes('archive'), { headers }),
     ]) {
+      const written = await write();
       await written.arrayBuffer();
       const line = await h.logged(written);
       assert.equal(line['status'], 200);
@@ -627,9 +629,10 @@ test('a malformed fetch is 400 and an unknown route 404, below the limit and pas
       return response.status;
     };
     const requests = async () => {
-      // Bytes that are no CBOR, no key, the one `key` of a version 1 request, a key that is no
-      // byte string, and a key over 1024 bytes.
+      // Bytes that are no CBOR, a field whose name is not UTF-8, no key, the one `key` of a version
+      // 1 request, a key that is no byte string, and a key over 1024 bytes.
       assert.equal(await send('test/fetch', { body: Uint8Array.of(255) }), 400);
+      assert.equal(await send('test/fetch', { body: Uint8Array.of(0xa1, 0x61, 255, 0) }), 400);
       assert.equal(await send('test/fetch', { body: encode({ keys: [] }) }), 400);
       assert.equal(await send('test/fetch', { body: encode({ key: bytes('A') }) }), 400);
       assert.equal(await send('test/fetch', { body: encode({ keys: [bytes('A'), 'B'] }) }), 400);

@@ -1278,10 +1278,11 @@ test("a push to a merge queue's branch is 403 and stores and uploads nothing, an
       'refs/heads/gh-readonly-queue/main',
     ]) {
       const token = await h.token({ ref });
-      for (const response of [
-        await h.store(bytes('A'), bytes('V'), undefined, { token }),
-        await h.upload('named', bytes('archive'), { token }),
+      for (const send of [
+        () => h.store(bytes('A'), bytes('V'), undefined, { token }),
+        () => h.upload('named', bytes('archive'), { token }),
       ]) {
+        const response = await send();
         assert.equal(response.status, 403, ref);
         assert.equal(await response.text(), 'Write not permitted');
       }
@@ -1460,10 +1461,11 @@ test('the write policy refuses forks, other owners, private repositories, other 
       { event_name: undefined },
     ]) {
       const token = await h.token(claims);
-      for (const response of [
-        await h.store(bytes('A'), bytes('V'), undefined, { token }),
-        await h.upload('named', bytes('archive'), { token }),
+      for (const send of [
+        () => h.store(bytes('A'), bytes('V'), undefined, { token }),
+        () => h.upload('named', bytes('archive'), { token }),
       ]) {
+        const response = await send();
         assert.equal(response.status, 403, JSON.stringify(claims));
         assert.equal(await response.text(), 'Write not permitted');
       }
@@ -1522,6 +1524,13 @@ test('a token with invalid times, another issuer, a bad signature or an unknown 
       assert.equal(await unauthenticated.text(), 'Invalid credentials', path);
     }
     assert.equal(await status('forged'), 401);
+    // A first part that is no JSON object.
+    for (const header of ['a', '{"alg"', 'null', '[]'])
+      assert.equal(
+        await status(`${Buffer.from(header).toString('base64url')}.e30.e30`),
+        401,
+        header,
+      );
     const segments = (await h.token()).split('.');
     const signature = Buffer.from(segments[2]!, 'base64url');
     signature[0] = signature[0]! ^ 1;

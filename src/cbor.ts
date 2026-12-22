@@ -25,9 +25,13 @@ function hex(bytes: Uint8Array): string {
   return text;
 }
 
+// One decoder for every text: a fetch's body can name 65,000 fields that this version doesn't know,
+// and making a decoder for each cost most of the request's CPU.
+const utf8 = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
+
 function text(bytes: Uint8Array): string {
   try {
-    return new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes);
+    return utf8.decode(bytes);
   } catch {
     badRequest();
   }
@@ -40,9 +44,6 @@ class Decoder {
   constructor(private data: Uint8Array) {}
   byte(): number {
     return this.data[this.offset++] ?? badRequest();
-  }
-  major(): number {
-    return (this.data[this.offset] ?? badRequest()) >> 5;
   }
   // The argument of an item head. Null for an indefinite length.
   argument(info: number): number | null {
@@ -83,14 +84,6 @@ class Decoder {
     const value = this.data.subarray(this.offset, this.offset + size);
     this.offset += size;
     return value;
-  }
-  // Text, or null for the CBOR null.
-  optionalText(limit: number): string | null {
-    if (this.data[this.offset] === 246) {
-      this.offset++;
-      return null;
-    }
-    return text(this.string(3, limit));
   }
   // The byte strings of an array by their hex: the first `count` distinct ones, in order. The rest
   // are checked and dropped. An item of another type is invalid.
