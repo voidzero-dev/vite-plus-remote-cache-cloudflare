@@ -23,7 +23,8 @@ export function githubKeys(): JWTVerifyGetKey {
   // seconds instead of failing on the cooldown: a request that arrives during a fetch
   // waits for it, polling with its own timer so no request resolves another's promise,
   // then reuses the body it fetched. A fetch whose request was cancelled without
-  // finishing stops counting as running after its five-second timeout.
+  // finishing stops counting as running after its five-second timeout. It starts no
+  // cooldown: an attempt counts only once it ends.
   let lastAttempt = -Infinity;
   let fetchingSince: number | undefined;
   let fetched: { body: Uint8Array; at: number } | undefined;
@@ -40,7 +41,7 @@ export function githubKeys(): JWTVerifyGetKey {
           await deadline.run(new Promise((resolve) => setTimeout(resolve, 25)));
         if (fetched && Date.now() - fetched.at < 30_000) return json(fetched.body);
         if (Date.now() - lastAttempt < 30_000) unavailable();
-        lastAttempt = fetchingSince = Date.now();
+        const started = (fetchingSince = Date.now());
         try {
           const response = await deadline.run(fetch(url, options));
           if (response.status !== 200) {
@@ -51,6 +52,7 @@ export function githubKeys(): JWTVerifyGetKey {
           fetched = { body: bytes, at: Date.now() };
           return json(bytes);
         } finally {
+          lastAttempt = started;
           fetchingSince = undefined;
         }
       } catch {

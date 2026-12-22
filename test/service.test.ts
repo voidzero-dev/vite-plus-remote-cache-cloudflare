@@ -1,8 +1,11 @@
 import assert from 'node:assert/strict';
-import { test } from 'vite-plus/test';
+import { test, vi } from 'vite-plus/test';
 import { encode } from 'cborg';
+import { exportJWK, generateKeyPair } from 'jose';
 import { bytes, decodeResponse, endpoint, harness } from './helpers.ts';
+import { githubKeys } from '../src/auth.ts';
 import { getScope, publish, reserve } from '../src/database.ts';
+import { GRACE_SECONDS } from '../src/limits.ts';
 
 test('Workers D1/R2: exact/fallback, appended entries, empty blobs, namespace isolation, and read-only access', async () => {
   const h = await harness();
@@ -331,6 +334,86 @@ test('concurrent stores during a JWKS outage fail closed with one fetch', async 
     await h.close();
   }
 });
+
+test('a JWKS load that the runtime cancelled does not start the refresh cooldown', async () => {
+  const { publicKey } = await generateKeyPair('RS256', { extractable: true });
+  const jwk = { ...(await exportJWK(publicKey)), kid: 'test-key', alg: 'RS256', use: 'sig' };
+  const header = { alg: 'RS256', kid: 'test-key' };
+  const token = { payload: '', signature: '' };
+  // A cancelled invocation runs no more code: its fetch never settles and its timers never fire.
+  const pending = vi.fn(() => new Promise<never>(() => {}));
+  vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+  vi.stubGlobal('fetch', pending);
+  // jose detects Workers by this global. Elsewhere it shares a pending load between calls.
+  vi.stubGlobal('WebSocketPair', class {});
+  try {
+    const keys = githubKeys();
+    void Promise.resolve(keys(header, token)).catch(() => {});
+    assert.equal(pending.mock.calls.length, 1);
+    // This moves the clock without firing timers.
+    vi.setSystemTime(Date.now() + 5000);
+    vi.stubGlobal('fetch', async () => Response.json({ keys: [jwk] }));
+    assert.ok(await keys(header, token));
+  } finally {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  }
+});
+
+// The deployed Worker has the flag. A disconnect must not leak a slot or the keys without it either.
+for (const requestSignal of [true, false]) {
+  const setting = `${requestSignal ? 'with' : 'without'} enable_request_signal`;
+
+  test(`a client that disconnects while its store loads the JWKS leaves the keys to later stores, ${setting}`, async () => {
+    const h = await harness({ jwksDelayMs: 1000, requestSignal });
+    try {
+      await h.disconnect('store');
+      assert.equal((await h.store(bytes('A'), bytes('S'), bytes('V'))).status, 200);
+      assert.equal(h.jwksRequests(), 1);
+    } finally {
+      await h.close();
+    }
+  });
+
+  test(`clients that disconnect during a store give their slots back, ${setting}`, async () => {
+    const h = await harness({ requestSignal });
+    try {
+      // The first store loads the keys, so the next ones reach their bodies.
+      assert.equal((await h.store(bytes('A'), bytes('S'), bytes('V'))).status, 200);
+      await Promise.all([h.disconnect('store'), h.disconnect('store')]);
+      const started = Date.now();
+      assert.equal((await h.store(bytes('B'), bytes('S'), bytes('V'))).status, 200);
+      assert.ok(Date.now() - started < 5000);
+      // Both cancelled stores were abandoned: cleanup takes them after the grace period instead of
+      // after their lease.
+      await vi.waitFor(async () =>
+        assert.equal(
+          await h.db
+            .prepare(
+              "SELECT COUNT(*) AS n FROM generations WHERE state = 'uploading' AND gc_after <= unixepoch() + ?",
+            )
+            .bind(GRACE_SECONDS)
+            .first('n'),
+          2,
+        ),
+      );
+    } finally {
+      await h.close();
+    }
+  });
+
+  test(`clients that disconnect during a read give their slots back, ${setting}`, async () => {
+    const h = await harness({ requestSignal });
+    try {
+      await Promise.all(Array.from({ length: 32 }, () => h.disconnect('fetch')));
+      const started = Date.now();
+      assert.equal((await h.fetch(bytes('A'), bytes('S'))).status, 404);
+      assert.ok(Date.now() - started < 5000);
+    } finally {
+      await h.close();
+    }
+  });
+}
 
 test('publication guard and quotas preserve BOTH mappings and charged bytes', async () => {
   const h = await harness();
