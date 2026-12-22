@@ -3839,6 +3839,40 @@ for (const { signal, name, options } of deployments)
     }
   });
 
+test('a write whose client leaves while D1 answers its reservation ends its lease', async () => {
+  const h = await harness();
+  try {
+    const original = await bindings(h);
+    const limits = { ...defaults, unreserved: 0 };
+    for (const request of [
+      uploading('archive', bytes('blob')),
+      storing(bytes('A'), bytes('value')),
+    ]) {
+      // D1 adds the row, and the client leaves before the answer arrives.
+      const client = new AbortController();
+      const index = {
+        prepare: (sql: string) => original.INDEX.prepare(sql),
+        batch: async (statements: D1PreparedStatement[]) => {
+          const results = await original.INDEX.batch(statements);
+          client.abort();
+          return results;
+        },
+      } as unknown as D1Database;
+      await assert.rejects(
+        run(h, { ...original, INDEX: index }, request, { limits, signal: client.signal }),
+        { status: 503, code: 'deadline' },
+      );
+    }
+    assert.deepEqual(await uploadRows(h), [
+      { published: 0, named: 1, charged_bytes: 4, ended: 1 },
+      { published: 0, named: 0, charged_bytes: 5, ended: 1 },
+    ]);
+    assert.deepEqual(await objects(h), []);
+  } finally {
+    await h.close();
+  }
+});
+
 for (const { name, options } of deployments)
   test(`a request that loads the keys of GitHub and whose client leaves loads them for the next write, ${name}`, async () => {
     const segment = (value: unknown) => Buffer.from(JSON.stringify(value)).toString('base64url');

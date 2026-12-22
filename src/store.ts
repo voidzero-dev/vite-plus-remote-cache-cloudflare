@@ -92,18 +92,23 @@ async function write(
   stats.request_bytes = length;
 }
 
+// End the lease of a write that failed after it asked D1 for its reservation. The request can end
+// while D1 answers, and the row is there all the same: the wait for it runs after the response. A
+// reservation that failed left no row.
 function abandoned(
   env: Env,
   ctx: Pick<ExecutionContext, 'waitUntil'>,
-  failed: Upload,
+  reserved: Promise<Upload>,
   operation: string,
 ): void {
   ctx.waitUntil(
-    abandon(env.INDEX, failed.upload_id).catch(() => {
-      console.warn(
-        JSON.stringify({ operation, error: 'abandon_failed', upload: failed.upload_id }),
-      );
-    }),
+    reserved.then(
+      ({ upload_id: upload }) =>
+        abandon(env.INDEX, upload).catch(() => {
+          console.warn(JSON.stringify({ operation, error: 'abandon_failed', upload }));
+        }),
+      () => {},
+    ),
   );
 }
 
@@ -128,14 +133,14 @@ export async function upload(
   deadline: Deadline,
   stats: Observations,
 ): Promise<Response> {
-  let target: Upload | undefined;
+  const reserved = reserve(env.INDEX, scope, identity, length, stats, name);
   try {
-    target = await deadline.run(reserve(env.INDEX, scope, identity, length, stats, name));
+    const target = await deadline.run(reserved);
     await write(env, target.blob_object, request, length, deadline, stats, []);
     // An empty map: a later version can add a field, which this version's clients ignore.
     return cborResponse({});
   } catch (error) {
-    if (target) abandoned(env, ctx, target, 'upload');
+    abandoned(env, ctx, reserved, 'upload');
     throw error;
   }
 }
@@ -199,6 +204,7 @@ export async function store(
   const bytes = length + (waiting?.size ?? scope.blob_held ?? 0);
   if (bytes > scope.byte_limit || bytes > scope.deployment_byte_limit) tooLarge();
   let target: Upload | undefined;
+  let reserved: Promise<Upload> | undefined;
   // False once a store that reserved nothing has asked D1 to publish and doesn't know the
   // outcome. Its value may belong to an entry then, so it stays.
   let unpublished = true;
@@ -206,10 +212,11 @@ export async function store(
   // for it.
   const writes: Promise<unknown>[] = [];
   try {
-    target =
-      length <= limits.unreserved
-        ? unreserved(scope, identity)
-        : await deadline.run(reserve(env.INDEX, scope, identity, length, stats));
+    if (length <= limits.unreserved) target = unreserved(scope, identity);
+    else {
+      reserved = reserve(env.INDEX, scope, identity, length, stats);
+      target = await deadline.run(reserved);
+    }
     await write(env, target.value_object, request, length, deadline, stats, writes);
     deadline.check();
     unpublished = false;
@@ -251,7 +258,7 @@ export async function store(
               console.warn(JSON.stringify({ operation: 'cleanup', error: 'delete_failed' }));
             }),
         );
-    } else if (failed) abandoned(env, ctx, failed, 'cleanup');
+    } else if (reserved) abandoned(env, ctx, reserved, 'cleanup');
     throw error;
   }
 }
