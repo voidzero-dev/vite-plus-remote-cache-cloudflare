@@ -199,6 +199,7 @@ export async function harness(
   if (worker?.type !== 'chunk') throw new Error('The Worker bundle has no entry chunk');
   let jwksRequests = 0;
   const template = parse(await readFile(new URL('../wrangler.jsonc', import.meta.url), 'utf8')) as {
+    compatibility_date: string;
     compatibility_flags: string[];
   };
   const mf = new Miniflare(
@@ -239,7 +240,7 @@ export async function harness(
           name: 'cache',
           modules: true,
           script: worker.code,
-          compatibilityDate: '2026-09-11',
+          compatibilityDate: template.compatibility_date,
           compatibilityFlags: options.flags ?? template.compatibility_flags,
           d1Databases: ['INDEX'],
           r2Buckets: ['ARTIFACTS'],

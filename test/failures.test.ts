@@ -3789,7 +3789,11 @@ test('a Worker serves 32 writes at once and makes the next one wait for a slot, 
 // client leaves. One whose configuration is older than that flag gets no signal.
 const deployments = [
   { signal: true, name: 'with a request signal', options: {} },
-  { signal: false, name: 'without a request signal', options: { flags: ['nodejs_compat'] } },
+  {
+    signal: false,
+    name: 'without a request signal',
+    options: { flags: ['nodejs_compat', 'disable_request_signal'] },
+  },
 ];
 
 for (const { signal, name, options } of deployments)
