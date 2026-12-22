@@ -437,7 +437,7 @@ async function removal(
   name: string,
   held: string[],
   named: string[],
-  fail: { list?: boolean; delete?: string; bucket?: boolean } = {},
+  fail: { list?: boolean; delete?: string; bucket?: boolean; schema?: boolean } = {},
 ) {
   const config = await readTemplate();
   config.name = name;
@@ -454,6 +454,9 @@ async function removal(
     async api(path, _method, body) {
       if (path === `/d1/database/${database}/query`) {
         const { sql } = body as { sql: string };
+        if (/FROM sqlite_master/.test(sql))
+          return [{ success: true, results: fail.schema ? [] : [{ name: 'deployment' }] }];
+        if (fail.schema) throw new Error('no such table');
         log.push(sql.startsWith('UPDATE deployment') ? 'disable' : 'named');
         return [{ success: true, results: named.map((object) => ({ object })) }];
       }
@@ -548,6 +551,13 @@ test("removing a pull request's own deployment reports the objects that no row n
     'd1 delete',
     'r2 buckets delete',
   ]);
+  // A deployment that stopped before its first migration has no table and no object.
+  const unmigrated = await removal('vp-cache-ci-pr718', [], [], { schema: true });
+  assert.equal(unmigrated.error, undefined);
+  assert.deepEqual(
+    unmigrated.log,
+    empty.log.filter((step) => step !== 'disable'),
+  );
 });
 
 test("removing a pull request's own deployment still deletes the Worker and the database when its bucket can't be emptied", async () => {

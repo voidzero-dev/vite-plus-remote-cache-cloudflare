@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { readFile, writeFile } from 'node:fs/promises';
+import { readdir, readFile, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL, URL } from 'node:url';
@@ -104,6 +104,25 @@ function limitNamespace(name: string): string {
     hash = Math.imul(hash ^ byte, 0x01000193) >>> 0;
   return String((hash % 2_000_000_000) + 1);
 }
+// The limit of a deployment whose operator chose none: the template's, in keys a minute, or `null`
+// for no limit. The template of a repository that Deploy to Cloudflare created is that repository's
+// own, and one from before the limit has neither setting. It gets the limit that the docs state.
+function defaultReads(template: Config): number | null {
+  const limit = template.ratelimits?.find((entry) => entry.name === 'READS')?.simple.limit;
+  if (limit) return limit;
+  const chosen = anonymousReads(template.vars['CACHE_ANONYMOUS_READS']);
+  return chosen === undefined ? 6000 : chosen;
+}
+// The limit on reads without a token of the repository, `null` for none: the Worker's binding, and
+// the variable that states it.
+function limitReads(config: Config, limit: number | null): void {
+  if (limit === null) delete config.ratelimits;
+  else
+    config.ratelimits = [
+      { name: 'READS', namespace_id: limitNamespace(config.name), simple: { limit, period: 60 } },
+    ];
+  config.vars['CACHE_ANONYMOUS_READS'] = limit === null ? 'off' : String(limit);
+}
 function toggle(value: string | undefined): number | null {
   if (value === undefined) return null;
   if (value !== 'on' && value !== 'off') throw new Error('Use on or off');
@@ -156,6 +175,39 @@ export async function query(
     if (!Array.isArray(rows)) throw new Error('Invalid D1 results');
     return rows.map(object);
   });
+}
+
+async function hasTable(io: OperatorIO, config: Config, name: string): Promise<boolean> {
+  const tables = await query(
+    io,
+    config,
+    "SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?",
+    [name],
+  );
+  return tables.length > 0;
+}
+
+// Stop when the database lacks a migration of this checkout. This version's Worker answers `503` on
+// an older schema, and its lifecycle rules delete the objects that an earlier Worker still serves.
+// - `cf d1 migrations apply` asks first, and exits with 0 when the answer is No.
+// - `cf` records each file it applied by its name in the table `d1_migrations`, as `wrangler` does.
+async function requireMigrations(
+  io: OperatorIO,
+  config: Config,
+  remedy = 'Run `pnpm operator upgrade`',
+): Promise<void> {
+  const directory = join(root, config.d1_databases[0]!.migrations_dir);
+  const files = (await readdir(directory)).filter((name) => name.endsWith('.sql')).sort();
+  const applied = new Set(
+    (await hasTable(io, config, 'd1_migrations'))
+      ? (await query(io, config, 'SELECT name FROM d1_migrations')).map((row) => row['name'])
+      : [],
+  );
+  const missing = files.filter((name) => !applied.has(name));
+  if (missing.length)
+    throw new Error(
+      `The database lacks ${missing.join(', ')}. ${remedy} and confirm the migration.`,
+    );
 }
 
 async function exists(io: OperatorIO, path: string): Promise<boolean> {
@@ -370,12 +422,7 @@ export async function runOperator(
       migrations_dir: 'migrations',
     };
     // New databases have no schema. Existing policies must pass validation before any writes.
-    const tables = await query(
-      io,
-      config,
-      "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'scopes'",
-    );
-    if (tables.length) {
+    if (await hasTable(io, config, 'scopes')) {
       const scopes = await query(
         io,
         config,
@@ -393,22 +440,11 @@ export async function runOperator(
     config.workers_dev = origin.hostname.endsWith('.workers.dev');
     if (!config.workers_dev) config.routes = [{ pattern: origin.hostname, custom_domain: true }];
     config.vars['GC_BATCH_SIZE'] = profile === 'free' ? '16' : '256';
-    // The limit on reads without a token of the repository. The template holds the default.
-    const limit =
-      reads === undefined
-        ? config.ratelimits?.find((entry) => entry.name === 'READS')?.simple.limit
-        : reads;
-    if (limit) {
-      config.ratelimits = [
-        { name: 'READS', namespace_id: limitNamespace(name), simple: { limit, period: 60 } },
-      ];
-      config.vars['CACHE_ANONYMOUS_READS'] = String(limit);
-    } else {
-      delete config.ratelimits;
-      config.vars['CACHE_ANONYMOUS_READS'] = 'off';
-    }
+    limitReads(config, reads === undefined ? defaultReads(config) : reads);
     await io.writeConfig(config);
     await io.cf(migrateCommand(config));
+    // `upgrade` would deploy without this namespace, which is registered below: repeat the setup.
+    await requireMigrations(io, config, 'Run the command again');
     // Repeated setup only creates a missing policy; it never re-enables a withdrawn scope.
     await query(
       io,
@@ -445,10 +481,37 @@ export async function runOperator(
   const config = await io.readConfig();
   if (command === 'upgrade') {
     await io.cf(migrateCommand(config));
+    await requireMigrations(io, config);
+    // The saved file holds the operator's choices, and an earlier version may have written it. What
+    // the code of this checkout needs comes from its template.
+    const template = await readTemplate();
+    config.compatibility_date = template.compatibility_date;
+    config.compatibility_flags = template.compatibility_flags;
+    // A file with neither of the two is older than the limit on reads. One without a limit by
+    // choice says `off`.
+    if (!config.ratelimits && config.vars['CACHE_ANONYMOUS_READS'] === undefined) {
+      const limit = defaultReads(template);
+      limitReads(config, limit);
+      if (limit !== null)
+        io.print(
+          `Added the limit on reads without a token: ${limit} keys a minute for each address and namespace. Setup with --anonymous-reads changes it.`,
+        );
+    }
+    // A setup that stopped after it wrote the file left it without namespaces.
+    const scopes = await query(io, config, 'SELECT scope_id FROM scopes');
+    config.vars['NAMESPACES'] = JSON.stringify(scopes.map((row) => text(row['scope_id'])));
+    await io.writeConfig(config);
     await updateLifecycle(io, config);
     await io.cf(deployCommand);
     return;
   }
+  // `deployment`, `teardown` and a `policy` that keeps the retention also work on the schema of an
+  // earlier version: an operator can stop a deployment from any checkout.
+  if (
+    ['bind', 'status', 'purge'].includes(command) ||
+    (command === 'policy' && values['retention-days'])
+  )
+    await requireMigrations(io, config);
   if (command === 'status') {
     const deployment = await query(io, config, 'SELECT * FROM deployment');
     const scopes = await query(io, config, 'SELECT * FROM scopes');
@@ -511,8 +574,9 @@ export async function runOperator(
     // empties the bucket by a lifecycle rule. Each step checks what is left, so a repeat goes on
     // where the last run stopped.
     const databaseExists = await exists(io, `/d1/database/${database}`);
-    // The Worker stops serving at once, also when its deletion fails.
-    if (databaseExists)
+    // The Worker stops serving at once, also when its deletion fails. A database whose first
+    // migration never ran has no switches, and no Worker uses it.
+    if (databaseExists && (await hasTable(io, config, 'deployment')))
       await query(io, config, 'UPDATE deployment SET enabled = 0, writes_enabled = 0');
     // The Worker goes first. After it nothing stores an object, so every object's day has started
     // when the rule is installed.
@@ -600,9 +664,9 @@ export async function runOperator(
     );
     return;
   }
-  // R2 deletes a namespace's objects two days past its retention at the earliest. A longer
-  // retention needs the longer rule first: under the old rule R2 would take the objects of entries
-  // that the new retention keeps.
+  // R2 deletes a namespace's objects 90 days after their creation, or two days past a retention and
+  // a half where that is longer. A longer retention needs the longer rule first: under the old rule
+  // R2 would take the objects of entries that the new retention keeps.
   const retention = values['retention-days'] ? positive(values['retention-days'], 7) * 86400 : null;
   if (retention !== null) await updateLifecycle(io, config, { namespace, retention });
   await query(

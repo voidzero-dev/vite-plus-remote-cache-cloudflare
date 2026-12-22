@@ -116,6 +116,53 @@ export default {
   },
 };`;
 
+// What a deployment of version 1 left in D1: its schema, and three namespaces at `origin`. `one`
+// takes pull request uploads, `two` has the default policy, and `three` was withdrawn.
+export async function versionOne(
+  h: Pick<Awaited<ReturnType<typeof harness>>, 'db' | 'migrate'>,
+  origin: string,
+): Promise<void> {
+  await h.migrate((name) => name < '0004');
+  for (const [scope, id, on, pullRequests] of [
+    ['one', '1', 1, 1],
+    ['two', '2', 1, 0],
+    ['three', '3', 0, 0],
+  ] as const)
+    await h.db
+      .prepare(`INSERT INTO scopes (scope_id, endpoint, repository, repository_id, repository_owner_id,
+        branch, enabled, writes_enabled, pull_requests, policy_version, retention_seconds)
+      VALUES (?1, ?2, 'acme/' || ?1, ?3, '456', 'refs/heads/main', ?4, ?4, ?5, 5, 259200)`)
+      .bind(scope, `${origin}/projects/${scope}`, id, on, pullRequests)
+      .run();
+}
+// Every namespace's registration and policy, in the columns that versions 1 and 2 share.
+export async function policies(
+  h: Pick<Awaited<ReturnType<typeof harness>>, 'db'>,
+): Promise<Record<string, unknown>[]> {
+  const { results } = await h.db
+    .prepare(`SELECT scope_id, endpoint, repository, repository_id, repository_owner_id, enabled,
+      writes_enabled, pull_requests, policy_version, retention_seconds, byte_limit, entry_limit,
+      entries_per_key FROM scopes ORDER BY scope_id`)
+    .all();
+  return results;
+}
+
+// `fetch` for a script that checks its deployment: each request reaches the harness Worker.
+export const reaching =
+  (h: Pick<Awaited<ReturnType<typeof harness>>, 'mf'>): typeof fetch =>
+  async (input, init) => {
+    const request = new Request(input, init);
+    const response = await h.mf.dispatchFetch(request.url, {
+      method: request.method,
+      headers: Object.fromEntries(request.headers),
+      body: await request.arrayBuffer(),
+    });
+    return new Response(await response.arrayBuffer(), {
+      status: response.status,
+      headers: Object.fromEntries(response.headers),
+    });
+  };
+
 export async function harness(
   options: {
     jwksStatus?: number;
@@ -243,14 +290,24 @@ export async function harness(
           /CREATE TRIGGER[\s\S]*?\nEND;|(?:CREATE TABLE|CREATE (?:UNIQUE )?INDEX|INSERT INTO|UPDATE|ALTER TABLE|DROP TRIGGER|DROP TABLE)[\s\S]*?;/g,
         )!,
       });
-    // `only` picks migration files by name, to stop at an earlier schema and upgrade from it.
-    const migrate = (only: (name: string) => boolean = () => true) =>
-      db.batch(
-        files
-          .filter((file) => only(file.name))
-          .flatMap((file) => file.statements)
-          .map((sql) => db.prepare(sql)),
-      );
+    // `only` picks migration files by name, to stop at an earlier schema and upgrade from it. Like
+    // `cf`, this applies the files that `d1_migrations` doesn't name, and records each one there.
+    const migrate = async (only: (name: string) => boolean = () => true) => {
+      await db
+        .prepare(`CREATE TABLE IF NOT EXISTS d1_migrations (id INTEGER PRIMARY KEY AUTOINCREMENT,
+          name TEXT UNIQUE, applied_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL)`)
+        .run();
+      const { results } = await db.prepare('SELECT name FROM d1_migrations').all();
+      const applied = new Set(results.map((row) => row['name']));
+      const missing = files.filter((file) => only(file.name) && !applied.has(file.name));
+      if (missing.length)
+        await db.batch(
+          missing.flatMap((file) => [
+            ...file.statements.map((sql) => db.prepare(sql)),
+            db.prepare('INSERT INTO d1_migrations (name) VALUES (?)').bind(file.name),
+          ]),
+        );
+    };
     if (options.initializeDatabase !== false) {
       await migrate();
       for (const name of ['test', 'other'])

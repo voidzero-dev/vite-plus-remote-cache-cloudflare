@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { test } from 'vite-plus/test';
 import { deploy, checkDeployment } from '../scripts/deploy.ts';
-import { ApiError, readTemplate, type OperatorIO } from '../scripts/operator.ts';
-import { harness } from './helpers.ts';
+import { ApiError, readTemplate, type Config, type OperatorIO } from '../scripts/operator.ts';
+import { harness, policies, reaching, versionOne } from './helpers.ts';
 
 test('button deployment uses provisioned bindings and preserves policies on a fresh-checkout retry', async () => {
   const h = await harness({
@@ -268,6 +270,91 @@ test('button deployment takes the limit on anonymous reads from CACHE_ANONYMOUS_
       await assert.rejects(deployed(value, '1200'), /Use off or a number of keys a minute/, value);
     await assert.rejects(deployed(undefined, 'many'), /Use off or a number of keys a minute/);
     assert.deepEqual(writes, []);
+  } finally {
+    await h.close();
+  }
+});
+
+// Run `action` in a repository whose `wrangler.jsonc` holds `config`. Setup reads that file itself,
+// and a test must not replace this repository's own.
+async function withTemplate<T>(config: Config, action: () => Promise<T>): Promise<T> {
+  const read = fs.readFile;
+  fs.readFile = (async (path: string, ...rest: [never]) =>
+    String(path).endsWith('/wrangler.jsonc')
+      ? JSON.stringify(config)
+      : read(path, ...rest)) as typeof fs.readFile;
+  syncBuiltinESMExports();
+  try {
+    return await action();
+  } finally {
+    fs.readFile = read;
+    syncBuiltinESMExports();
+  }
+}
+
+test('button deployment of a repository that keeps its version 1 wrangler.jsonc adds the limit on reads and keeps the policies', async () => {
+  const h = await harness({
+    initializeDatabase: false,
+    namespaces: ['one', 'two', 'three'],
+    deploymentId: 'button-test',
+  });
+  const database = '12345678-1234-1234-1234-123456789abc';
+  // The file has no setting of the limit.
+  const copy = await readTemplate();
+  delete copy.ratelimits;
+  delete copy.vars['CACHE_ANONYMOUS_READS'];
+  copy.name = 'custom-worker';
+  copy.vars['CACHE_REPOSITORY'] = 'acme/one';
+  copy.vars['CACHE_NAMESPACE'] = 'one';
+  copy.d1_databases[0]!.database_id = database;
+  let config: Config | undefined;
+  let deployed: Config | undefined;
+  const io: OperatorIO = {
+    async api(path, _method, body) {
+      if (path === '/workers/subdomain') return { subdomain: 'team' };
+      if (path === `/d1/database/${database}`) return { uuid: database, name: 'custom-index' };
+      if (!path.endsWith('/query')) return { domains: [] };
+      const { sql, params } = body as { sql: string; params: (string | number | null)[] };
+      return [
+        await h.db
+          .prepare(sql)
+          .bind(...params)
+          .all(),
+      ];
+    },
+    async github(repository) {
+      return {
+        id: 1,
+        full_name: repository,
+        owner: { id: 456 },
+        private: false,
+        visibility: 'public',
+      };
+    },
+    async cf(args) {
+      if (args[1] === 'migrations') await h.migrate();
+      if (args[0] === 'deploy') deployed = config;
+    },
+    async readConfig() {
+      return structuredClone(config!);
+    },
+    async writeConfig(value) {
+      config = structuredClone(value);
+    },
+    async lifecycle() {},
+    print() {},
+  };
+  try {
+    await versionOne(h, 'https://custom-worker.team.workers.dev');
+    const before = await policies(h);
+    await withTemplate(copy, () =>
+      deploy(copy, io, { WORKERS_CI_BUILD_UUID: 'button-test' }, reaching(h), async () => {}),
+    );
+    assert.equal(deployed!.ratelimits![0]!.name, 'READS');
+    assert.deepEqual(deployed!.ratelimits![0]!.simple, { limit: 6000, period: 60 });
+    assert.equal(deployed!.vars['CACHE_ANONYMOUS_READS'], '6000');
+    assert.deepEqual(JSON.parse(deployed!.vars['NAMESPACES']!).sort(), ['one', 'three', 'two']);
+    assert.deepEqual(await policies(h), before);
   } finally {
     await h.close();
   }

@@ -13,7 +13,7 @@ import {
   type Config,
   type OperatorIO,
 } from '../scripts/operator.ts';
-import { blobName, bytes, decodeResponse, harness } from './helpers.ts';
+import { blobName, bytes, decodeResponse, harness, policies, versionOne } from './helpers.ts';
 
 type Harness = Awaited<ReturnType<typeof harness>>;
 
@@ -318,41 +318,151 @@ test('operator setup validates before writes and preserves withdrawal on retries
   }
 });
 
-test('operator upgrade applies migrations before deploying', async () => {
-  const config = await readTemplate();
-  const steps: string[] = [];
-  let installed: unknown;
-  const io: OperatorIO = {
-    async api() {
-      return [{ success: true, results: [{ scope_id: 'docs', retention_seconds: 7 * 86400 }] }];
-    },
-    async github() {
-      throw new Error('Unexpected GitHub request');
-    },
-    async readConfig() {
-      return structuredClone(config);
-    },
-    async writeConfig() {
-      steps.push('write');
-    },
-    async cf(args) {
-      steps.push(args.join(' '));
-    },
-    async lifecycle(_bucket, rules) {
-      steps.push('lifecycle');
-      installed = rules;
-    },
-    print() {},
-  };
-  await runOperator(['upgrade'], io);
-  assert.deepEqual(steps, [
-    `d1 migrations apply ${config.d1_databases[0]!.database_id} --dir migrations`,
-    'lifecycle',
-    'deploy --mode operator --force',
-  ]);
-  // The rules delete the objects of the version that the migration replaced, and this version's
-  // objects at their age limit.
-  assert.deepEqual(installed, lifecycleRules({ docs: 7 * 86400 }));
+test('operator upgrade moves a version 1 deployment to this version, and keeps its policies and its settings', async () => {
+  const h = await harness({ initializeDatabase: false });
+  try {
+    const origin = 'https://cache.example.com';
+    await versionOne(h, origin);
+    const before = await policies(h);
+    const { config, io, printed, steps, rules } = await deployedOperator(h, {
+      cf: async (args) => {
+        if (args[1] === 'migrations') await h.migrate();
+      },
+    });
+    const template = structuredClone(config);
+    // The file that version 1 wrote has no limit on reads, and another compatibility date and
+    // flags. The operator set `LIMITS`. A setup that stopped early left no namespace in the file.
+    delete config.ratelimits;
+    delete config.vars['CACHE_ANONYMOUS_READS'];
+    Object.assign(config, { name: 'version-one', compatibility_date: '2026-01-01' });
+    config.compatibility_flags = [];
+    config.vars['LIMITS'] = '{"keys":32}';
+    config.vars['NAMESPACES'] = '[]';
+    const saved = structuredClone(config);
+    let written: Config | undefined;
+    const upgrade = () =>
+      runOperator(['upgrade'], {
+        ...io,
+        async writeConfig(value) {
+          steps.push('config');
+          written = structuredClone(value);
+        },
+      });
+
+    await upgrade();
+    assert.deepEqual(steps, [
+      `d1 migrations apply ${config.d1_databases[0]!.database_id} --dir migrations`,
+      'config',
+      `lifecycle ${config.r2_buckets[0]!.bucket_name}`,
+      'deploy --mode operator --force',
+    ]);
+    // The rules delete the objects of the version that the migration replaced, and this version's
+    // objects at their age limit.
+    assert.deepEqual(rules, [lifecycleRules({ one: 259200, three: 259200, two: 259200 })]);
+    assert.deepEqual(await policies(h), before);
+    assert.deepEqual((await h.db.prepare('PRAGMA foreign_key_check').all()).results, []);
+    // The code's compatibility settings and the limit on reads come from the template. Everything
+    // else in the file is the operator's.
+    const namespace = written!.ratelimits![0]!.namespace_id;
+    assert.notEqual(namespace, template.ratelimits![0]!.namespace_id);
+    const reads = { namespace_id: namespace, simple: { limit: 6000, period: 60 } };
+    assert.deepEqual(written, {
+      ...saved,
+      compatibility_date: template.compatibility_date,
+      compatibility_flags: template.compatibility_flags,
+      ratelimits: [{ name: 'READS', ...reads }],
+      vars: {
+        ...saved.vars,
+        CACHE_ANONYMOUS_READS: '6000',
+        NAMESPACES: written!.vars['NAMESPACES'],
+      },
+    });
+    assert.deepEqual(JSON.parse(written!.vars['NAMESPACES']!).sort(), ['one', 'three', 'two']);
+    const worker = workerConfig(written!);
+    assert.deepEqual('READS' in worker.env ? worker.env.READS : undefined, {
+      type: 'rate-limit',
+      namespace,
+      simple: reads.simple,
+    });
+    assert.equal(printed.length, 1);
+    assert.match(printed[0]!, /6000 keys a minute/);
+
+    // A later upgrade keeps the limit that the file states, `off` included, and says nothing.
+    for (const [limit, variable] of [
+      [[{ name: 'READS', namespace_id: '7', simple: { limit: 42, period: 60 } }], '42'],
+      [undefined, 'off'],
+    ] as const) {
+      if (limit) config.ratelimits = structuredClone([...limit]) as Config['ratelimits'] & {};
+      else delete config.ratelimits;
+      config.vars['CACHE_ANONYMOUS_READS'] = variable;
+      await upgrade();
+      assert.deepEqual(written!.ratelimits, limit);
+      assert.equal(written!.vars['CACHE_ANONYMOUS_READS'], variable);
+    }
+    assert.equal(printed.length, 1);
+  } finally {
+    await h.close();
+  }
+});
+
+test('commands that need the schema of this version stop before a write when the database lacks a migration', async () => {
+  const h = await harness({ initializeDatabase: false });
+  try {
+    await versionOne(h, 'https://cache.example.com');
+    const before = await policies(h);
+    // `cf` asks before it applies a migration, and exits with 0 when the answer is No.
+    const { config, io, printed, steps } = await deployedOperator(h, {
+      api: (path) =>
+        path.startsWith('/d1/database?')
+          ? [{ name: 'cache', uuid: 'database' }]
+          : { domains: [], storage_class: 'Standard' },
+    });
+    const operator: OperatorIO = {
+      ...io,
+      github: async () => ({ ...publicRepository, id: 1 }),
+      async writeConfig() {
+        steps.push('config');
+      },
+    };
+    const run = (...args: string[]) => runOperator(args, operator);
+    const migrate = `d1 migrations apply ${config.d1_databases[0]!.database_id} --dir migrations`;
+    const lacks = /lacks 0004_protocol_version_2\.sql\. Run `pnpm operator upgrade` and confirm/;
+    await assert.rejects(run('upgrade'), lacks);
+    assert.deepEqual(steps.splice(0), [migrate]);
+    for (const args of [
+      ['bind', '--namespace', 'one', '--repo', 'acme/one'],
+      ['bind', '--namespace', 'four', '--repo', 'acme/one'],
+      ['status'],
+      ['purge', '--namespace', 'one', '--confirm', 'one'],
+      ['policy', '--namespace', 'one', '--retention-days', '14'],
+    ])
+      await assert.rejects(run(...args), lacks, args.join(' '));
+    // Setup writes its configuration before the migration, so that teardown can remove what a
+    // stopped setup created.
+    const setup = ['setup', '--name', 'cache', '--namespace', 'one', '--repo', 'acme/one'];
+    await assert.rejects(
+      run(...setup, '--origin', 'https://cache.example.com'),
+      /lacks 0004_protocol_version_2\.sql\. Run the command again and confirm/,
+    );
+    assert.deepEqual(steps.splice(0), ['config', 'd1 migrations apply database --dir migrations']);
+    assert.deepEqual(await policies(h), before);
+    assert.deepEqual(printed, []);
+
+    // An operator can stop a deployment from any checkout.
+    await run('policy', '--namespace', 'one', '--enabled', 'off');
+    await run('deployment', '--enabled', 'off', '--writes', 'off');
+    assert.equal((await policies(h)).find((row) => row['scope_id'] === 'one')!['enabled'], 0);
+    assert.deepEqual(await h.db.prepare('SELECT enabled, writes_enabled FROM deployment').first(), {
+      enabled: 0,
+      writes_enabled: 0,
+    });
+
+    // A database that `cf` never migrated has no record of any migration.
+    await h.db.prepare('DROP TABLE d1_migrations').run();
+    await assert.rejects(run('status'), /lacks 0001_cache\.sql, .*0004_protocol_version_2\.sql\./);
+  } finally {
+    await h.close();
+  }
 });
 
 test('operator help names every command and says what the entry limit counts', async () => {
@@ -777,9 +887,11 @@ test('teardown resumes after a step failed', async () => {
   const failing = new Set(['workers', 'd1']);
   const steps: string[] = [];
   const io: OperatorIO = {
-    async api(path) {
+    async api(path, _method, body) {
       if (gone.has(path.split('/')[1]!)) throw new ApiError(404);
       if (!path.endsWith('/query')) return {};
+      const { sql } = body as { sql: string };
+      if (sql.startsWith('SELECT')) return [{ success: true, results: [{ name: 'deployment' }] }];
       steps.push('disable');
       return [{ success: true, results: [] }];
     },
@@ -811,6 +923,46 @@ test('teardown resumes after a step failed', async () => {
   assert.deepEqual(steps.splice(0), ['disable', 'delete workers', 'rule']);
   await runOperator(args, io);
   assert.deepEqual(steps.splice(0), ['disable', 'rule', 'delete d1', 'delete r2']);
+});
+
+test('teardown removes a deployment whose first migration never ran', async () => {
+  const h = await harness({ initializeDatabase: false });
+  // Setup created the database and the bucket and stopped before the migration: no Worker exists.
+  const { config, io, printed, steps } = await deployedOperator(h, {
+    api(path) {
+      if (path.startsWith('/workers/')) throw new ApiError(404);
+    },
+  });
+  try {
+    await runOperator(['teardown', '--confirm', config.name], io);
+    assert.deepEqual(steps, [
+      `lifecycle ${config.r2_buckets[0]!.bucket_name}`,
+      `d1 delete ${config.d1_databases[0]!.database_id} --force`,
+      `r2 buckets delete ${config.r2_buckets[0]!.bucket_name} --force`,
+    ]);
+    assert.deepEqual(printed, ['Removed cache storage and Worker.']);
+  } finally {
+    await h.close();
+  }
+});
+
+test('purge records a later time than the last purge, also when the clock is behind it', async () => {
+  const h = await harness();
+  const { io } = await deployedOperator(h);
+  try {
+    const { ahead } = (await h.db
+      .prepare(
+        "UPDATE scopes SET purged_at = unixepoch() + 60 WHERE scope_id = 'test' RETURNING purged_at AS ahead",
+      )
+      .first<{ ahead: number }>())!;
+    await runOperator(['purge', '--namespace', 'test', '--confirm', 'test'], io);
+    assert.deepEqual(
+      await h.db.prepare("SELECT purged_at FROM scopes WHERE scope_id = 'test'").first(),
+      { purged_at: ahead + 1 },
+    );
+  } finally {
+    await h.close();
+  }
 });
 
 test('purge withdraws one namespace by one written row, and Cron removes its entries, blobs and uploads', async () => {
