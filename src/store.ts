@@ -178,7 +178,8 @@ async function waitingBytes(
 //   and R2 says which upload's bytes arrived. A store that names neither gets `404` before it
 //   writes its value.
 // - A value that is longer than a byte limit of the namespace or the deployment, alone or with
-//   the blob it names, is `413` before the store writes it.
+//   the blob it names, is `413` before the store writes it. The publication compares the lengths
+//   again: a limit can be lowered and the blob can change while the value arrives.
 // - A value longer than `unreserved` reserves room before the store writes it. A shorter one
 //   reserves nothing and writes no row before its entry. `unreserved` is the value limit unless
 //   the deployment lowered it, so by default no store reserves.
@@ -202,8 +203,8 @@ export async function store(
   if (blob !== null && scope.blob_held === null && waiting === null)
     throw new HttpError(404, 'blob_missing');
   // No entry that leaves makes room for an entry longer than a byte limit: its value, and the
-  // blob it names, which stays while the entry does. A store that reserves nothing would
-  // publish, drop the namespace's other entries after its publication, and still not fit.
+  // blob it names, which stays while the entry does. `publish` refuses such an entry too, after
+  // the store has written its value.
   const bytes = length + (waiting?.size ?? scope.blob_held ?? 0);
   if (bytes > scope.byte_limit || bytes > scope.deployment_byte_limit) tooLarge();
   let target: Upload | undefined;
@@ -235,10 +236,11 @@ export async function store(
         ),
       );
     } catch (error) {
-      // A guard that failed is an answer from D1: nothing was published.
+      // An entry over a byte limit, a missing blob and a guard that failed are answers from D1:
+      // nothing was published.
       unpublished =
         error instanceof HttpError &&
-        (error.code === 'publication_guard' || error.code === 'blob_missing');
+        ['size_limit', 'blob_missing', 'publication_guard'].includes(error.code);
       throw error;
     }
     // An empty map: a later version can add a field, which this version's clients ignore.

@@ -196,7 +196,7 @@ pnpm operator deployment --enabled off
 pnpm operator upgrade
 ```
 
-`bind` refreshes repository display data and owner ID for an existing repository, or registers a new namespace. It never silently moves existing public data to a different repository. It takes no limit and no switch: a new namespace gets the defaults, and `policy` changes them. A command refuses an option or a name that it doesn't read. Per-scope and deployment byte/entry limits all apply; use `--byte-limit` and `--entry-limit` to change them explicitly. `--entries-per-key` sets how many entries a key keeps; a fetch reads up to that many values per key. An upload that is larger than a byte limit returns `413`. So does a store whose entry is larger than one: its value, plus the blob it names. The store is refused before it writes anything, since no entry that leaves would make room for it.
+`bind` refreshes repository display data and owner ID for an existing repository, or registers a new namespace. It never silently moves existing public data to a different repository. It takes no limit and no switch: a new namespace gets the defaults, and `policy` changes them. A command refuses an option or a name that it doesn't read. Per-scope and deployment byte/entry limits all apply; use `--byte-limit` and `--entry-limit` to change them explicitly. `--entries-per-key` sets how many entries a key keeps; a fetch reads up to that many values per key. An upload that is larger than a byte limit returns `413`. So does a store whose entry is larger than one: its value, plus the blob it names. The store is refused before it writes anything, or when it publishes if a limit or the blob changed while its value arrived: no entry that leaves would make room for it.
 
 ### Limits and eviction
 

@@ -1669,6 +1669,18 @@ test('a disabled namespace or deployment, a policy change, or an expired token o
     await publish(h.db, upload, entry);
     assert.deepEqual(await keysOf(h), ['A']);
     assert.equal((await counts(h)).charged, 100 * changes.length + 3);
+
+    // A blob of 0 bytes is one the namespace holds: a store that shares it is refused for the
+    // policy, and gets no `404`.
+    const scope = await getScope(h.db, 'test');
+    const empty = await reserve(h.db, scope, writer(), 0, undefined, 'empty');
+    const named = { ...entry, blob: 'empty', waiting: empty.upload_id };
+    await publish(h.db, unreserved(scope, writer()), named);
+    const stale = { ...scope, policy_version: scope.policy_version - 1 };
+    await assert.rejects(publish(h.db, unreserved(stale, writer()), { ...named, waiting: null }), {
+      status: 503,
+      code: 'publication_guard',
+    });
   } finally {
     await h.close();
   }
@@ -2974,6 +2986,156 @@ test('an upload that D1 refuses for its policy or its token drops no entry', asy
           `${change ?? `a token of ${seconds} seconds`}, entries of ${holder}`,
         );
         assert.ok(tries <= 2, `${tries} tries`);
+      } finally {
+        await h.close();
+      }
+    }
+});
+
+test('a store whose entry no longer fits a byte limit when it publishes is 413 and drops no entry, whether or not it reserves', async () => {
+  const archive = new Uint8Array(1000).fill(7);
+  // What changes while the store's value arrives. `other` holds an entry of 100 bytes.
+  const cases: {
+    what: string;
+    // The blob that `test` holds under `shared`, and the bytes that wait under the name.
+    held?: Uint8Array;
+    waits?: Uint8Array;
+    value: number;
+    // The namespace's byte limit from the start, and the change.
+    limit?: number;
+    change: string;
+    status: number;
+  }[] = [
+    ...[
+      { value: 201, status: 413 },
+      { value: 200, status: 200 },
+    ].flatMap(({ value, status }) => [
+      {
+        what: 'the deployment has a lower limit',
+        waits: archive,
+        value,
+        change: 'UPDATE deployment SET byte_limit = 1200',
+        status,
+      },
+      {
+        what: 'the deployment has a lower limit, and the store shares a blob',
+        held: archive,
+        value,
+        change: 'UPDATE deployment SET byte_limit = 1200',
+        status,
+      },
+      {
+        what: 'the deployment has a lower limit, and the store names no blob',
+        value,
+        change: 'UPDATE deployment SET byte_limit = 200',
+        status,
+      },
+      {
+        what: 'the shorter bytes that waited are gone, and the name holds longer ones',
+        held: archive,
+        waits: new Uint8Array(50),
+        value,
+        limit: 1200,
+        change: "UPDATE uploads SET lease_until = unixepoch() - 1 WHERE blob = 'shared'",
+        status,
+      },
+    ]),
+    {
+      // The policy has changed too. No later try fits, so the size is the answer.
+      what: 'the namespace has a lower limit, and the store shares a blob',
+      held: archive,
+      value: 201,
+      change: "UPDATE scopes SET byte_limit = 1200 WHERE scope_id = 'test'",
+      status: 413,
+    },
+    {
+      // No store takes bytes that waited under the policy before, so the name has none. That
+      // answer comes first.
+      what: 'the namespace has a lower limit, and nothing but bytes that waited before it',
+      waits: archive,
+      value: 201,
+      change: "UPDATE scopes SET byte_limit = 1200 WHERE scope_id = 'test'",
+      status: 404,
+    },
+    {
+      // Longer bytes that the name holds don't count when the store takes shorter ones.
+      what: 'the store takes the shorter bytes that wait',
+      held: archive,
+      waits: new Uint8Array(50),
+      value: 201,
+      change: 'UPDATE deployment SET byte_limit = 251',
+      status: 200,
+    },
+  ];
+  for (const limits of [defaults, { ...defaults, unreserved: 1 }])
+    for (const { what, held, waits, value, limit, change, status } of cases) {
+      const label = `${what}, a value of ${value} bytes, unreserved ${limits.unreserved}`;
+      const h = await harness();
+      try {
+        const env = await bindings(h);
+        await fill(h, 'other', 'old', 1, 100, null, 1000);
+        const write = async (request: Request) =>
+          assert.equal((await run(h, env, request, { limits })).status, 200, label);
+        if (held) {
+          await write(uploading('shared', held));
+          await write(storing(bytes('old'), new Uint8Array(1), 'shared'));
+        }
+        if (limit)
+          await h.db
+            .prepare("UPDATE scopes SET byte_limit = ? WHERE scope_id = 'test'")
+            .bind(limit)
+            .run();
+        if (waits) await write(uploading('shared', waits));
+        const before = { counts: await counts(h), objects: await objects(h) };
+        const stored = run(
+          h,
+          {
+            ...env,
+            ARTIFACTS: replaced(env.ARTIFACTS, {
+              put: async (object: string, body: ReadableStream<Uint8Array>) => {
+                const written = await env.ARTIFACTS.put(object, body);
+                await h.db.prepare(change).run();
+                return written;
+              },
+            }),
+          },
+          storing(bytes('new'), new Uint8Array(value), waits || held ? 'shared' : undefined),
+          { limits },
+        );
+        if (status === 200) {
+          assert.equal((await stored).status, 200, label);
+          assert.ok((await keysOf(h)).includes('new'), label);
+          // The entry and its blob fit the limits by themselves, and the others left.
+          const row = await h.db
+            .prepare(`SELECT (SELECT sum(charged_bytes) FROM scopes) <= d.byte_limit
+              AND (SELECT charged_bytes <= byte_limit FROM scopes WHERE scope_id = 'test') AS fits
+              FROM deployment d`)
+            .first<{ fits: number }>();
+          assert.equal(row!.fits, 1, label);
+          continue;
+        }
+        const code = status === 413 ? 'size_limit' : 'blob_missing';
+        await assert.rejects(stored, { status, code }, label);
+        const after = await counts(h);
+        assert.deepEqual(
+          [after.entries, after.blobs, after.garbage],
+          [before.counts.entries, before.counts.blobs, before.counts.garbage],
+          label,
+        );
+        if (limits.unreserved > value) {
+          // A store that reserved nothing deletes its value itself.
+          assert.deepEqual(await objects(h), before.objects, label);
+          assert.deepEqual(after, before.counts, label);
+        } else {
+          // One that reserved leaves its row, with its lease ended, for Cron to find the value.
+          assert.equal((await objects(h)).length, before.objects.length + 1, label);
+          const rows = await uploadRows(h);
+          assert.equal(rows.length, before.counts.uploads + 1, label);
+          assert.ok(
+            rows.some((row) => row.charged_bytes === value && row.ended === 1),
+            label,
+          );
+        }
       } finally {
         await h.close();
       }

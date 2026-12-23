@@ -77,8 +77,9 @@ interface Usage {
   // publication, which reads none of those rows.
   upload_bytes: number;
   deployment_upload_bytes: number;
-  // 1 when the namespace holds the blob the statement names.
-  blob_held: number;
+  // The length of the blob that the statement names, waiting or held: see `SELECTED`. 0 when the
+  // statement names none, and null when the namespace has no bytes for the name.
+  blob_held: number | null;
   // 1 when the deployment is within a fifth of a limit and its recorded time is an hour old.
   near_limit_due: number;
 }
@@ -371,10 +372,6 @@ const SHAREABLE = `b.stored_at > max(s.purged_at,
 // The blob `b` that namespace `s` holds under `name`, when a store may name it.
 const SHAREABLE_BLOB = (name: string) =>
   `b.scope_id = s.scope_id AND b.name = ${name} AND ${SHAREABLE}`;
-// 1 when namespace `s` holds such a blob under `name`.
-function shareable(name: string): string {
-  return `EXISTS (SELECT 1 FROM blobs b WHERE ${SHAREABLE_BLOB(name)})`;
-}
 // How many uploads of one name a store looks at for bytes to take: as many as an isolate admits
 // writes at once. Jobs that build one output together upload it under one name, and a store finds
 // its own upload behind every one that started later. Past this number it answers `404` although
@@ -393,16 +390,20 @@ function waiting(upload: string, scope: string, name: string, at = 'unixepoch()'
     AND ${upload}.lease_until > ${at} AND ${upload}.policy_version = ${scope}.policy_version
     AND ${upload}.lease_until - ${LEASE_SECONDS} > ${scope}.purged_at`;
 }
-// 1 when namespace `s` has bytes for a blob named `?2`: a blob that a store may share, or the
-// waiting upload `?3`.
-const HELD = `(${shareable('?2')}
-  OR EXISTS (SELECT 1 FROM uploads p WHERE p.upload_id = ?3 AND ${waiting('p', 's', '?2')}))`;
+// The length of the blob that a store of namespace `s` publishes when it names `?2`: the waiting
+// upload `?3` while the store can take it, or else the blob that the namespace holds and a store may
+// share. 0 for a store that names no blob, and null when the namespace has no bytes for the name.
+// - A publication prefers the upload, so the upload comes first here. `coalesce` stops at it: SQLite
+//   reads the row of the held blob only when the store can't take the upload.
+const SELECTED = `(CASE WHEN ?2 IS NULL THEN 0 ELSE coalesce(
+    (SELECT p.blob_size FROM uploads p WHERE p.upload_id = ?3 AND ${waiting('p', 's', '?2')}),
+    (SELECT b.size FROM blobs b WHERE ${SHAREABLE_BLOB('?2')})) END)`;
 // What the rows of `uploads` hold, in one pass over them: the bytes that the writes of namespace
 // `?1` reserve and that all of them do, and the highest `seq`.
 const RESERVED = `(SELECT coalesce(sum(CASE WHEN scope_id = ?1 THEN charged_bytes END), 0) AS own,
     coalesce(sum(charged_bytes), 0) AS every, coalesce(max(seq), 0) AS last FROM uploads)`;
-// The statement that reads the `Usage` of namespace `?1`. `?2` and `?3` are those of `HELD`, and `?4`
-// is the expiry of the token that a reservation runs under.
+// The statement that reads the `Usage` of namespace `?1`. `?2` and `?3` are those of `SELECTED`, and
+// `?4` is the expiry of the token that a reservation runs under.
 // - For a reservation it counts what the rows of `uploads` reserve with what the namespace and the
 //   deployment hold: a reservation must fit beside every other one.
 // - After a publication it leaves the reservations out, and reads none of their rows. Entries and
@@ -417,7 +418,7 @@ const usageOf = (reserving: boolean) => `SELECT s.policy_version,
     t.entries AS deployment_entries, d.entry_limit AS deployment_entry_limit,
     t.bytes + u.every AS deployment_bytes, d.byte_limit AS deployment_byte_limit,
     u.own AS upload_bytes, u.every AS deployment_upload_bytes,
-    ${HELD} AS blob_held,
+    ${SELECTED} AS blob_held,
     (d.near_limit_at <= unixepoch() - ${NEAR_LIMIT_SECONDS}
       AND (t.entries * 5 >= d.entry_limit * 4 OR t.bytes * 5 >= d.byte_limit * 4)) AS near_limit_due
   FROM scopes s, deployment d,
@@ -744,6 +745,15 @@ export async function reserve(
 // that reserved still has its lease. Every later statement acts only if that entry exists, so a
 // guard that fails changes nothing. No statement marks the upload first: that would be a written
 // row per store.
+// - The first statement also requires that the entry fits the byte limits of the namespace and the
+//   deployment by itself: its value, and the blob that this publication selects. `store` compared
+//   them before it wrote the value. While the value arrives, an operator can lower a limit, or the
+//   waiting upload's lease can end and leave the store a longer blob that the name holds. The
+//   eviction after the publication keeps the new entry, so for an entry over a limit it would drop
+//   others, up to 1,360 of them, and still not fit.
+// - When the first statement adds no entry, the usage that the batch reads last says why: `404`
+//   when the namespace has no bytes for the blob, `413` when the entry is longer than a byte limit,
+//   and `503 (publication_guard)` otherwise.
 // - The second statement charges the namespace's counters for what the store adds: the entry, its
 //   value, and the bytes that its blob's name gains. One written row for all of it: a trigger on
 //   each insert would write the counters once for the entry and once for the blob. It runs before
@@ -818,15 +828,14 @@ export async function publish(
       ORDER BY e.seq DESC LIMIT 1) = ?6${
         direct ? '' : ` AND EXISTS (SELECT 1 FROM uploads own WHERE own.upload_id = ?5)`
       }`;
-  // The waiting upload `p`, when namespace `scope` can take its bytes at the time `at`.
-  const taken = (scope: string, at?: string) =>
-    `p.upload_id = ?3 AND ${waiting('p', scope, '?2', at)}`;
   // The time at which the first statement accepted the store: the recorded use of the entry it
   // added. It is null when that statement added none, and no lease compares with null. `NOW` puts
   // the time a second past the last purge when the clock is behind that, and the lease of an upload
   // that reserved after the purge ends later still.
   const accepted = `(SELECT CASE WHEN e.value_object = ?6 THEN e.used_at END FROM entries e
       WHERE e.scope_id = ?1 AND e.key = ?4 ORDER BY e.seq DESC LIMIT 1)`;
+  // The waiting upload `p`, when namespace `scope` could take its bytes at that time.
+  const taken = (scope: string) => `p.upload_id = ?3 AND ${waiting('p', scope, '?2', accepted)}`;
   const statements = [
     statement(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
       SELECT s.scope_id, ?4,
@@ -842,21 +851,20 @@ export async function publish(
           AND u.lease_until > unixepoch() AND u.token_exp > unixepoch()
           AND u.policy_version = s.policy_version)`
         }
-        AND (?2 IS NULL OR ${shareable('?2')}
-          OR EXISTS (SELECT 1 FROM uploads p WHERE ${taken('s')}))
+        AND ?7 + ${SELECTED} <= min(s.byte_limit, d.byte_limit)
       RETURNING seq`),
     statement(`UPDATE scopes SET entry_count = entry_count + 1,
         charged_bytes = charged_bytes + ?7 + coalesce((
           SELECT p.blob_size - coalesce((SELECT b.size FROM blobs b
             WHERE b.scope_id = p.scope_id AND b.name = p.blob), 0)
-          FROM uploads p WHERE ${taken('scopes', accepted)}), 0)
+          FROM uploads p WHERE ${taken('scopes')}), 0)
       WHERE scope_id = ?1 AND ${published}`),
     ...(takes
       ? [
           statement(`INSERT INTO blobs (scope_id, name, object, size, stored_at)
         SELECT s.scope_id, p.blob, p.blob_object, p.blob_size, ${NOW}
         FROM uploads p JOIN scopes s ON s.scope_id = p.scope_id
-        WHERE s.scope_id = ?1 AND ${taken('s', accepted)}
+        WHERE s.scope_id = ?1 AND ${taken('s')}
         ON CONFLICT (scope_id, name) DO UPDATE
           SET object = excluded.object, size = excluded.size, stored_at = excluded.stored_at`),
         ]
@@ -893,7 +901,13 @@ export async function publish(
   }
   let usage = results.at(-1)!.results[0] as Usage | undefined;
   if (results[0]!.results.length !== 1) {
-    if (entry.blob !== null && usage && !usage.blob_held) throw new HttpError(404, 'blob_missing');
+    if (usage) {
+      if (usage.blob_held === null) throw new HttpError(404, 'blob_missing');
+      // This holds for a store whose policy changed too: a try with the same blob meets the
+      // same limit.
+      const bytes = entry.valueSize + usage.blob_held;
+      if (bytes > usage.byte_limit || bytes > usage.deployment_byte_limit) tooLarge();
+    }
     throw new HttpError(503, 'publication_guard');
   }
   // The entry is stored. What follows is best effort: the next store tries again.
