@@ -6,24 +6,23 @@ import { harness } from './helpers.ts';
 import { failureDetail, runSuite, type Report } from '../scripts/e2e/suite.ts';
 import { retireTestData, seedManual, type Admin } from '../scripts/e2e/fixtures.ts';
 import { githubTokens, settingsFrom } from '../scripts/ci.ts';
+import { ApiError, readTemplate, runOperator, type OperatorIO } from '../scripts/operator.ts';
 import { defaults, MiB } from '../src/limits.ts';
 
 // The event of a run decides what its token may do. A manual run's is refused, a pull request's
 // stores while the namespace takes pull request uploads, and a push's stores.
 // A pull request that deploys to resources of its own runs the store checks with its own token,
-// and the maximum payloads: nothing else uses those resources.
+// the maximum payloads, a purge and the wait for Cron: nothing else uses those resources.
 const modes = [
-  { mode: 'manual smoke', event: 'workflow_dispatch', full: false, checks: 11, runs: 2 },
-  { mode: 'pull request smoke', event: 'pull_request', full: false, checks: 14, runs: 2 },
-  { mode: 'push smoke', event: 'push', full: false, checks: 20, runs: 2 },
-  { mode: 'push full', event: 'push', full: true, cron: true, checks: 21, runs: 1 },
+  { mode: 'manual smoke', event: 'workflow_dispatch', checks: 11, runs: 2 },
+  { mode: 'pull request smoke', event: 'pull_request', checks: 14, runs: 2 },
+  { mode: 'push smoke', event: 'push', checks: 20, runs: 2 },
   {
     mode: 'pull request on a deployment of its own',
     event: 'pull_request',
-    stores: true,
-    full: true,
-    checks: 22,
-    runs: 1,
+    own: true,
+    checks: 24,
+    runs: 2,
   },
 ];
 // The limit on anonymous reads of the local deployment, in keys a minute: 32 fetches of 64 keys.
@@ -39,13 +38,13 @@ function administrator(h: Harness): { admin: Admin; written: () => number } {
   let written = 0;
   const admin: Admin = {
     async sql(sql, params = []) {
-      // The suite polls with these statements while it waits for Cron.
-      if (/^SELECT (seq FROM entries|object FROM garbage) WHERE /.test(sql)) await h.cron();
       const result = await h.db
         .prepare(sql)
         .bind(...params)
         .all();
       written += result.meta.rows_written;
+      // The suite ends the grace periods of objects with this statement while it waits for Cron.
+      if (sql.startsWith('UPDATE garbage SET delete_after = 0')) await h.cron();
       return result.results;
     },
     async put(key, value) {
@@ -57,6 +56,7 @@ function administrator(h: Harness): { admin: Admin; written: () => number } {
     async exists(key) {
       return (await h.bucket.head(key)) !== null;
     },
+    list: async () => (await h.bucket.list()).objects.map((object) => object.key),
   };
   return { admin, written: () => written };
 }
@@ -94,8 +94,36 @@ function requests(h: Harness): (url: string, init?: RequestInit) => Promise<Resp
   };
 }
 
-// The namespaces of staging beside `test` and `other`. Staging turns pull request uploads on for
-// its namespaces.
+// The operator's commands on the harness database. `purge` and `policy` need the file that setup
+// wrote and D1's API, and nothing else of Cloudflare's.
+function operator(h: Harness): (args: string[]) => Promise<void> {
+  const refused = async () => {
+    throw new Error('Unexpected operator call');
+  };
+  const io: OperatorIO = {
+    async api(path, _method, body) {
+      if (!path.endsWith('/query')) return refused();
+      const { sql, params } = body as { sql: string; params: string[] };
+      return [
+        await h.db
+          .prepare(sql)
+          .bind(...params)
+          .all(),
+      ];
+    },
+    readConfig: readTemplate,
+    github: refused,
+    cf: refused,
+    writeConfig: refused,
+    lifecycle: refused,
+    print() {},
+  };
+  return (args) => runOperator(args, io);
+}
+
+// The namespaces of staging that the harness doesn't create: it has `test` and `other`. Staging
+// turns pull request uploads on for its namespaces, and a namespace here keeps an entry for as long
+// as there, a retention of a day.
 async function staging(h: Harness): Promise<void> {
   for (const scope of ['e2e', 'manual', 'limited'])
     await h.db
@@ -104,11 +132,12 @@ async function staging(h: Harness): Promise<void> {
       VALUES (?, ?, 'owner/repo', '123', '456', 1)`)
       .bind(scope, `https://cache.example.com/projects/${scope}`)
       .run();
+  await h.db.prepare('UPDATE scopes SET retention_seconds = 86400').run();
 }
 
-for (const { mode, event, full, checks, runs, cron = false, stores = false } of modes)
+for (const { mode, event, checks, runs, own = false } of modes)
   test(`deployed HTTP suite runs against workerd: ${mode}`, async () => {
-    const writes = event === 'push' || stores;
+    const writes = event === 'push' || own;
     const pullRequest = event === 'pull_request';
     const h = await harness({
       deploymentId: 'suite-local',
@@ -128,8 +157,7 @@ for (const { mode, event, full, checks, runs, cron = false, stores = false } of 
           admin,
           writes,
           ...(pullRequest ? { pullRequest: 'feature/cache' } : {}),
-          full,
-          cron,
+          ...(own ? { own: { operate: operator(h) } } : {}),
           readLimit,
           cronTimeoutMs: 5000,
           pollMs: 1,
@@ -148,11 +176,11 @@ for (const { mode, event, full, checks, runs, cron = false, stores = false } of 
         assert.equal(report.mode, writes ? (pullRequest ? 'pull-request' : 'push') : 'read-only');
         assert.equal(
           report.results.some((result) => result.name.startsWith('real Cron')),
-          cron,
+          own,
         );
         assert.equal(
           report.results.some((result) => result.name.startsWith('maximum values')),
-          full,
+          own,
         );
         // Only a run whose token stores uploads a blob and names it.
         assert.equal(
@@ -188,8 +216,8 @@ for (const { mode, event, full, checks, runs, cron = false, stores = false } of 
       }
       // A run that stores leaves the upload whose client left. One whose own token stores also
       // leaves the older of two uploads of one name, whose lease ended when a store took the newer
-      // one.
-      const left = runs * (writes ? 2 : pullRequest ? 1 : 0);
+      // one. A run on a deployment of its own waited until Cron removed both.
+      const left = own ? 0 : runs * (writes ? 2 : pullRequest ? 1 : 0);
       assert.deepEqual(
         await admin.sql('SELECT count(*) AS left, count(blob) AS named FROM uploads'),
         [{ left, named: left }],
@@ -238,8 +266,6 @@ for (const holds of [2 * MiB, defaults.blob])
         deployment: 'suite-local',
         admin,
         writes: true,
-        full: false,
-        cron: false,
         pollMs: 1,
         // No answer comes while the edge reads, so the suite sends the rest of a body after this.
         answerMs: 20,
@@ -374,8 +400,6 @@ test("the suite sends a request again when Cloudflare's edge answers 404 in the 
         deployment: 'suite-local',
         admin,
         writes,
-        full: false,
-        cron: false,
         pollMs: 1,
         token: (aud) => h.token({ aud, event_name: writes ? 'push' : 'workflow_dispatch' }),
         request,
@@ -425,6 +449,59 @@ test("the suite sends a request again when Cloudflare's edge answers 404 in the 
   }
 });
 
+test('the wait for Cron outlasts five failed polls in a row, and a wait that ends says what was left', async () => {
+  const h = await harness({
+    deploymentId: 'suite-local',
+    namespaces: ['test', 'other', 'e2e', 'manual', 'limited'],
+    clients: true,
+  });
+  try {
+    await staging(h);
+    const { admin } = administrator(h);
+    await seedManual(admin, 'suite-local');
+    // Cron never runs here, and the first `failing` polls get an error from Cloudflare's API.
+    const waited = async (failing: number) => {
+      let polls = 0;
+      try {
+        await runSuite({
+          origin: 'https://cache.example.com',
+          deployment: 'suite-local',
+          admin: {
+            ...admin,
+            async sql(sql, params) {
+              if (sql.includes(' AS queued') && ++polls <= failing) throw new ApiError(500);
+              // The harness runs Cron after this statement of the wait.
+              return sql.startsWith('UPDATE garbage') ? [] : admin.sql(sql, params);
+            },
+          },
+          writes: true,
+          own: { operate: operator(h) },
+          cronTimeoutMs: 200,
+          pollMs: 1,
+          token: (aud) => h.token({ aud, event_name: 'push' }),
+          request: requests(h),
+        });
+      } catch (error) {
+        assert.match((error as Error).message, /^Cloudflare e2e failed: real Cron/);
+        return { polls, detail: failureDetail(error) };
+      }
+      return assert.fail('The suite passed');
+    };
+    const timed = await waited(5);
+    assert.ok(timed.polls > 5);
+    assert.match(
+      timed.detail,
+      /^Cron left [1-9]\d* entries, [1-9]\d* uploads and [1-9]\d* queued objects at suite\.ts:/,
+    );
+    // The sixth failure in a row ends the wait, and the log has the status that the API gave.
+    const refused = await waited(6);
+    assert.equal(refused.polls, 6);
+    assert.match(refused.detail, /^Error HTTP 500 at suite\.ts:/);
+  } finally {
+    await h.close();
+  }
+});
+
 test('the suite waits until a new deployment has answered every request for a while before it runs its checks', async () => {
   const h = await harness({
     deploymentId: 'suite-local',
@@ -448,8 +525,6 @@ test('the suite waits until a new deployment has answered every request for a wh
       deployment: 'suite-local',
       admin,
       writes: false,
-      full: false,
-      cron: false,
       pollMs: 1,
       // The deployment is ready once it has answered every request for this long.
       settleMs: 100,
@@ -494,8 +569,6 @@ test('the suite checks the read limit only of a deployment that has one, and fai
         deployment: 'suite-local',
         admin,
         writes: false,
-        full: false,
-        cron: false,
         ...(limit === undefined ? {} : { readLimit: limit }),
         pollMs: 1,
         token: (aud) => h.token({ aud, event_name: 'workflow_dispatch' }),
@@ -547,8 +620,6 @@ test('a failed check tells the job log the status it got, who answered and where
           deployment: 'suite-local',
           admin,
           writes: false,
-          full: false,
-          cron: false,
           pollMs: 1,
           token: (aud) => h.token({ aud, event_name: 'workflow_dispatch' }),
           async request(url, init) {
@@ -645,8 +716,6 @@ test('an upload that ends before its client leaves fails its check, and the job 
           admin,
           writes: false,
           pullRequest: 'feature/cache',
-          full: false,
-          cron: false,
           pollMs: 1,
           answerMs: 20,
           token: (aud) =>

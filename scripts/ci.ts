@@ -13,7 +13,7 @@ import {
 import { CHECK_HEADER, cpuLines, leave, startTail, summarize, type Tail } from './ci/cpu.ts';
 import { productionTarget } from './ci/production.ts';
 import { removeDeployment, type Objects } from './ci/remove.ts';
-import { ApiError, operatorIO, query, type Config } from './operator.ts';
+import { ApiError, operatorIO, query, runOperator, type Config } from './operator.ts';
 import { retireTestData, seedManual, type Admin } from './e2e/fixtures.ts';
 import { failureDetail, runSuite, type Report } from './e2e/suite.ts';
 import { readJson, readStart } from './http.ts';
@@ -150,6 +150,7 @@ export function cloudflareAdmin(config: Config): Admin {
       await object(key, 'DELETE');
     },
     exists: (key) => object(key, 'GET'),
+    list: () => cloudflareObjects(config).list(),
   };
 }
 
@@ -239,6 +240,9 @@ export function stagingTarget(settings: Settings): Target {
     setupArgs: ['--retention-days', '1', '--byte-limit', '2000000000', '--entry-limit', '1000'],
     async prepare(config, io) {
       checkConfig(config, settings);
+      // The suite waits for several Cron runs on a deployment of the pull request's own, so they
+      // come every minute there. The template's schedule is every five.
+      if (settings.isolated !== undefined) config.triggers = { crons: ['* * * * *'] };
       const existing = await query(
         io,
         config,
@@ -349,13 +353,15 @@ async function verify(settings: Settings): Promise<void> {
       ...(settings.event === 'pull_request' && process.env['GITHUB_HEAD_REF']
         ? { pullRequest: process.env['GITHUB_HEAD_REF'] }
         : {}),
-      // Shared staging has a byte budget that other runs use, so the maximum payloads run on a
-      // deployment of the pull request's own only.
-      full: settings.isolated !== undefined,
+      // Shared staging has a byte budget and data that other runs use, and its Cron runs every five
+      // minutes. So the maximum payloads, a purge and the wait for Cron belong to a deployment of
+      // the pull request's own.
+      ...(settings.isolated === undefined
+        ? {}
+        : { own: { operate: (args) => runOperator(args, operatorIO) } }),
       // The deployment is a moment old. For about half a minute an edge server can still answer
       // with the previous one, or in the place of a Worker that was just created.
       settleMs: 30000,
-      cron: false,
       ...(limit === undefined ? {} : { readLimit: limit }),
       async record(value) {
         report = value;

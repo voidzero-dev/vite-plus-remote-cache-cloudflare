@@ -136,6 +136,57 @@ test('a tail event becomes numbers and words of fixed lists, and nothing else of
   );
 });
 
+test('the event of a Cron run says what the run removed, and keeps nothing else of its log', () => {
+  const run = (...logs: unknown[]) =>
+    readEvent({ outcome: 'ok', cpuTime: 2, wallTime: 90, event: { cron: '* * * * *' }, logs });
+  const line = (fields: Record<string, unknown>) => ({
+    level: 'log',
+    message: [JSON.stringify({ operation: 'cleanup', ...fields })],
+  });
+  const counts = { expired: 16, uploads: 2, objects: 1000 };
+  const seen = {
+    check: 0,
+    operation: 'scheduled',
+    outcome: 'ok',
+    status: null,
+    cpu_ms: 2,
+    wall_ms: 90,
+  };
+  // A step that failed logs a line of its own before the one with the counts.
+  assert.deepEqual(
+    run(
+      { level: 'warn', message: [SECRET] },
+      line({ error: 'expiry_failed' }),
+      line({ ...counts, d1_rows_read: 251, extra: SECRET }),
+    ),
+    { ...seen, removed: counts },
+  );
+  // Counts that are none, another operation, and logs that are no lines.
+  for (const log of [
+    line({ ...counts, expired: SECRET }),
+    line({ ...counts, uploads: -1 }),
+    line({ ...counts, objects: 1001 }),
+    line({ expired: 1, uploads: 1 }),
+    { message: [JSON.stringify({ operation: 'store', ...counts })] },
+    { message: 7 },
+    { message: [] },
+    null,
+    SECRET,
+  ])
+    assert.deepEqual(run(log), seen);
+  assert.deepEqual(
+    readEvent({ outcome: 'ok', cpuTime: 2, wallTime: 90, event: { cron: '* * * * *' }, logs: 'x' }),
+    seen,
+  );
+  // A request's log lines are not read.
+  assert.ok(
+    !(
+      'removed' in
+      (readEvent(requestEvent('/projects/e2e/fetch', { logs: [line(counts)] })) as Invocation)
+    ),
+  );
+});
+
 test('a tail event that states something else than expected loses that part alone', () => {
   // An outcome outside the list, durations that are no durations, a status that is none, and a
   // header that is no check number.
@@ -200,6 +251,21 @@ test('the report counts each operation and each check, and says what the tail mi
         status: null,
       }),
       invocation({ check: 0, operation: 'scheduled', cpu_ms: 6, wall_ms: 80, status: null }),
+      invocation({
+        check: 0,
+        operation: 'scheduled',
+        cpu_ms: 7,
+        status: null,
+        removed: { expired: 16, uploads: 2, objects: 0 },
+      }),
+      // A run that found nothing due gets no line of its own.
+      invocation({
+        check: 0,
+        operation: 'scheduled',
+        cpu_ms: 1,
+        status: null,
+        removed: { expired: 0, uploads: 0, objects: 0 },
+      }),
     ],
     sampling: false,
   };
@@ -256,8 +322,8 @@ test('the report counts each operation and each check, and says what the tail mi
       },
       {
         operation: 'scheduled',
-        invocations: 1,
-        cpu_ms: { median: 6, max: 6 },
+        invocations: 3,
+        cpu_ms: { median: 6, max: 7 },
         wall_ms_max: 80,
         over_limit: 0,
         failed: {},
@@ -301,7 +367,8 @@ test('the report counts each operation and each check, and says what the tail mi
     '- store: 3 invocations, CPU median 10 ms, max 11 ms, wall max 900 ms, 1 over 10 ms, 1 canceled, 1 exceededCpu',
     '- upload: 2 invocations, CPU median 1 ms, max 3 ms, wall max 1500 ms',
     '- blob: 1 invocations, CPU median 2 ms, max 2 ms, wall max 10 ms',
-    '- scheduled: 1 invocations, CPU median 6 ms, max 6 ms, wall max 80 ms',
+    '- scheduled: 3 invocations, CPU median 6 ms, max 7 ms, wall max 80 ms',
+    '- a Cron run removed 16 entries, 2 uploads and 0 queued objects: CPU 7 ms',
     '- check "stores": 5 invocations, CPU median 3 ms, max 11 ms, wall max 1500 ms, 1 over 10 ms, 1 canceled, 1 exceededCpu',
   ]);
   assert.match(
@@ -320,6 +387,7 @@ test('the report counts each operation and each check, and says what the tail mi
     [
       "CPU time on Cloudflare, from the Worker's tail: 1 of 1 requests seen. Workers Free allows 10 ms a request.",
       '- fetch: 1 invocations, no CPU time reported, wall max 10 ms',
+      '- scheduled: the tail recorded no Cron run',
     ],
   );
   assert.deepEqual(cpuLines({ ...report, unavailable: 'the tail got HTTP 403' }), [

@@ -729,6 +729,7 @@ test('a staging deployment sets the counters from the rows, whatever an interrup
     async put() {},
     async delete() {},
     exists: async () => true,
+    list: async () => [],
   };
   let written = 0;
   const io = {
@@ -771,6 +772,34 @@ test('a staging deployment sets the counters from the rows, whatever an interrup
   } finally {
     await h.close();
   }
+});
+
+test("Cron runs every minute on a pull request's own deployment, and at the template's times on shared staging", async () => {
+  const env = {
+    REMOTE_CACHE_WORKERS_SUBDOMAIN: 'team',
+    GITHUB_REPOSITORY: 'owner/repo',
+    GITHUB_REPOSITORY_ID: '123',
+    GITHUB_SHA: sha,
+    GITHUB_RUN_ID: '42',
+    GITHUB_RUN_ATTEMPT: '1',
+    GITHUB_EVENT_NAME: 'pull_request',
+    GITHUB_REF: 'refs/pull/718/merge',
+    REMOTE_CACHE_DEFAULT_BRANCH: 'main',
+  };
+  const io = { api: async () => [{ success: true, results: [] }] } as unknown as OperatorIO;
+  // `prepare` runs before the Worker is deployed with this configuration.
+  const crons = async (settings: ReturnType<typeof settingsFrom>) => {
+    const config = await readTemplate();
+    config.name = settings.name;
+    config.d1_databases[0]!.database_name = settings.name;
+    config.r2_buckets[0]!.bucket_name = settings.name;
+    await stagingTarget(settings).prepare!(config, io);
+    return config.triggers.crons;
+  };
+  assert.deepEqual(await crons(settingsFrom(env)), (await readTemplate()).triggers.crons);
+  assert.deepEqual(await crons(settingsFrom({ ...env, REMOTE_CACHE_ISOLATED_PR: '718' })), [
+    '* * * * *',
+  ]);
 });
 
 test('workflow steps that run operator setup pass the GitHub token for its repository lookup', async () => {
@@ -869,6 +898,7 @@ async function removal(
   const objects: Objects = {
     async list() {
       if (fail.list) throw new Error('Injected list failure');
+      log.push('list');
       return [...remaining];
     },
     async delete(key) {
@@ -891,9 +921,11 @@ test("removing a pull request's own deployment empties its bucket, then deletes 
   const done = await removal('vp-cache-ci-pr718', held, held);
   assert.equal(done.error, undefined);
   assert.deepEqual(done.remaining, []);
+  // The rows are read before the bucket is listed: Cron can delete an object with its row in between.
   // The objects go before teardown asks R2 to delete the bucket, which refuses one that holds any.
   assert.deepEqual(done.log, [
     'named',
+    'list',
     'delete v2_/e2e/1/value',
     'delete v2_/e2e/1/blob',
     'delete v2_/other/2/value',
@@ -921,6 +953,8 @@ test("removing a pull request's own deployment reports the objects that no row n
   const empty = await removal('vp-cache-ci-pr718', [], []);
   assert.equal(empty.error, undefined);
   assert.deepEqual(empty.log, [
+    'named',
+    'list',
     'disable',
     'workers delete',
     'lifecycle',
@@ -932,7 +966,7 @@ test("removing a pull request's own deployment reports the objects that no row n
   assert.equal(unmigrated.error, undefined);
   assert.deepEqual(
     unmigrated.log,
-    empty.log.filter((step) => step !== 'disable'),
+    empty.log.filter((step) => step !== 'named' && step !== 'disable'),
   );
 });
 

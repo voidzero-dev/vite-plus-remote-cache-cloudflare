@@ -106,7 +106,9 @@ jobs:
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) &&
       (github.event_name != 'workflow_dispatch' || github.ref == format('refs/heads/{0}', github.event.repository.default_branch))
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # The smoke tests of a pull request's own deployment wait for Cloudflare's Cron, 20 minutes at
+    # most. The removal of that deployment has to fit after them.
+    timeout-minutes: 40
     permissions:
       contents: read
       id-token: write
@@ -234,7 +236,7 @@ jobs:
             let status;
             if (passed && own) {
               status = why + `This run deployed to a Worker, a database and a bucket of its own, and removed them after the smoke tests passed there. ` +
-                `The tests cover public reads, rejected writes, authorized HTTP stores with the pull request's own token, and maximum payloads. ` +
+                `The tests cover public reads, rejected writes, authorized HTTP stores with the pull request's own token, maximum payloads, a purge, and what Cloudflare's Cron removes. ` +
                 `Nothing is left to verify by hand: download the **remote-cache-e2e-${context.runId}-${process.env.GITHUB_RUN_ATTEMPT}** artifact ` +
                 `from the [workflow run](${run}) for \`report.json\`. Shared staging is unchanged.`;
             } else if (passed) {

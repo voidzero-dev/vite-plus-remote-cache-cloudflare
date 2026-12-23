@@ -35,11 +35,15 @@ export interface Options {
   // The head branch of the pull request this run verifies, when it is one. Its token stores
   // while the namespace takes pull request uploads.
   pullRequest?: string;
-  full: boolean;
-  cron: boolean;
+  // Set on a deployment that only this run uses. The run sends the maximum payloads there, purges
+  // `e2e`, and waits for Cloudflare's Cron to remove what expired and what the purge withdrew.
+  // `operate` runs a command of the operator on the deployment.
+  own?: { operate: (args: string[]) => Promise<void> };
   // The deployment's limit on reads without a token of the repository, in keys a minute. A
   // deployment without the limit has no check of it.
   readLimit?: number;
+  // How long the run waits for Cron: 20 minutes unless given. A new Cron trigger can take 15 minutes
+  // to reach Cloudflare's servers.
   cronTimeoutMs?: number;
   pollMs?: number;
   // How long the deployment has to answer every request before the checks start. Unset, its first
@@ -130,7 +134,8 @@ async function answerer(response: Response): Promise<string> {
 // - the message of an assertion, when the suite wrote it: an unexpected status and who answered
 //   with it, for example,
 // - the name of the comparison otherwise, since Node writes that message from the two values,
-// - the name of another error and the code of its cause, such as a request that failed,
+// - the name of another error, and the HTTP status of Cloudflare's API or the code of its cause,
+//   such as a request that failed,
 // each with the lines of this file that the failure passed through.
 export function failureDetail(error: unknown): string {
   if (!(error instanceof Error) || !error.message.startsWith(FAILED)) return '';
@@ -143,7 +148,8 @@ export function failureDetail(error: unknown): string {
   if (cause instanceof assert.AssertionError)
     return (cause.generatedMessage ? `assertion ${cause.operator}` : cause.message) + at;
   const code = (cause.cause as { code?: unknown } | undefined)?.code;
-  return `${cause.name}${typeof code === 'string' ? ` ${code}` : ''}${at}`;
+  const status = (cause as { status?: unknown }).status;
+  return `${cause.name}${typeof status === 'number' ? ` HTTP ${status}` : ''}${typeof code === 'string' ? ` ${code}` : ''}${at}`;
 }
 
 export async function runSuite(options: Options): Promise<Report> {
@@ -283,19 +289,19 @@ export async function runSuite(options: Options): Promise<Report> {
   }
   const text = async (response: Response) => Buffer.from(await body(response)).toString();
   // A fetch names its keys, the ones it wants most first.
-  async function lookup(keys: Uint8Array[], status = 200, scope = 'e2e') {
+  async function lookup(keys: Uint8Array[], status: number | number[] = 200, scope = 'e2e') {
     return call(scope, 'fetch', status, fetchRequest({ keys }));
   }
   // Ask `done` until it holds, with a pause of `ms` unless the options give another, and fail with
   // `message` once `until` has passed.
   async function eventually(
     done: () => Promise<boolean>,
-    message: string,
+    message: string | (() => string),
     until = Date.now() + 30000,
     ms = 1000,
   ): Promise<void> {
     while (!(await done())) {
-      assert.ok(Date.now() < until, message);
+      assert.ok(Date.now() < until, typeof message === 'string' ? message : message());
       await delay(options.pollMs ?? ms);
     }
   }
@@ -1278,7 +1284,7 @@ export async function runSuite(options: Options): Promise<Report> {
         await assertAccounting();
       },
     );
-    if (options.full)
+    if (options.own)
       await check('maximum values and four concurrent 64 MiB HTTP uploads', async () => {
         // Four uploads of the largest blob at once, each followed by a store of the largest value
         // that names it. The runtime hands every body to R2, so the isolate holds none of the
@@ -1306,54 +1312,149 @@ export async function runSuite(options: Options): Promise<Report> {
       });
   }
 
-  await check(
-    options.cron
-      ? 'real Cron deletes expired entries and their objects, and releases accounting'
-      : 'expired entries are immediately unavailable',
+  // The entry is in `other`, which no check purges, so Cron finds it by its age alone. The
+  // namespace's `purged_at` is 0: Cron would take an entry last used at 0 for a purged one.
+  const expired = await check('expired entries are immediately unavailable', async () => {
+    const seeded = await seed(
+      admin,
+      'other',
+      `${prefix}-expired`,
+      bytes('expired'),
+      bytes(`expired-blob:${prefix}`),
+    );
+    assert.deepEqual(await envelope(await lookup([seeded.key], 200, 'other')), {
+      results: [item(seeded.key, [seeded.value, seeded.blobName])],
+    });
+    // An entry whose recorded use is a retention and a half old is gone for a fetch. Its blob stays
+    // until Cron deletes the entry, once it has been gone for the grace period. Two retentions,
+    // two days here, are past both.
+    await admin.sql(`UPDATE entries SET used_at = unixepoch() -
+      (SELECT 2 * retention_seconds FROM scopes WHERE scope_id = 'other')
+      WHERE scope_id = 'other' AND key = ${sqlBytes(seeded.key)}`);
+    await body(await lookup([seeded.key], 404, 'other'));
+    return seeded;
+  });
+  if (!options.own) return report;
+
+  const { operate } = options.own;
+  const servedAfterPurge = await check(
+    'a purge withdraws what a namespace held, and the namespace then takes new entries',
     async () => {
-      const expired = await seed(
-        admin,
-        'e2e',
-        `${prefix}-expired`,
-        bytes('expired'),
-        bytes(`expired-blob:${prefix}`),
+      const key = bytes(`${prefix}-purged`),
+        blob = bytes(`purged-blob:${prefix}`),
+        waiting = bytes(`purged-waiting-blob:${prefix}`);
+      const name = blobName(blob);
+      // Before the purge the namespace holds the entry and its blob, and an upload waits for a
+      // store.
+      assert.deepEqual(await envelope(await store(key, bytes('before'), blob)), {});
+      assert.deepEqual(await envelope(await upload(blobName(waiting), waiting)), {});
+      assert.deepEqual(await envelope(await lookup([key, fixture.key])), {
+        results: [
+          item(key, [bytes('before'), name]),
+          item(fixture.key, [fixture.value, fixture.blobName]),
+        ],
+      });
+      const gone = async () => {
+        await body(await lookup([key, fixture.key], 404));
+        await body(await call('e2e', `blob/${name}`, 404));
+      };
+      // The purge turns the namespace off: it serves nothing and takes no write.
+      await operate(['purge', '--namespace', 'e2e', '--confirm', 'e2e']);
+      await gone();
+      await body(await store(key, bytes('rejected'), undefined, { status: 404 }));
+      // Turned on again, it still serves nothing from before the purge. No store shares a blob from
+      // before it, or takes the bytes that waited.
+      await operate(['policy', '--namespace', 'e2e', '--enabled', 'on', '--writes', 'on']);
+      await gone();
+      for (const withdrawn of [name, blobName(waiting)])
+        await body(
+          await store(key, bytes('rejected'), undefined, { blobName: withdrawn, status: 404 }),
+        );
+      // A new store under the same key and the same blob name is served, and is all the key holds.
+      // Another namespace keeps what it holds.
+      assert.deepEqual(await envelope(await store(key, bytes('after'), blob)), {});
+      const served = async () => {
+        assert.deepEqual(await envelope(await lookup([key, fixture.key])), {
+          results: [item(key, [bytes('after'), name])],
+        });
+        assert.deepEqual(await body(await call('e2e', `blob/${name}`, 200)), blob);
+        await body(await lookup([bytes('manual-verification')], 200, 'manual'));
+      };
+      await served();
+      return served;
+    },
+  );
+  await check(
+    'real Cron removes expired and purged entries, ended uploads and their objects',
+    async () => {
+      // Cron waits ten minutes before it removes what a purge withdrew. Every time of `e2e` and
+      // `manual` moves 13 hours back, so that the wait is over and the order around the purge stays.
+      // - The entries that have to stay are 13 hours old then: a run that removes too much takes
+      //   them. By age alone every entry stays for 23 hours more, a retention of a day and half of
+      //   it, so the purge alone makes the earlier ones due.
+      // - An earlier check sets a use 12 hours back and fetches the entry. A purge within the last 12
+      //   hours would hide it from a later run, which reuses this deployment if its removal fails.
+      // - The purge's own time moves first, so that no Cron run in between takes a later entry for a
+      //   purged one.
+      const shift = 13 * 3600;
+      await admin.sql(`UPDATE scopes SET purged_at = purged_at - ${shift} WHERE scope_id = 'e2e'`);
+      await admin.sql(`UPDATE entries SET used_at = max(used_at - ${shift}, 0)
+        WHERE scope_id IN ('e2e', 'manual')`);
+      await admin.sql(`UPDATE blobs SET stored_at = stored_at - ${shift}
+        WHERE scope_id IN ('e2e', 'manual')`);
+      await admin.sql(`UPDATE uploads SET lease_until = lease_until - ${shift}
+        WHERE scope_id = 'e2e' AND lease_until <= unixepoch()`);
+      const due = `SELECT
+        (SELECT count(*) FROM entries e JOIN scopes s ON s.scope_id = e.scope_id
+          WHERE s.scope_id = 'other' OR (s.scope_id = 'e2e' AND e.used_at <= s.purged_at)) AS entries,
+        (SELECT count(*) FROM uploads) AS uploads, (SELECT count(*) FROM garbage) AS objects,
+        (SELECT count(*) FROM garbage WHERE object = ?) AS queued`;
+      let left: Record<string, unknown> = {};
+      let failures = 0;
+      await eventually(
+        async () => {
+          try {
+            left = (await admin.sql(due, [expired.valueObject]))[0]!;
+            // A run that deletes an entry deletes its value object too, and queues nothing for it.
+            assert.equal(left['queued'], 0, 'Cron queued the value object of an expired entry');
+            if (!left['entries'] && !left['uploads'] && !left['objects']) return true;
+            // An object whose record left waits ten minutes too, and that wait ends here. The blob of
+            // an entry that Cron removes is such an object, so a later run of Cron deletes it.
+            await admin.sql('UPDATE garbage SET delete_after = 0 WHERE delete_after > 0');
+            // Reads keep the tail of the run connected: a connection that stays silent can end.
+            await body(await lookup([expired.key], [404, 503], 'other'));
+            failures = 0;
+          } catch (error) {
+            // The wait sends hundreds of requests. One that fails is no reason to end it, and six
+            // polls in a row are.
+            if (error instanceof assert.AssertionError || ++failures === 6) throw error;
+          }
+          return false;
+        },
+        () =>
+          `Cron left ${String(left['entries'])} entries, ${String(left['uploads'])} uploads and ${String(left['objects'])} queued objects`,
+        Date.now() + (options.cronTimeoutMs ?? 20 * 60000),
+        10000,
       );
-      const entry = `scope_id = 'e2e' AND key = ${sqlBytes(expired.key)}`;
-      // An entry whose recorded use is a retention and a half old is gone for a fetch. Its blob stays until
-      // Cron deletes the entry. Cron deletes an entry that has been gone for the grace period,
-      // which a last use of 0 has.
-      await admin.sql(`UPDATE entries SET used_at = 0 WHERE ${entry}`);
-      await body(await lookup([expired.key], 404));
-      if (options.cron) {
-        const until = Date.now() + (options.cronTimeoutMs ?? 25 * 60000);
-        const removed = (message: string, sql: string, params?: string[]) =>
-          eventually(async () => !(await admin.sql(sql, params)).length, message, until, 30000);
-        await removed('Cron did not remove the entry', `SELECT seq FROM entries WHERE ${entry}`);
-        // The run that deleted the row deleted the value object first, and queued nothing for it.
-        assert.equal(await admin.exists(expired.valueObject), false);
-        assert.deepEqual(
-          await admin.sql('SELECT count(*) AS queued FROM garbage WHERE object = ?', [
-            expired.valueObject,
-          ]),
-          [{ queued: 0 }],
-        );
-        // The blob went with the last entry that named it.
-        await body(await call('e2e', `blob/${expired.blobName}`, 404));
-        // The blob's object waits out a grace period, which ends here for it.
-        assert.deepEqual(
-          await admin.sql('UPDATE garbage SET delete_after = 0 WHERE object = ? RETURNING object', [
-            expired.blobObject,
-          ]),
-          [{ object: expired.blobObject }],
-        );
-        await removed(
-          'Cron did not delete the blob object',
-          'SELECT object FROM garbage WHERE object = ?',
-          [expired.blobObject],
-        );
-        assert.equal(await admin.exists(expired.blobObject), false);
-        await assertAccounting();
-      }
+      // The bucket holds the objects that a row names and no other, and the counters what the rows
+      // hold.
+      const named = await admin.sql(
+        'SELECT value_object AS object FROM entries UNION SELECT object FROM blobs ORDER BY object',
+      );
+      assert.deepEqual(
+        (await admin.list()).sort(),
+        named.map((row) => row['object']),
+      );
+      await assertAccounting();
+      // Of the two namespaces' rows Cron left the entry stored after the purge, and its blob, whose
+      // name a purged one had.
+      assert.deepEqual(
+        await admin.sql(`SELECT
+          (SELECT count(*) FROM entries WHERE scope_id IN ('e2e', 'other')) AS entries,
+          (SELECT count(*) FROM blobs WHERE scope_id IN ('e2e', 'other')) AS blobs`),
+        [{ entries: 1, blobs: 1 }],
+      );
+      await servedAfterPurge();
     },
   );
   return report;

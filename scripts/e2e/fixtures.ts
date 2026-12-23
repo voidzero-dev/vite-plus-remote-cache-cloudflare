@@ -7,6 +7,8 @@ export interface Admin {
   put(key: string, value: Uint8Array): Promise<void>;
   delete(key: string): Promise<void>;
   exists(key: string): Promise<boolean>;
+  // Every object of the bucket.
+  list(): Promise<string[]>;
 }
 
 export function bytes(value: string): Uint8Array {

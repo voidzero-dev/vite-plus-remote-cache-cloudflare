@@ -39,7 +39,12 @@ export interface Invocation {
   status: number | null;
   cpu_ms: number | null;
   wall_ms: number | null;
+  // What a Cron run removed, from the line it logs: entries, uploads, and queued objects, whose
+  // record left before. The objects that went with the entries and uploads have no count.
+  removed?: Removed;
 }
+const REMOVED = ['expired', 'uploads', 'objects'] as const;
+type Removed = Record<(typeof REMOVED)[number], number>;
 
 const object = (value: unknown): Record<string, unknown> | null =>
   typeof value === 'object' && value !== null && !Array.isArray(value)
@@ -50,6 +55,27 @@ const duration = (value: unknown): number | null =>
   typeof value === 'number' && Number.isFinite(value) && value >= 0 && value < 3_600_000
     ? value
     : null;
+
+// What a Cron run says it removed. The event carries the run's log lines, and the one of `cleanup`
+// states three counts. A count is a whole number of a batch's size at most.
+function removed(logs: unknown): Removed | undefined {
+  if (!Array.isArray(logs)) return undefined;
+  for (const entry of logs) {
+    const message = object(entry)?.['message'];
+    try {
+      const line = object(JSON.parse(String(Array.isArray(message) ? message[0] : message)));
+      if (line?.['operation'] !== 'cleanup') continue;
+      const counts = REMOVED.map((name) => line[name]);
+      if (
+        counts.every(
+          (count) => Number.isInteger(count) && Number(count) >= 0 && Number(count) <= 1000,
+        )
+      )
+        return Object.fromEntries(REMOVED.map((name, i) => [name, counts[i]])) as Removed;
+    } catch {}
+  }
+  return undefined;
+}
 
 // What one message of a tail says: an invocation, `sampling` when Cloudflare announces that it
 // drops events of a tail under load, or null for anything else.
@@ -71,6 +97,10 @@ export function readEvent(message: unknown): Invocation | 'sampling' | null {
     cpu_ms: duration(item['cpuTime']),
     wall_ms: duration(item['wallTime']),
   };
+  if (invocation.operation === 'scheduled') {
+    const counts = removed(item['logs']);
+    if (counts) invocation.removed = counts;
+  }
   const request = object(event?.['request']);
   if (!request) return invocation;
   // The route comes from the address's path. A blob's path takes two requests, which the method
@@ -285,8 +315,9 @@ const cell = (row: CpuRow): string =>
     .map(([outcome, count]) => `, ${count} ${outcome}`)
     .join('');
 
-// The report as lines for the job log and the job summary: every operation, and the checks worth
-// a look, which used half of what Workers Free allows a request or had an invocation break.
+// The report as lines for the job log and the job summary: every operation, each Cron run that
+// removed something, and the checks worth a look, which used half of what Workers Free allows a
+// request or had an invocation break.
 export function cpuLines(report: CpuReport): string[] {
   if (report.unavailable) return [`CPU time on Cloudflare: not measured (${report.unavailable})`];
   return [
@@ -294,6 +325,18 @@ export function cpuLines(report: CpuReport): string[] {
       `${report.sampling ? ', and Cloudflare dropped events' : ''}. Workers Free allows ${CPU_LIMIT_MS} ms a request.`,
     ...report.operations.map(
       (row) => `- ${row.operation}: ${row.invocations} invocations, ${cell(row)}`,
+    ),
+    // The tail records only some invocations, so a report without a Cron run says so.
+    ...(report.operations.some((row) => row.operation === 'scheduled')
+      ? []
+      : ['- scheduled: the tail recorded no Cron run']),
+    ...report.invocations.flatMap(({ removed, cpu_ms }) =>
+      removed && Object.values(removed).some((count) => count > 0)
+        ? [
+            `- a Cron run removed ${removed.expired} entries, ${removed.uploads} uploads and ${removed.objects} queued objects: ` +
+              (cpu_ms === null ? 'no CPU time reported' : `CPU ${cpu_ms} ms`),
+          ]
+        : [],
     ),
     ...report.checks
       .filter(
