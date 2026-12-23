@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { objectName } from '../../src/database.ts';
 
 export type Row = Record<string, unknown>;
 export interface Admin {
@@ -16,9 +17,12 @@ export function bytes(value: string): Uint8Array {
 export function sqlBytes(value: Uint8Array): string {
   return `X'${Buffer.from(value).toString('hex')}'`;
 }
+export function digest(value: Uint8Array): string {
+  return createHash('sha256').update(value).digest('hex');
+}
 // The name the client gives an archive: `sha256-` and the hex SHA-256 of its bytes.
 export function blobName(value: Uint8Array): string {
-  return `sha256-${createHash('sha256').update(value).digest('hex')}`;
+  return `sha256-${digest(value)}`;
 }
 
 export interface Fixture {
@@ -42,8 +46,8 @@ export async function seed(
 ): Promise<Fixture> {
   const id = randomUUID();
   const key = bytes(label);
-  const valueObject = `v2_/${scope}/${id}/value`;
-  const blobObject = `v2_/${scope}/${id}/blob`;
+  const valueObject = objectName(scope, id, 'value');
+  const blobObject = objectName(scope, id, 'blob');
   const name = blob === undefined ? null : blobName(blob);
   await admin.put(valueObject, value);
   // No trigger charges an inserted row. Charge the namespace as a publication does: for the entry,

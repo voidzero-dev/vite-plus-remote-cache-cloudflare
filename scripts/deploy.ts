@@ -153,7 +153,7 @@ export async function deploy(
         await io.writeConfig(value);
       },
     },
-    { database, bucket },
+    { resources: { database, bucket } },
   );
   const deployed = await io.readConfig();
   const enabled = await namespaceEnabled(io, deployed, namespace);

@@ -3,12 +3,10 @@ import { appendFile } from 'node:fs/promises';
 import { setTimeout } from 'node:timers/promises';
 import { namespaceEnabled, waitForDeployment } from '../deploy.ts';
 import {
-  deployCommand,
+  deployWorker,
   operatorIO,
-  query,
   resolveRepository,
   runOperator,
-  updateLifecycle,
   type Config,
   type OperatorIO,
   type Repository,
@@ -128,18 +126,12 @@ export async function deployTarget(
         ...(target.setupArgs ?? []),
       ],
       setupIO,
-      undefined,
-      repositories,
-      target.newNamespaces,
+      { repositories, newNamespaces: target.newNamespaces },
     );
   const config = await io.readConfig();
   await target.prepare?.(config, io);
-  // `prepare` may add namespaces that setup never saw. Each gets its lifecycle rule.
-  await updateLifecycle(io, config);
-  const scopes = await query(io, config, 'SELECT scope_id FROM scopes');
-  config.vars['NAMESPACES'] = JSON.stringify(scopes.map((scope) => String(scope['scope_id'])));
-  await io.writeConfig(config);
-  await io.cf(deployCommand);
+  // `prepare` may add namespaces that setup never saw.
+  await deployWorker(io, config);
   const bucket = config.r2_buckets[0]!.bucket_name;
   const managed = (await io.api(`/r2/buckets/${bucket}/domains/managed`)) as { enabled: boolean };
   const custom = (await io.api(`/r2/buckets/${bucket}/domains/custom`)) as { domains: unknown[] };

@@ -3,23 +3,25 @@ import { setFlagsFromString } from 'node:v8';
 import { runInNewContext } from 'node:vm';
 import { test, vi } from 'vite-plus/test';
 import { decode, encode } from 'cborg';
-import { decodeFetch, encodeEnvelope } from '../src/cbor.ts';
-import type { Entry } from '../src/database.ts';
+import { bytes, endpoint } from './helpers.ts';
+import { cborString, decodeFetch, emptyMap, join } from '../src/cbor.ts';
+import { objectName, type Entry } from '../src/database.ts';
 import { answered, pump } from '../src/fetch.ts';
 import {
+  BLOB_HEADER,
   BLOB_NAME,
   defaults,
   FETCH_ENTRIES,
   FETCH_KEYS,
+  KEY_HEADER,
   limitsFrom,
   MiB,
   type Limits,
 } from '../src/limits.ts';
 import { mediaType } from '../src/media.ts';
-import { BLOB_HEADER, KEY_HEADER, storeRequest, uploadRequest } from '../src/store.ts';
+import { storeRequest, uploadRequest } from '../src/store.ts';
 import { Deadline, readBody } from '../src/streams.ts';
 
-const bytes = (value: string) => new TextEncoder().encode(value);
 const hex = (value: string) => new Uint8Array(Buffer.from(value, 'hex'));
 const inHex = (value: Uint8Array) => Buffer.from(value).toString('hex');
 // The text item `keys`, the name of a fetch's one field.
@@ -30,7 +32,7 @@ const decoded = (body: Uint8Array, limits: Limits = defaults) => [
 ];
 const named = (...keys: Uint8Array[]) => keys.map((key) => [inHex(key), key]);
 
-test('CBOR fixtures preserve opaque, empty, indefinite, and noncanonical bytes', () => {
+test('CBOR fixtures preserve opaque, empty, indefinite, and noncanonical bytes', async () => {
   // One fetch, `{ keys: [h'', h'00ff'] }`, in three encodings.
   for (const [name, fixture] of [
     ['definite lengths', `a1${KEYS}82404200ff`],
@@ -40,16 +42,17 @@ test('CBOR fixtures preserve opaque, empty, indefinite, and noncanonical bytes',
     assert.deepEqual(decoded(hex(fixture)), named(new Uint8Array(), Uint8Array.of(0, 255)), name);
   // Bytes that read as CBOR themselves stay bytes.
   const value = Uint8Array.of(0, 255, 159, 255);
-  assert.deepEqual(decode(encodeEnvelope({ key: value, blob: null, name: 'sha256-00' })), {
-    key: value,
-    blob: null,
-    name: 'sha256-00',
-  });
-  assert.deepEqual(decode(encodeEnvelope({})), {});
+  assert.deepEqual(decode(join(cborString(value))), value);
+  assert.equal(decode(join(cborString('sha256-00'))), 'sha256-00');
+  // The answer to a write, with its length.
+  const written = emptyMap();
+  const body = new Uint8Array(await written.arrayBuffer());
+  assert.deepEqual(decode(body), {});
+  assert.equal(written.headers.get('Content-Length'), String(body.length));
   // Every length the encoder writes a head for: in the first byte, then in 1, 2 and 4 more.
   for (const length of [0, 23, 24, 255, 256, 65535, 65536]) {
     const long = new Uint8Array(length).fill(7);
-    assert.deepEqual(decode(encodeEnvelope({ value: long })), { value: long }, String(length));
+    assert.deepEqual(decode(join(cborString(long))), long, String(length));
   }
 });
 
@@ -156,7 +159,7 @@ function write(changes: Record<string, string | null> = {}): Request {
   for (const [name, value] of Object.entries(changes))
     if (value === null) headers.delete(name);
     else headers.set(name, value);
-  return new Request('https://cache.example.com/projects/test/store', { method: 'POST', headers });
+  return new Request(`${endpoint}/store`, { method: 'POST', headers });
 }
 
 test('a store states its key in a header, as base64url without padding in its canonical spelling', () => {
@@ -334,7 +337,7 @@ test('a write states application/octet-stream and its length, and a length over 
 
 test('a write without a stated length is refused with 411, and no byte of its body is read', () => {
   let pulled = false;
-  const request = new Request('https://cache.example.com/projects/test/store', {
+  const request = new Request(`${endpoint}/store`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/octet-stream', [KEY_HEADER]: 'aw' },
     // Pull only when a reader asks.
@@ -663,7 +666,7 @@ test('the fetch limit must hold a key of the key limit and its framing, and no o
 const row = (key: string, seq: number, size: number, entriesPerKey = 8): Entry => ({
   key,
   seq,
-  value_object: `v2_/test/${seq}/value`,
+  value_object: objectName('test', String(seq), 'value'),
   value_size: size,
   blob: null,
   stale: 0,

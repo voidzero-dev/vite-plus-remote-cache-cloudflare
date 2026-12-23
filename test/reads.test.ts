@@ -2,7 +2,21 @@ import assert from 'node:assert/strict';
 import { createLocalJWKSet, type JWTVerifyGetKey } from 'jose';
 import { test, vi } from 'vite-plus/test';
 import { encode } from 'cborg';
-import { bytes, endpoint, from, harness, mergeGroup, pullRequest, sameMinute } from './helpers.ts';
+import {
+  bytes,
+  endpoint,
+  endpointOf,
+  from,
+  harness,
+  mergeGroup,
+  ok,
+  otherEndpoint,
+  pullRequest,
+  sameMinute,
+  statusOf,
+  type Harness,
+  type Reply,
+} from './helpers.ts';
 import { HttpError } from '../src/errors.ts';
 import { Observations } from '../src/observations.ts';
 import { address, readGate } from '../src/reads.ts';
@@ -11,11 +25,6 @@ import { address, readGate } from '../src/reads.ts';
 // limit bounds the D1 rows one address spends on one namespace, and a read that carries a GitHub
 // token of the namespace's repository is not counted. Each test states the addresses its requests
 // come from, and no two tests share one.
-
-type Harness = Awaited<ReturnType<typeof harness>>;
-type Reply = Awaited<ReturnType<Harness['fetch']>>;
-
-const otherEndpoint = 'https://cache.example.com/projects/other';
 
 // A harness whose Worker admits `readLimit` keys a minute from an address, ready early enough in a
 // minute for the counts of a test to hold.
@@ -27,13 +36,6 @@ async function limited(readLimit: number, options: Parameters<typeof harness>[0]
 
 // Keys that hold no entry. A fetch of them is a miss, `404`, when the server reads them.
 const absent = (count: number) => Array.from({ length: count }, (_, i) => bytes(`absent-${i}`));
-
-// The status of a request, with its body read.
-async function statusOf(pending: Promise<Reply>): Promise<number> {
-  const response = await pending;
-  await response.arrayBuffer();
-  return response.status;
-}
 
 // The status of a fetch of `count` absent keys from `address`.
 const miss = (h: Harness, address: string, count: number, scope = 'test', token?: string) =>
@@ -55,13 +57,9 @@ async function refused(pending: Promise<Reply>, what = ''): Promise<Reply> {
 // An entry under the key `held` with the value `value`, and its blob `named` with the bytes
 // `archive`.
 async function hold(h: Harness, scope = 'test'): Promise<void> {
-  const token = await h.token({ aud: `https://cache.example.com/projects/${scope}` });
-  const stored = await h.store(bytes('held'), bytes('value'), bytes('archive'), {
-    blobName: 'named',
-    scope,
-    token,
-  });
-  assert.equal(stored.status, 200, await stored.text());
+  const token = await h.token({ aud: endpointOf(scope) });
+  const options = { blobName: 'named', scope, token };
+  await ok(h.store(bytes('held'), bytes('value'), bytes('archive'), options));
 }
 
 // A token whose signature is another's.
@@ -455,7 +453,7 @@ test('a namespace that is disabled or has no row has no reader: a read with the 
   try {
     await h.db.prepare("UPDATE scopes SET enabled = 0 WHERE scope_id = 'other'").run();
     for (const [index, scope] of ['other', 'unbound'].entries()) {
-      const token = await h.token({ aud: `https://cache.example.com/projects/${scope}` });
+      const token = await h.token({ aud: endpointOf(scope) });
       const sender = `203.0.113.${40 + index}`;
       assert.equal(await miss(h, sender, 2, scope, token), 404, scope);
       await refused(h.fetch(absent(1), scope, { headers: from(sender, token) }), scope);
@@ -619,15 +617,14 @@ test('a malformed fetch is 400 and an unknown route 404, below the limit and pas
   const h = await limited(1);
   try {
     const sender = '203.0.113.80';
-    const send = async (path: string, init: { method?: string; body?: Uint8Array } = {}) => {
-      const response = await h.mf.dispatchFetch(`https://cache.example.com/projects/${path}`, {
-        method: init.method ?? 'POST',
-        headers: { 'Content-Type': 'application/cbor', ...from(sender) },
-        ...(init.body === undefined ? {} : { body: init.body }),
-      });
-      await response.arrayBuffer();
-      return response.status;
-    };
+    const send = (path: string, init: { method?: string; body?: Uint8Array } = {}) =>
+      statusOf(
+        h.mf.dispatchFetch(`https://cache.example.com/projects/${path}`, {
+          method: init.method ?? 'POST',
+          headers: { 'Content-Type': 'application/cbor', ...from(sender) },
+          ...(init.body === undefined ? {} : { body: init.body }),
+        }),
+      );
     const requests = async () => {
       // Bytes that are no CBOR, a field whose name is not UTF-8, no key, the one `key` of a version
       // 1 request, a key that is no byte string, and a key over 1024 bytes.
@@ -647,13 +644,12 @@ test('a malformed fetch is 400 and an unknown route 404, below the limit and pas
       assert.equal(await send('test/blob/named', { body: Uint8Array.of(1) }), 404);
       assert.equal(await send('test/fetch?key=A', { body: encode({ keys: [bytes('A')] }) }), 404);
       // A fetch whose media type is no CBOR, and a client of version 1.
-      const text = await h.mf.dispatchFetch(`${endpoint}/fetch`, {
+      const text = h.mf.dispatchFetch(`${endpoint}/fetch`, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain', ...from(sender) },
         body: encode({ keys: [bytes('A')] }),
       });
-      await text.arrayBuffer();
-      assert.equal(text.status, 400);
+      assert.equal(await statusOf(text), 400);
       const earlier = await h.mf.dispatchFetch(`${endpoint}/blob/named`, {
         headers: { 'CF-Connecting-IP': sender },
       });

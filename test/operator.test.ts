@@ -86,9 +86,9 @@ async function status(
 // A store in flight: it reserved 100 bytes and wrote its value object, and its lease still runs.
 async function uploadInFlight(h: Harness, scope: string, id: string) {
   await h.db
-    .prepare(`INSERT INTO uploads (upload_id, scope_id, seq, policy_version, token_exp, lease_until, value_object, blob_object, charged_bytes)
-    SELECT ?1, scope_id, (SELECT coalesce(max(seq), 0) + 1 FROM uploads), policy_version, unixepoch() + 300, unixepoch() + 900, ?3, ?4, 100 FROM scopes WHERE scope_id = ?2`)
-    .bind(id, scope, `v2_/${scope}/${id}/value`, `v2_/${scope}/${id}/blob`)
+    .prepare(`INSERT INTO uploads (upload_id, scope_id, seq, policy_version, lease_until, object, charged_bytes)
+    SELECT ?1, scope_id, (SELECT coalesce(max(seq), 0) + 1 FROM uploads), policy_version, unixepoch() + 900, ?3, 100 FROM scopes WHERE scope_id = ?2`)
+    .bind(id, scope, `v2_/${scope}/${id}/value`)
     .run();
   await h.bucket.put(`v2_/${scope}/${id}/value`, 'value');
 }

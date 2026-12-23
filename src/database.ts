@@ -1,11 +1,13 @@
-import { HttpError, tooLarge, unavailable } from './errors.ts';
+import { HttpError, Refused, tooLarge, unavailable } from './errors.ts';
 import {
   GARBAGE_BATCH,
   GRACE_SECONDS,
+  KEPT,
   LEASE_SECONDS,
   NEAR_LIMIT_SECONDS,
   OBJECT_AGE_MARGIN_SECONDS,
   OBJECT_AGE_SECONDS,
+  OBJECT_PREFIX,
   USE_SECONDS,
 } from './limits.ts';
 import { measured, Observations } from './observations.ts';
@@ -23,9 +25,8 @@ export interface Scope {
   byte_limit: number;
   deployment_byte_limit: number;
   // For the blob name that `getScope` was asked about.
-  // - `blob_waiting` lists the uploads of that name whose bytes a store may take, newest first.
-  //   An upload's row carries the name from its reservation on, so the list doesn't say whether
-  //   R2 holds an upload's bytes yet: the store asks R2.
+  // - `blob_waiting` lists the uploads of that name whose bytes a store may take, newest first. R2
+  //   may not hold the bytes yet: see `waiting`.
   // - `blob_held` is the length of the blob that the namespace holds under the name and that a
   //   store may name, or null when it holds none.
   blob_waiting: WaitingUpload[];
@@ -37,15 +38,17 @@ export interface WaitingUpload {
   size: number;
   object: string;
 }
-// A store in flight, with the R2 objects it may write.
+// A store or an upload in flight.
 export interface Upload {
   upload_id: string;
   scope_id: string;
-  value_object: string;
-  blob_object: string;
-  // Set for a store that reserves nothing. It has no row in `uploads`, and publishes under the
-  // policy it read and the token it carries.
-  unreserved?: { policy_version: number; token_exp: number };
+  // The R2 object it writes: a store's value, or an upload's blob.
+  object: string;
+  // The policy it read and the expiry of its token. A store publishes under both.
+  policy_version: number;
+  token_exp: number;
+  // False for a store that reserves nothing: it has no row in `uploads`.
+  reserved: boolean;
 }
 // An entry of a fetch response.
 export interface Entry {
@@ -59,38 +62,37 @@ export interface Entry {
   stale: number;
   entries_per_key: number;
 }
-// What a namespace and its deployment hold, against their limits. The bytes are what the counters
-// hold, entries' values and blobs. For a reservation they include what the rows of `uploads`
-// reserve: see `usageOf`.
-interface Usage {
-  policy_version: number;
-  writes: number;
-  entry_count: number;
-  entry_limit: number;
-  charged_bytes: number;
+interface ByteLimits {
   byte_limit: number;
-  deployment_entries: number;
-  deployment_entry_limit: number;
-  deployment_bytes: number;
   deployment_byte_limit: number;
-  // The bytes that the rows of `uploads` reserve, which no dropped entry frees. 0 after a
-  // publication, which reads none of those rows.
-  upload_bytes: number;
-  deployment_upload_bytes: number;
-  // The length of the blob that the statement names, waiting or held: see `SELECTED`. 0 when the
-  // statement names none, and null when the namespace has no bytes for the name.
+}
+// What a refused reservation reads: see `RESERVABLE`.
+interface Reservable extends ByteLimits {
+  // 1 while the namespace and the deployment take the write: see `admitted`.
+  admitted: number;
+  // 1 when the bytes would fit both byte limits without any entry: see `attainable`.
+  attainable: number;
+  // The bytes that the namespace and the deployment lack for the write. 0 or less with room.
+  lacks: number;
+  deployment_lacks: number;
+}
+// What a publication reads: see `USAGE`.
+interface Usage extends ByteLimits {
+  // How far the namespace and the deployment are over each limit. 0 or less within it.
+  bytes_over: number;
+  entries_over: number;
+  deployment_bytes_over: number;
+  deployment_entries_over: number;
+  // The length of the blob that the store names: see `SELECTED`.
   blob_held: number | null;
   // 1 when the deployment is within a fifth of a limit and its recorded time is an hour old.
   near_limit_due: number;
 }
 
-// Objects of this version live under a prefix that no namespace's name can equal, apart from the
-// objects of earlier versions, which the bucket's lifecycle rules delete by namespace prefix.
-const OBJECT_PREFIX = 'v2_/';
 // The least recently used entries a round looks at when a write needs bytes: the first round reads
 // a few, each of the next four reads four times as many, and every later round reads the last
 // size. A round that drops entries by count reads as many as it drops, and the last size at most.
-// Each entry a round looks at costs 7 rows read, and up to 11 when it is the last of the round to
+// Each entry a round looks at costs 7 rows read, and 11 or more when it is the last of the round to
 // name its blob. Each entry it drops costs 3 rows written, and 5 with its blob.
 const EVICTION_SCAN = [16, 64, 256, 1024, 4096];
 // How many rounds drop entries for a write: before it reserves, and after it published. A round is
@@ -115,11 +117,9 @@ const EVICTION_SCAN = [16, 64, 256, 1024, 4096];
 // each (the drop and the usage).
 const RESERVE_ROUNDS = 10;
 const PUBLISH_ROUNDS = 4;
-// How long an entry of namespace `s` exists after its recorded use: `keptSeconds` in SQL. The
-// half retention on top covers the uses that `USE_AFTER` leaves unrecorded.
-const KEPT = `(s.retention_seconds + s.retention_seconds / 2)`;
-// What `e` must be to exist for readers: its recorded use is younger than `KEPT`, and the
-// namespace wasn't purged since. A row that fails this is gone, whether or not cleanup removed it.
+// What `e` must be to exist for readers: its recorded use is younger than `KEPT`, whose half
+// retention covers the uses that `USE_AFTER` leaves unrecorded, and the namespace wasn't purged
+// since. A row that fails this is gone, whether or not cleanup removed it.
 const LIVE = `e.used_at > max(unixepoch() - ${KEPT}, s.purged_at)`;
 // How old the recorded use of an entry of namespace `s` is when a fetch records a new one. `?2` is
 // `USE_SECONDS`, and `d` is the deployment.
@@ -178,11 +178,11 @@ export async function getScope(
           // A request that names no blob reads no row of `uploads` or `blobs`.
           blob === null
             ? `NULL AS blob_waiting, NULL AS blob_held`
-            : `(SELECT group_concat(w.upload_id || ':' || w.blob_size || ':' || w.seq)
-          FROM (SELECT p.upload_id, p.blob_size, p.seq FROM uploads p
-            WHERE ${waiting('p', 's', '?2')}
+            : `(SELECT group_concat(w.upload_id || ':' || w.charged_bytes || ':' || w.seq)
+          FROM (SELECT p.upload_id, p.charged_bytes, p.seq FROM uploads p
+            WHERE ${waiting()}
             ORDER BY p.seq DESC LIMIT ${WAITING_UPLOADS}) w) AS blob_waiting,
-        (SELECT b.size FROM blobs b WHERE ${SHAREABLE_BLOB('?2')}) AS blob_held`
+        (SELECT b.size FROM blobs b WHERE ${SHAREABLE}) AS blob_held`
         }
       FROM scopes s, deployment d WHERE s.scope_id = ?1 AND s.enabled = 1 AND d.enabled = 1`)
         .bind(...(blob === null ? [id] : [id, blob]))
@@ -213,7 +213,7 @@ function waitingUploads(scope: string, listed: string | null): WaitingUpload[] {
     .map(({ id, size }) => ({
       upload_id: id,
       size,
-      object: uploadObjects(scope, id).blob_object,
+      object: objectName(scope, id, 'blob'),
     }));
 }
 
@@ -256,7 +256,7 @@ export async function selectEntries(
       FROM deployment d CROSS JOIN scopes s ${one ? '' : 'CROSS JOIN k'} CROSS JOIN entries e
       WHERE s.scope_id = ?1 AND e.scope_id = s.scope_id AND e.key = ${one ? 'unhex(?4)' : 'k.key'}
         AND s.enabled = 1 AND d.enabled = 1
-        AND +e.used_at > max(unixepoch() - ${KEPT}, s.purged_at)
+        AND +${LIVE}
       LIMIT ?3`)
         .bind(scope, USE_SECONDS, limit, ...keys)
         .all<(typeof rows)[number]>(),
@@ -364,14 +364,11 @@ export async function selectBlob(
   }
 }
 
-// A blob `b` of namespace `s` that a store may name without sending its bytes: one that readers
-// can see, and that R2 keeps for two more days at least. R2 deletes an object at `objectAge`, and
-// an older blob gets its bytes again from the next store that carries them.
-const SHAREABLE = `b.stored_at > max(s.purged_at,
+// The blob `b` that namespace `s` holds under the name `?2`, when a store may name it without sending
+// its bytes: readers can see it, and R2 keeps it for two more days at least. R2 deletes an object at
+// `objectAge`, and an older blob gets its bytes again from the next store that carries them.
+const SHAREABLE = `b.scope_id = s.scope_id AND b.name = ?2 AND b.stored_at > max(s.purged_at,
   unixepoch() - max(${OBJECT_AGE_SECONDS - OBJECT_AGE_MARGIN_SECONDS}, ${KEPT}))`;
-// The blob `b` that namespace `s` holds under `name`, when a store may name it.
-const SHAREABLE_BLOB = (name: string) =>
-  `b.scope_id = s.scope_id AND b.name = ${name} AND ${SHAREABLE}`;
 // How many uploads of one name a store looks at for bytes to take: as many as an isolate admits
 // writes at once. Jobs that build one output together upload it under one name, and a store finds
 // its own upload behind every one that started later. Past this number it answers `404` although
@@ -379,51 +376,65 @@ const SHAREABLE_BLOB = (name: string) =>
 // - The number changes no row read: the statement reads and sorts every upload of the name.
 // - The list is 57 characters an upload with a `seq` of ten digits, 1.8 KB in all.
 const WAITING_UPLOADS = 32;
-// The upload `upload` is one of a blob named `name`, whose bytes a store of namespace `scope` may
-// take once R2 holds them: it reserved under the namespace's present policy and after its last
-// purge, and its lease runs at the time `at`. The time it reserved is the lease's end less its
-// length.
-// - The row carries the name from its reservation, and no statement marks the row when the bytes
-//   have arrived: that mark was a written row per upload. The store asks R2 for the object.
-function waiting(upload: string, scope: string, name: string, at = 'unixepoch()'): string {
-  return `${upload}.scope_id = ${scope}.scope_id AND ${upload}.blob = ${name}
-    AND ${upload}.lease_until > ${at} AND ${upload}.policy_version = ${scope}.policy_version
-    AND ${upload}.lease_until - ${LEASE_SECONDS} > ${scope}.purged_at`;
-}
+// The upload `p` is one of a blob named `?2`, whose bytes a store of namespace `scope` may take once
+// R2 holds them: it reserved under the namespace's present policy and after its last purge, and its
+// lease runs at the time `at`. The time it reserved is the lease's end less its length.
+// - The row carries the name from its reservation, and the store asks R2 whether the bytes have
+//   arrived. A statement that marked the row when they did would write a row more per upload.
+const waiting = (scope = 's', at = 'unixepoch()') => `p.scope_id = ${scope}.scope_id AND p.blob = ?2
+    AND p.lease_until > ${at} AND p.policy_version = ${scope}.policy_version
+    AND p.lease_until - ${LEASE_SECONDS} > ${scope}.purged_at`;
 // The length of the blob that a store of namespace `s` publishes when it names `?2`: the waiting
 // upload `?3` while the store can take it, or else the blob that the namespace holds and a store may
 // share. 0 for a store that names no blob, and null when the namespace has no bytes for the name.
 // - A publication prefers the upload, so the upload comes first here. `coalesce` stops at it: SQLite
 //   reads the row of the held blob only when the store can't take the upload.
 const SELECTED = `(CASE WHEN ?2 IS NULL THEN 0 ELSE coalesce(
-    (SELECT p.blob_size FROM uploads p WHERE p.upload_id = ?3 AND ${waiting('p', 's', '?2')}),
-    (SELECT b.size FROM blobs b WHERE ${SHAREABLE_BLOB('?2')})) END)`;
+    (SELECT p.charged_bytes FROM uploads p WHERE p.upload_id = ?3 AND ${waiting()}),
+    (SELECT b.size FROM blobs b WHERE ${SHAREABLE})) END)`;
+// Whether `bytes` pass a byte limit by themselves. No entry that leaves makes room for them then.
+export const overLimit = (bytes: number, limits: ByteLimits): boolean =>
+  bytes > Math.min(limits.byte_limit, limits.deployment_byte_limit);
 // What the rows of `uploads` hold, in one pass over them: the bytes that the writes of namespace
 // `?1` reserve and that all of them do, and the highest `seq`.
 const RESERVED = `(SELECT coalesce(sum(CASE WHEN scope_id = ?1 THEN charged_bytes END), 0) AS own,
     coalesce(sum(charged_bytes), 0) AS every, coalesce(max(seq), 0) AS last FROM uploads)`;
-// The statement that reads the `Usage` of namespace `?1`. `?2` and `?3` are those of `SELECTED`, and
-// `?4` is the expiry of the token that a reservation runs under.
-// - For a reservation it counts what the rows of `uploads` reserve with what the namespace and the
-//   deployment hold: a reservation must fit beside every other one.
-// - After a publication it leaves the reservations out, and reads none of their rows. Entries and
-//   blobs must fit the limits, and a reservation takes no entry's place before a store publishes
-//   its bytes. Counted there, an upload that holds most of a namespace's room would make each
-//   store drop the least recently used entries until none is left, and the namespace would still
-//   be over its limit: no entry that leaves frees a reserved byte.
-const usageOf = (reserving: boolean) => `SELECT s.policy_version,
-    (s.enabled AND s.writes_enabled AND d.enabled AND d.writes_enabled
-      ${reserving ? 'AND ?4 > unixepoch()' : ''}) AS writes,
-    s.entry_count, s.entry_limit, s.charged_bytes + u.own AS charged_bytes, s.byte_limit,
-    t.entries AS deployment_entries, d.entry_limit AS deployment_entry_limit,
-    t.bytes + u.every AS deployment_bytes, d.byte_limit AS deployment_byte_limit,
-    u.own AS upload_bytes, u.every AS deployment_upload_bytes,
-    ${SELECTED} AS blob_held,
+// True while namespace `s` and deployment `d` take a write that read the policy `version` and whose
+// token expires at `exp`.
+const admitted = (version: string, exp: string) =>
+  `s.policy_version = ${version} AND ${exp} > unixepoch()
+        AND s.enabled = 1 AND s.writes_enabled = 1 AND d.enabled = 1 AND d.writes_enabled = 1`;
+// What namespace `s` lacks for `bytes` more, and what deployment `d` lacks, beside what they hold
+// and every reservation in `u`, a row of `RESERVED`. 0 or less with room.
+const lacks = (bytes: string) => `s.charged_bytes + u.own + ${bytes} - s.byte_limit`;
+const deploymentLacks = (bytes: string) =>
+  `(SELECT sum(charged_bytes) FROM scopes) + u.every + ${bytes} - d.byte_limit`;
+// Whether `bytes` more fit both byte limits beside the reservations alone, as if every entry had
+// left. No dropped entry frees a reserved byte.
+const attainable = (bytes: string) =>
+  `u.own + ${bytes} <= s.byte_limit AND u.every + ${bytes} <= d.byte_limit`;
+// Why the reservation `?5` of `?4` bytes in namespace `?1` was refused: `?2` is the policy version
+// its request read, and `?3` its token's expiry. No row when the reservation is there, so a try that
+// succeeds reads no counter for it.
+const RESERVABLE = `SELECT (${admitted('?2', '?3')}) AS admitted, (${attainable('?4')}) AS attainable,
+    s.byte_limit, d.byte_limit AS deployment_byte_limit,
+    ${lacks('?4')} AS lacks, ${deploymentLacks('?4')} AS deployment_lacks
+  FROM scopes s, deployment d, ${RESERVED} u
+  WHERE s.scope_id = ?1 AND NOT EXISTS (SELECT 1 FROM uploads WHERE upload_id = ?5)`;
+// What namespace `?1` and the deployment have published, against their limits. `?2` and `?3` are
+// those of `SELECTED`.
+// - It leaves the reservations out. Entries and blobs must fit the limits, and a reservation takes no
+//   entry's place before a store publishes its bytes. Counted here, an upload that holds most of a
+//   namespace's room would make each store drop the least recently used entries until none is left,
+//   and the namespace would still be over its limit: no entry that leaves frees a reserved byte.
+const USAGE = `SELECT s.byte_limit, d.byte_limit AS deployment_byte_limit,
+    s.charged_bytes - s.byte_limit AS bytes_over, s.entry_count - s.entry_limit AS entries_over,
+    t.bytes - d.byte_limit AS deployment_bytes_over,
+    t.entries - d.entry_limit AS deployment_entries_over, ${SELECTED} AS blob_held,
     (d.near_limit_at <= unixepoch() - ${NEAR_LIMIT_SECONDS}
       AND (t.entries * 5 >= d.entry_limit * 4 OR t.bytes * 5 >= d.byte_limit * 4)) AS near_limit_due
   FROM scopes s, deployment d,
-    (SELECT sum(entry_count) AS entries, sum(charged_bytes) AS bytes FROM scopes) t,
-    ${reserving ? RESERVED : '(SELECT 0 AS own, 0 AS every)'} u
+    (SELECT sum(entry_count) AS entries, sum(charged_bytes) AS bytes FROM scopes) t
   WHERE s.scope_id = ?1`;
 
 // An entry that eviction leaves alone, in the namespace of the write that drops entries.
@@ -510,13 +521,7 @@ function evict(
 // How many entries round `round` looks at when a write needs bytes.
 const scanOf = (round: number) => EVICTION_SCAN[Math.min(round, EVICTION_SCAN.length - 1)]!;
 
-// True while namespace `s` and deployment `d` take a write that read the policy `version` and whose
-// token expires at `exp`.
-const admitted = (version: string, exp: string) =>
-  `s.policy_version = ${version} AND ${exp} > unixepoch()
-        AND s.enabled = 1 AND s.writes_enabled = 1 AND d.enabled = 1 AND d.writes_enabled = 1`;
-
-// Round `round` of the eviction for a reservation, by the `usage` that its last try read: the
+// Round `round` of the eviction for a reservation, by what its last try read: the
 // statements that free the bytes which `bytes` more lack beside what the namespace holds, or the
 // deployment, and beside every reservation. They run in the batch of the next try.
 // - The namespace gives up its own entries first, and they count for the deployment too. When the
@@ -527,22 +532,20 @@ const admitted = (version: string, exp: string) =>
 // - Other writes can take the namespace's room after the usage was read. Past the first round, the
 //   first statement therefore runs also when the usage left room, so that no write can take the
 //   room of the namespace and of the deployment in turns until the rounds are over. It reads no
-//   entry when the namespace still has room. The first round goes without it: it reads 9
-//   rows all the same, and one more per row of `uploads`.
-// - They drop nothing when the reservations and these bytes pass either limit by themselves, or
-//   when the policy or the token no longer admits the write. The write fails then whatever leaves.
+//   entry when the namespace still has room. The first round goes without it: it reads 8
+//   rows all the same, and one per row of `uploads`.
+// - They drop nothing when the bytes aren't `attainable`, or when the policy or the token no longer
+//   admits the write. The write fails then whatever leaves.
 // - A reservation adds no entry, so they drop none for an entry limit.
 function makeRoom(
   db: D1Database,
   scope: Scope,
   writer: { exp: number },
   bytes: number,
-  usage: Usage,
+  usage: Reservable,
   round: number,
 ): D1PreparedStatement[] {
-  // What namespace `s` lacks for the bytes, and what the deployment `d` lacks. 0 or less with room.
-  const lacks = `s.charged_bytes + u.own + ?5 - s.byte_limit`;
-  const deploymentLacks = `(SELECT sum(charged_bytes) FROM scopes) + u.every + ?5 - d.byte_limit`;
+  const short = lacks('?5');
   const statement = (from: string, missing: string, unless = '0') =>
     evict(
       db,
@@ -550,20 +553,18 @@ function makeRoom(
       from,
       `freed < (SELECT ${missing} FROM scopes s, deployment d, ${RESERVED} u
         WHERE s.scope_id = ?1 AND ${admitted('?6', '?7')}
-          AND u.own + ?5 <= s.byte_limit AND u.every + ?5 <= d.byte_limit AND NOT ${unless})`,
+          AND ${attainable('?5')} AND NOT ${unless})`,
       scanOf(round),
       null,
       bytes,
       scope.policy_version,
       writer.exp,
     );
-  const own = usage.charged_bytes + bytes - usage.byte_limit;
-  const deployment = usage.deployment_bytes + bytes - usage.deployment_byte_limit;
-  const full = `(SELECT s.scope_id FROM scopes s, ${RESERVED} u WHERE s.scope_id = ?1 AND ${lacks} > 0)`;
+  const full = `(SELECT s.scope_id FROM scopes s, ${RESERVED} u WHERE s.scope_id = ?1 AND ${short} > 0)`;
   return [
-    ...(own > 0 ? [statement('?1', lacks)] : round > 0 ? [statement(full, lacks)] : []),
-    ...(deployment > Math.max(own, 0)
-      ? [statement(fullest('charged_bytes'), deploymentLacks, `(${lacks} > 0)`)]
+    ...(usage.lacks > 0 ? [statement('?1', short)] : round > 0 ? [statement(full, short)] : []),
+    ...(usage.deployment_lacks > Math.max(usage.lacks, 0)
+      ? [statement(fullest('charged_bytes'), deploymentLacks('?5'), `(${short} > 0)`)]
       : []),
   ];
 }
@@ -589,60 +590,64 @@ function fit(
   round: number,
   keep: Kept,
 ): D1PreparedStatement | null {
-  let bytes = usage.charged_bytes - usage.byte_limit;
-  let entries = usage.entry_count - usage.entry_limit;
-  const deployment = bytes <= 0 && entries <= 0;
-  if (deployment) {
-    bytes = usage.deployment_bytes - usage.deployment_byte_limit;
-    // One limit a round: the namespace that holds the most bytes can be another one than the one
-    // that holds the most entries.
-    entries = bytes > 0 ? 0 : usage.deployment_entries - usage.deployment_entry_limit;
-    if (bytes <= 0 && entries <= 0) return null;
-  }
+  const own = usage.bytes_over > 0 || usage.entries_over > 0;
+  const bytes = own ? usage.bytes_over : usage.deployment_bytes_over;
+  // The deployment takes one limit a round: the namespace that holds the most bytes can be another
+  // one than the one that holds the most entries.
+  const entries = own ? usage.entries_over : bytes > 0 ? 0 : usage.deployment_entries_over;
+  if (bytes <= 0 && entries <= 0) return null;
   const over = (held: string, limit: string) =>
-    deployment
-      ? `(SELECT CASE WHEN NOT max(scope_id = ?1 AND entry_count > 1
+    own
+      ? `(SELECT ${held} - ${limit} FROM scopes WHERE scope_id = ?1)`
+      : `(SELECT CASE WHEN NOT max(scope_id = ?1 AND entry_count > 1
           AND (charged_bytes > byte_limit OR entry_count > entry_limit)) THEN sum(${held}) END
-          FROM scopes) - (SELECT ${limit} FROM deployment)`
-      : `(SELECT ${held} - ${limit} FROM scopes WHERE scope_id = ?1)`;
+          FROM scopes) - (SELECT ${limit} FROM deployment)`;
   const drops: string[] = [];
   if (bytes > 0) drops.push(`freed < ${over('charged_bytes', 'byte_limit')}`);
   if (entries > 0) drops.push(`earlier < ${over('entry_count', 'entry_limit')}`);
   return evict(
     db,
     scope,
-    deployment ? fullest(bytes > 0 ? 'charged_bytes' : 'entry_count') : '?1',
+    own ? '?1' : fullest(bytes > 0 ? 'charged_bytes' : 'entry_count'),
     drops.join(' OR '),
     Math.max(Math.min(entries, EVICTION_SCAN.at(-1)!), bytes > 0 ? scanOf(round) : 0),
     keep,
   );
 }
 
-// The objects of the write `id` of namespace `scope`.
-export function uploadObjects(scope: string, id: string): Upload {
+// The R2 object of the write `id` of namespace `scope`.
+export const objectName = (scope: string, id: string, kind: 'value' | 'blob'): string =>
+  `${OBJECT_PREFIX}${scope}/${id}/${kind}`;
+
+// A write of `scope` under the policy that its request read and the token of `writer`.
+function writeOf(
+  scope: Scope,
+  writer: { exp: number },
+  kind: 'value' | 'blob',
+  reserved: boolean,
+): Upload {
+  const id = crypto.randomUUID();
   return {
     upload_id: id,
-    scope_id: scope,
-    value_object: `${OBJECT_PREFIX}${scope}/${id}/value`,
-    blob_object: `${OBJECT_PREFIX}${scope}/${id}/blob`,
+    scope_id: scope.scope_id,
+    object: objectName(scope.scope_id, id, kind),
+    policy_version: scope.policy_version,
+    token_exp: writer.exp,
+    reserved,
   };
 }
 
 // A store that reserves nothing: one whose request is at most `unreserved` bytes long. It writes no
 // row before it publishes, which saves the two rows that an `uploads` row costs and one round trip.
-// - Nothing records its objects until its entry exists. The store deletes them itself when it
-//   knows that it didn't publish, once its writes to R2 have settled. When it can't know, when
-//   the delete fails, or when the Worker stops between the object and the delete, they stay until
-//   the bucket's lifecycle rule deletes them by age: at most `unreserved` bytes, which no limit
+// - Nothing records its object until its entry exists. The store deletes the object itself when it
+//   knows that it didn't publish, once its write to R2 has settled. When it can't know, when the
+//   delete fails, or when the Worker stops between the object and the delete, the object stays
+//   until the bucket's lifecycle rule deletes it by age: at most `unreserved` bytes, which no limit
 //   counts meanwhile.
 // - Its bytes count once it has published, and the eviction after publication makes the namespace
 //   fit again.
-export function unreserved(scope: Scope, writer: { exp: number }): Upload {
-  return {
-    ...uploadObjects(scope.scope_id, crypto.randomUUID()),
-    unreserved: { policy_version: scope.policy_version, token_exp: writer.exp },
-  };
-}
+export const unreserved = (scope: Scope, writer: { exp: number }): Upload =>
+  writeOf(scope, writer, 'value', false);
 
 // Reserve `bytes` for a write, the length of its request: a store's value, or the blob of an
 // upload, which gives `blob`, the blob's name. No write is refused for volume: when the namespace
@@ -663,8 +668,8 @@ export function unreserved(scope: Scope, writer: { exp: number }): Upload {
 //   number can come back once the newest rows have left, and no row that held it, or a higher one,
 //   is there to compare with. A lease's end is no such order: it is in seconds, and a clock can
 //   step back.
-// - An upload's row holds the blob's name and length from here on. This is the one row an upload
-//   writes: a store that names the blob finds the row, and asks R2 whether the bytes arrived.
+// - An upload's row holds the blob's name from here on. It is the one row an upload writes: see
+//   `waiting`.
 // - The lease starts at `NOW`, which is later than the namespace's last purge whatever the clock
 //   says: `waiting` tells an upload that reserved after a purge from one the purge withdrew by
 //   the time its lease started.
@@ -684,32 +689,32 @@ export async function reserve(
   blob: string | null = null,
   fits = true,
 ): Promise<Upload> {
-  const upload = uploadObjects(scope.scope_id, crypto.randomUUID());
+  const upload = writeOf(scope, writer, blob === null ? 'value' : 'blob', true);
   const insert = db
-    .prepare(`INSERT INTO uploads (upload_id, scope_id, seq, policy_version, token_exp, lease_until, value_object, blob_object, charged_bytes, blob, blob_size)
-      SELECT ?2, s.scope_id, u.last + 1, s.policy_version, ?3, ${NOW} + ?4, ?5, ?6, ?7, ?9, CASE WHEN ?9 IS NOT NULL THEN ?7 END
+    .prepare(`INSERT INTO uploads (upload_id, scope_id, seq, policy_version, lease_until, object, charged_bytes, blob)
+      SELECT ?2, s.scope_id, u.last + 1, s.policy_version, ${NOW} + ?3, ?4, ?5, ?6
       FROM scopes s, deployment d, ${RESERVED} u
-      WHERE s.scope_id = ?1 AND ${admitted('?8', '?3')}
-        ${
-          fits
-            ? `AND s.charged_bytes + u.own + ?7 <= s.byte_limit
-        AND (SELECT sum(charged_bytes) FROM scopes) + u.every + ?7 <= d.byte_limit`
-            : ''
-        }
+      WHERE s.scope_id = ?1 AND ${admitted('?7', '?8')}
+        ${fits ? `AND ${lacks('?5')} <= 0 AND ${deploymentLacks('?5')} <= 0` : ''}
       RETURNING upload_id`)
     .bind(
       scope.scope_id,
       upload.upload_id,
-      writer.exp,
       LEASE_SECONDS,
-      upload.value_object,
-      upload.blob_object,
+      upload.object,
       bytes,
-      scope.policy_version,
       blob,
+      scope.policy_version,
+      writer.exp,
     );
-  // A row that needn't fit is refused for the policy or the token alone, so it reads no usage.
-  const read = fits ? [db.prepare(usageOf(true)).bind(scope.scope_id, null, null, writer.exp)] : [];
+  // A row that needn't fit is refused for the policy or the token alone, so nothing reads why.
+  const read = fits
+    ? [
+        db
+          .prepare(RESERVABLE)
+          .bind(scope.scope_id, scope.policy_version, writer.exp, bytes, upload.upload_id),
+      ]
+    : [];
   let eviction: D1PreparedStatement[] = [];
   for (let round = 0; ; round++) {
     let results: D1Result[];
@@ -719,22 +724,14 @@ export async function reserve(
       unavailable();
     }
     if (results[eviction.length]!.results.length === 1) return upload;
-    const usage = results[eviction.length + 1]?.results[0] as Usage | undefined;
+    const usage = results[eviction.length + 1]?.results[0] as Reservable | undefined;
     // The policy changed after the request read it, or the token expired meanwhile.
-    if (!usage || !usage.writes || usage.policy_version !== scope.policy_version) unavailable();
-    if (bytes > usage.byte_limit || bytes > usage.deployment_byte_limit) tooLarge();
+    if (!usage?.admitted) unavailable();
+    if (overLimit(bytes, usage)) tooLarge();
     // Uploads in flight keep their bytes whatever is dropped. When they leave too little room in
     // the namespace or in the deployment, no entry is dropped for a store that fails anyway.
-    if (
-      usage.upload_bytes + bytes > usage.byte_limit ||
-      usage.deployment_upload_bytes + bytes > usage.deployment_byte_limit
-    )
-      throw new HttpError(503, 'capacity');
-    if (
-      usage.charged_bytes + bytes <= usage.byte_limit &&
-      usage.deployment_bytes + bytes <= usage.deployment_byte_limit
-    )
-      unavailable();
+    if (!usage.attainable) throw new HttpError(503, 'capacity');
+    if (usage.lacks <= 0 && usage.deployment_lacks <= 0) unavailable();
     if (round === RESERVE_ROUNDS) throw new HttpError(503, 'capacity');
     eviction = makeRoom(db, scope, writer, bytes, usage, round);
   }
@@ -782,8 +779,7 @@ export async function reserve(
 //   a clock that stepped back would otherwise rank it last.
 //   `+used_at` makes SQLite find the key's rows by the primary key: ordered by the bare column, it
 //   walks the namespace's whole index by use to find one key.
-// - A store that reserved nothing has no row. Its guard is the policy version and the token's
-//   expiry that it carries, and the batch has no row of its own to delete.
+// - A store that reserved nothing has no row in `uploads`, so no lease to check and no row to delete.
 // Afterwards the namespace's least recently used entries go until what it has published fits its
 // limits again. What uploads reserve isn't counted there: their bytes are counted when a store
 // publishes them, and that store makes the room.
@@ -793,21 +789,20 @@ export async function publish(
   entry: { key: Uint8Array; valueSize: number; blob: string | null; waiting: string | null },
   stats?: Observations,
 ): Promise<void> {
-  const direct = upload.unreserved;
   const takes = entry.blob !== null && entry.waiting !== null;
   // The parameters of every statement, by their numbers: the namespace, the blob's name, the
-  // waiting upload, the key, the store's own upload, its value object, the value's size, and an
-  // unreserved store's policy version and token expiry.
+  // waiting upload, the key, the store's own upload, its value object, the value's size, and the
+  // policy version and the token expiry that it publishes under.
   const parameters = [
     upload.scope_id,
     entry.blob,
     entry.waiting,
     binary(entry.key),
     upload.upload_id,
-    upload.value_object,
+    upload.object,
     entry.valueSize,
-    direct?.policy_version ?? null,
-    direct?.token_exp ?? null,
+    upload.policy_version,
+    upload.token_exp,
   ];
   // A statement takes the parameters up to the highest number it names.
   const statement = (sql: string) =>
@@ -819,50 +814,41 @@ export async function publish(
           Math.max(...Array.from(sql.matchAll(/\?(\d+)/g), (match) => Number(match[1]))),
         ),
       );
-  // 1 when this publication added its entry: the key's newest entry holds the store's value
-  // object. The first statement gave the entry the key's highest `seq`, so the test reads one
-  // entry however many the key holds.
-  // - A store that reserved also still has its row, which the batch's last statement deletes. A
-  //   publication that ran before left no row, so a second run of it charges and deletes nothing.
-  const published = `(SELECT e.value_object FROM entries e WHERE e.scope_id = ?1 AND e.key = ?4
-      ORDER BY e.seq DESC LIMIT 1) = ?6${
-        direct ? '' : ` AND EXISTS (SELECT 1 FROM uploads own WHERE own.upload_id = ?5)`
-      }`;
   // The time at which the first statement accepted the store: the recorded use of the entry it
   // added. It is null when that statement added none, and no lease compares with null. `NOW` puts
   // the time a second past the last purge when the clock is behind that, and the lease of an upload
   // that reserved after the purge ends later still.
   const accepted = `(SELECT CASE WHEN e.value_object = ?6 THEN e.used_at END FROM entries e
       WHERE e.scope_id = ?1 AND e.key = ?4 ORDER BY e.seq DESC LIMIT 1)`;
-  // The waiting upload `p`, when namespace `scope` could take its bytes at that time.
-  const taken = (scope: string) => `p.upload_id = ?3 AND ${waiting('p', scope, '?2', accepted)}`;
+  // 1 when this publication added its entry. The first statement gave the entry the key's highest
+  // `seq`, so the test reads one entry however many the key holds.
+  // - A store that reserved also still has its row, which the batch's last statement deletes. A
+  //   publication that ran before left no row, so a second run of it charges and deletes nothing.
+  const published = `${accepted} IS NOT NULL${
+    upload.reserved ? ` AND EXISTS (SELECT 1 FROM uploads own WHERE own.upload_id = ?5)` : ''
+  }`;
+  // The waiting upload `p`, when namespace `scope` could take its bytes at the time `accepted`.
+  const taken = (scope: string) => `p.upload_id = ?3 AND ${waiting(scope, accepted)}`;
   const statements = [
     statement(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, blob, used_at)
       SELECT s.scope_id, ?4,
         (SELECT coalesce(max(seq), 0) + 1 FROM entries e WHERE e.scope_id = s.scope_id AND e.key = ?4),
         ?6, ?7, ?2, ${NOW}
       FROM deployment d CROSS JOIN scopes s
-      WHERE s.scope_id = ?1 AND s.enabled = 1 AND s.writes_enabled = 1
-        AND d.enabled = 1 AND d.writes_enabled = 1
-        AND ${
-          direct
-            ? `s.policy_version = ?8 AND ?9 > unixepoch()`
-            : `EXISTS (SELECT 1 FROM uploads u WHERE u.upload_id = ?5 AND u.scope_id = s.scope_id
-          AND u.lease_until > unixepoch() AND u.token_exp > unixepoch()
-          AND u.policy_version = s.policy_version)`
-        }
+      WHERE s.scope_id = ?1 AND ${admitted('?8', '?9')}
+        ${upload.reserved ? `AND EXISTS (SELECT 1 FROM uploads u WHERE u.upload_id = ?5 AND u.lease_until > unixepoch())` : ''}
         AND ?7 + ${SELECTED} <= min(s.byte_limit, d.byte_limit)
       RETURNING seq`),
     statement(`UPDATE scopes SET entry_count = entry_count + 1,
         charged_bytes = charged_bytes + ?7 + coalesce((
-          SELECT p.blob_size - coalesce((SELECT b.size FROM blobs b
+          SELECT p.charged_bytes - coalesce((SELECT b.size FROM blobs b
             WHERE b.scope_id = p.scope_id AND b.name = p.blob), 0)
           FROM uploads p WHERE ${taken('scopes')}), 0)
       WHERE scope_id = ?1 AND ${published}`),
     ...(takes
       ? [
           statement(`INSERT INTO blobs (scope_id, name, object, size, stored_at)
-        SELECT s.scope_id, p.blob, p.blob_object, p.blob_size, ${NOW}
+        SELECT s.scope_id, p.blob, p.object, p.charged_bytes, ${NOW}
         FROM uploads p JOIN scopes s ON s.scope_id = p.scope_id
         WHERE s.scope_id = ?1 AND ${taken('s')}
         ON CONFLICT (scope_id, name) DO UPDATE
@@ -879,19 +865,21 @@ export async function publish(
     // neither: the comparison with a row that is gone is null.
     ...(takes
       ? [
-          statement(`UPDATE uploads SET lease_until = min(lease_until, unixepoch())
+          statement(`UPDATE uploads SET lease_until = unixepoch()
         WHERE scope_id = ?1 AND blob = ?2 AND upload_id <> ?3 AND lease_until > unixepoch()
           AND ${published}
           AND seq < (SELECT p.seq FROM uploads p JOIN blobs b
-            ON b.scope_id = p.scope_id AND b.name = p.blob AND b.object = p.blob_object
+            ON b.scope_id = p.scope_id AND b.name = p.blob AND b.object = p.object
             WHERE p.upload_id = ?3)`),
           statement(`DELETE FROM uploads WHERE upload_id = ?3 AND scope_id = ?1 AND ${published}
         AND EXISTS (SELECT 1 FROM blobs b WHERE b.scope_id = ?1 AND b.name = ?2
-          AND b.object = uploads.blob_object)`),
+          AND b.object = uploads.object)`),
         ]
       : []),
-    ...(direct ? [] : [statement(`DELETE FROM uploads WHERE upload_id = ?5 AND ${published}`)]),
-    statement(usageOf(false)),
+    ...(upload.reserved
+      ? [statement(`DELETE FROM uploads WHERE upload_id = ?5 AND ${published}`)]
+      : []),
+    statement(USAGE),
   ];
   let results: D1Result[];
   try {
@@ -901,14 +889,12 @@ export async function publish(
   }
   let usage = results.at(-1)!.results[0] as Usage | undefined;
   if (results[0]!.results.length !== 1) {
-    if (usage) {
-      if (usage.blob_held === null) throw new HttpError(404, 'blob_missing');
-      // This holds for a store whose policy changed too: a try with the same blob meets the
-      // same limit.
-      const bytes = entry.valueSize + usage.blob_held;
-      if (bytes > usage.byte_limit || bytes > usage.deployment_byte_limit) tooLarge();
-    }
-    throw new HttpError(503, 'publication_guard');
+    if (usage?.blob_held === null) throw new Refused(404, 'blob_missing');
+    // This holds for a store whose policy changed too: a try with the same blob meets the same
+    // limit.
+    if (usage && overLimit(entry.valueSize + usage.blob_held, usage))
+      throw new Refused(413, 'size_limit');
+    throw new Refused(503, 'publication_guard');
   }
   // The entry is stored. What follows is best effort: the next store tries again.
   // - The deployment is within a fifth of a limit, and the time it records is an hour old: fetches
@@ -936,17 +922,18 @@ export async function publish(
     for (let round = 0; usage && round < PUBLISH_ROUNDS; round++) {
       const eviction = fit(db, upload.scope_id, usage, round, keep);
       if (!eviction) break;
+      // The usage is a query of its own. Read in the round's batch, it would still show what the
+      // rounds of other stores are about to drop: in local workerd, 16 stores at once into a full
+      // namespace then ran 5 more rounds that found nothing, and read about 30% more rows.
       const { results: dropped } = await measured(eviction.all(), stats);
       // A round that drops nothing ends the loop when only the namespace was over a limit: another
       // store dropped the excess. When the deployment was over one, the store reads the usage again.
       // The round can have left the turn to the store's namespace, or the store that dropped the
       // namespace's excess can have run out of rounds before the deployment's.
-      const full =
-        usage.deployment_bytes > usage.deployment_byte_limit ||
-        usage.deployment_entries > usage.deployment_entry_limit;
+      const full = usage.deployment_bytes_over > 0 || usage.deployment_entries_over > 0;
       if (!dropped.length && !full) break;
       const read = await measured(
-        db.prepare(usageOf(false)).bind(upload.scope_id, null, null).all<Usage>(),
+        db.prepare(USAGE).bind(upload.scope_id, null, null).all<Usage>(),
         stats,
       );
       usage = read.results[0];
@@ -1000,9 +987,9 @@ export async function cleanup(
     const gone = await measured(
       env.INDEX.prepare(`WITH RECURSIVE turns(turn, scope_id, gone, used_at, key, seq, value_object) AS (
         SELECT 1, s.scope_id, s.gone, e.used_at, e.key, e.seq, e.value_object
-        FROM (SELECT scope_id, max(unixepoch() - ?1 - (retention_seconds + retention_seconds / 2),
-            CASE WHEN purged_at <= unixepoch() - ?1 THEN purged_at ELSE -1 END) AS gone
-          FROM scopes) s
+        FROM (SELECT s.scope_id, max(unixepoch() - ?1 - ${KEPT},
+            CASE WHEN s.purged_at <= unixepoch() - ?1 THEN s.purged_at ELSE -1 END) AS gone
+          FROM scopes s) s
         CROSS JOIN entries e ON e.scope_id = s.scope_id AND (e.used_at, e.key, e.seq) = (
           SELECT c.used_at, c.key, c.seq FROM entries c INDEXED BY entries_used
           WHERE c.scope_id = s.scope_id AND c.used_at <= s.gone
@@ -1028,14 +1015,10 @@ export async function cleanup(
         const rows = gone.results.slice(first, first + CLEANUP_ROWS);
         statements.push(
           env.INDEX.prepare(`DELETE FROM entries
-          WHERE (scope_id, key, seq) IN (VALUES ${rows.map((_, i) => `(?${3 * i + 2}, ?${3 * i + 3}, ?${3 * i + 4})`).join(', ')})
+          WHERE (scope_id, key, seq) IN (VALUES ${rows.map((_, i) => `(?${3 * i + 2}, unhex(?${3 * i + 3}), ?${3 * i + 4})`).join(', ')})
             AND value_object IN (SELECT value FROM json_each(?1)) RETURNING seq`).bind(
             JSON.stringify(rows.map((entry) => entry.value_object)),
-            ...rows.flatMap((entry) => [
-              entry.scope_id,
-              binary(Uint8Array.from(entry.key.match(/../g) ?? [], (byte) => parseInt(byte, 16))),
-              entry.seq,
-            ]),
+            ...rows.flatMap((entry) => [entry.scope_id, entry.key, entry.seq]),
           ),
         );
       }
@@ -1047,22 +1030,19 @@ export async function cleanup(
     failed('expiry');
   }
 
-  // Stores and uploads that failed or stopped, and uploaded blobs that no store took. Each wrote
-  // one object at most, the value or the blob, under one of the two names in its row. A failed
+  // Stores and uploads that failed or stopped, and uploaded blobs that no store took. A failed
   // delete keeps the rows and their reservations for the next run.
   try {
     const abandoned = await measured(
-      env.INDEX.prepare(`SELECT upload_id, value_object, blob_object FROM uploads
+      env.INDEX.prepare(`SELECT upload_id, object FROM uploads
       WHERE lease_until <= unixepoch() - ?1 LIMIT ?2`)
         .bind(GRACE_SECONDS, limit)
-        .all<Upload>(),
+        .all<{ upload_id: string; object: string }>(),
       stats,
     );
     const removable = abandoned.results;
     if (removable.length) {
-      await env.ARTIFACTS.delete(
-        removable.flatMap((upload) => [upload.value_object, upload.blob_object]),
-      );
+      await env.ARTIFACTS.delete(removable.map((upload) => upload.object));
       await measured(
         env.INDEX.prepare(`DELETE FROM uploads WHERE lease_until <= unixepoch() - ?1
         AND upload_id IN (SELECT value FROM json_each(?2))`)
@@ -1076,24 +1056,28 @@ export async function cleanup(
     failed('uploads');
   }
 
-  // Objects whose records are gone, past their grace period.
+  // Objects whose records are gone, past their grace period. The delete names the last selected row,
+  // so it reads the rows up to that one and none of the backlog behind it.
   try {
     const due = await measured(
       env.INDEX.prepare(
-        `SELECT object FROM garbage WHERE delete_after <= unixepoch() ORDER BY delete_after LIMIT ?`,
+        `SELECT delete_after, object FROM garbage WHERE delete_after <= unixepoch()
+        ORDER BY delete_after, object LIMIT ?`,
       )
         .bind(GARBAGE_BATCH)
-        .all<{ object: string }>(),
+        .all<{ delete_after: number; object: string }>(),
       stats,
     );
-    if (due.results.length) {
+    const last = due.results.at(-1);
+    if (last) {
       const objects = due.results.map((row) => row.object);
       await env.ARTIFACTS.delete(objects);
       await measured(
         env.INDEX.prepare(
-          `DELETE FROM garbage WHERE delete_after <= unixepoch() AND object IN (SELECT value FROM json_each(?))`,
+          `DELETE FROM garbage WHERE (delete_after, object) <= (?1, ?2)
+          AND object IN (SELECT value FROM json_each(?3))`,
         )
-          .bind(JSON.stringify(objects))
+          .bind(last.delete_after, last.object, JSON.stringify(objects))
           .run(),
         stats,
       );

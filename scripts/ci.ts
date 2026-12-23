@@ -95,33 +95,49 @@ async function checkAccountOrigin(settings: Settings): Promise<void> {
   );
 }
 
-export function cloudflareAdmin(config: Config): Admin {
+// The authenticated object API behind `cf r2 objects`, for the deployment's bucket. Binary
+// responses cannot pass through the operator's JSON API adapter.
+// - `rest` follows the bucket's objects in the URL, and `named` is the part of it that an error
+//   states.
+// - With `allowMissing` a `404` is an answer.
+function bucketApi(config: Config) {
   const account = process.env['CLOUDFLARE_ACCOUNT_ID'];
   const token = process.env['CLOUDFLARE_API_TOKEN'];
   if (!account || !/^[a-f0-9]{32}$/.test(account) || !token)
     throw new Error('Cloudflare staging credentials are required');
-  const bucket = config.r2_buckets[0]!.bucket_name;
-  // This is the authenticated object API behind `cf r2 objects`.
-  // Binary responses cannot pass through the operator's JSON API adapter.
-  async function object(key: string, method: string, value?: Uint8Array) {
-    if (!/^v2_\/(e2e|other|manual)\/[a-f0-9-]{36}\/(value|blob)$/.test(key))
-      throw new Error('Invalid fixture object key');
+  const objects = `/r2/buckets/${config.r2_buckets[0]!.bucket_name}/objects`;
+  return async function call(
+    method: string,
+    rest: string,
+    options: { body?: Uint8Array; named?: string; allowMissing?: boolean } = {},
+  ): Promise<Response> {
     const response = await fetch(
-      `https://api.cloudflare.com/client/v4/accounts/${account}/r2/buckets/${bucket}/objects/${key}`,
+      `https://api.cloudflare.com/client/v4/accounts/${account}${objects}${rest}`,
       {
         method,
         headers: { Authorization: `Bearer ${token}` },
-        ...(value === undefined ? {} : { body: value }),
+        ...(options.body === undefined ? {} : { body: options.body }),
         redirect: 'error',
         signal: AbortSignal.timeout(60000),
       },
     );
-    if (!response.ok && response.status !== 404)
+    if (!response.ok && !(options.allowMissing && response.status === 404))
       throw new ApiError(
         response.status,
-        `${method} /r2/buckets/${bucket}/objects/${key}`,
+        `${method} ${objects}${options.named ?? ''}`,
         await readStart(response),
       );
+    return response;
+  };
+}
+
+export function cloudflareAdmin(config: Config): Admin {
+  const call = bucketApi(config);
+  async function object(key: string, method: string, body?: Uint8Array) {
+    if (!/^v2_\/(e2e|other|manual)\/[a-f0-9-]{36}\/(value|blob)$/.test(key))
+      throw new Error('Invalid fixture object key');
+    const path = `/${key}`;
+    const response = await call(method, path, { body, named: path, allowMissing: true });
     await response.body?.cancel();
     return response.status !== 404;
   }
@@ -139,29 +155,7 @@ export function cloudflareAdmin(config: Config): Admin {
 
 // Every object of the deployment's bucket, through the authenticated Cloudflare API.
 export function cloudflareObjects(config: Config): Objects {
-  const account = process.env['CLOUDFLARE_ACCOUNT_ID'];
-  const token = process.env['CLOUDFLARE_API_TOKEN'];
-  if (!account || !/^[a-f0-9]{32}$/.test(account) || !token)
-    throw new Error('Cloudflare staging credentials are required');
-  const bucket = config.r2_buckets[0]!.bucket_name;
-  async function call(path: string, method: string): Promise<Response> {
-    const response = await fetch(
-      `https://api.cloudflare.com/client/v4/accounts/${account}/r2/buckets/${bucket}/objects${path}`,
-      {
-        method,
-        headers: { Authorization: `Bearer ${token}` },
-        redirect: 'error',
-        signal: AbortSignal.timeout(60000),
-      },
-    );
-    if (!response.ok && !(method === 'DELETE' && response.status === 404))
-      throw new ApiError(
-        response.status,
-        `${method} /r2/buckets/${bucket}/objects`,
-        await readStart(response),
-      );
-    return response;
-  }
+  const call = bucketApi(config);
   return {
     async list() {
       const keys: string[] = [];
@@ -172,7 +166,7 @@ export function cloudflareObjects(config: Config): Objects {
         if (cursor) seen.add(cursor);
         const query = new URLSearchParams({ per_page: '1000', ...(cursor ? { cursor } : {}) });
         const page = (await readJson(
-          await call(`?${query.toString()}`, 'GET'),
+          await call('GET', `?${query.toString()}`),
           4 * 1024 * 1024,
           'The object list exceeds its limit',
         )) as { result?: { key?: unknown }[]; result_info?: { cursor?: unknown } };
@@ -187,7 +181,8 @@ export function cloudflareObjects(config: Config): Objects {
       return keys;
     },
     async delete(key) {
-      const response = await call(`/${key.split('/').map(encodeURIComponent).join('/')}`, 'DELETE');
+      const path = `/${key.split('/').map(encodeURIComponent).join('/')}`;
+      const response = await call('DELETE', path, { allowMissing: true });
       await response.body?.cancel();
     },
   };

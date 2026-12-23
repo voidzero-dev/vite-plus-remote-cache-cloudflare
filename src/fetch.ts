@@ -1,4 +1,4 @@
-import { cborString, decodeFetch, header } from './cbor.ts';
+import { cborString, decodeFetch, header, join } from './cbor.ts';
 import { dropEntries, recordUse, selectEntries, type Entry } from './database.ts';
 import { badRequest, HttpError, unavailable } from './errors.ts';
 import { FETCH_ENTRIES, type Limits } from './limits.ts';
@@ -200,14 +200,7 @@ export async function pump(
   const steps: (Uint8Array | ReadableStream<Uint8Array>)[] = [];
   let run: Uint8Array[] = [];
   const flush = () => {
-    if (!run.length) return;
-    const joined = new Uint8Array(run.reduce((sum, bytes) => sum + bytes.length, 0));
-    let at = 0;
-    for (const bytes of run) {
-      joined.set(bytes, at);
-      at += bytes.length;
-    }
-    steps.push(joined);
+    if (run.length) steps.push(join(run));
     run = [];
   };
   for (const part of parts) {

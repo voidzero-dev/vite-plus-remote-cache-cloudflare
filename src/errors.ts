@@ -9,6 +9,9 @@ export class HttpError extends Error {
   }
 }
 
+// D1's answer that a publication added no entry. After any other failure the entry may exist.
+export class Refused extends HttpError {}
+
 export function badRequest(): never {
   throw new HttpError(400, 'invalid_request');
 }

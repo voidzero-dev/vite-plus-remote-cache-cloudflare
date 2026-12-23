@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'vite-plus/test';
-import { bytes, harness, recount } from './helpers.ts';
+import { bytes, count, harness, objects, recount, rows, writer, type Harness } from './helpers.ts';
 import {
   cleanup,
   dropEntries,
@@ -18,12 +18,10 @@ import { measured, Observations } from '../src/observations.ts';
 // rows that doesn't grow with what the namespace holds. SQLite plans a statement without
 // statistics here, as on a deployment that never ran `ANALYZE`.
 
-type Harness = Awaited<ReturnType<typeof harness>>;
 const ENTRIES = 5000;
 // The length of a long value. One deployment averaged it on Vite+ 1.5.0, which sent values
 // uncompressed: since 1.6.0 they are compressed, and RFC 0003 measured 191 KB at most.
 const VALUE = 669_000;
-const exp = Math.floor(Date.now() / 1000) + 300;
 
 // Fill `test` with `count` keys of one entry each. Entry `i` was last used `i` seconds ago, and
 // `blobs` gives each a blob of its own.
@@ -42,12 +40,21 @@ async function fill(h: Harness, count = ENTRIES, blobs = false): Promise<void> {
   await recount(h.db);
 }
 
+// Expire the 16 least recently used entries of a filled namespace, and return the keys of their
+// value objects.
+async function expire(h: Harness): Promise<string[]> {
+  const expired = await rows<{ value_object: string }>(
+    h,
+    `UPDATE entries SET used_at = 0 WHERE scope_id = 'test' AND key > CAST(?1 AS BLOB)
+    RETURNING value_object`,
+    `key-${String(ENTRIES - 16).padStart(6, '0')}`,
+  );
+  assert.equal(expired.length, 16);
+  return expired.map((row) => row.value_object);
+}
+
 // A key as a fetch names it to D1: its bytes in hex.
 const inHex = (key: string) => Buffer.from(key).toString('hex');
-
-async function count(h: Harness, table: string): Promise<number> {
-  return (await h.db.prepare(`SELECT count(*) AS n FROM ${table}`).first<{ n: number }>())!.n;
-}
 
 // One upload of a blob, as the Worker runs it in D1: read the namespace, and reserve the blob's
 // length under `name`. The reservation is the one row an upload writes. The bytes themselves go
@@ -55,7 +62,7 @@ async function count(h: Harness, table: string): Promise<number> {
 async function upload(h: Harness, name: string, size: number): Promise<Observations> {
   const stats = new Observations();
   const scope = await getScope(h.db, 'test', stats);
-  await reserve(h.db, scope, { exp }, size, stats, name);
+  await reserve(h.db, scope, writer(), size, stats, name);
   return stats;
 }
 
@@ -78,8 +85,8 @@ async function store(
   const scope = await getScope(h.db, 'test', stats, blob);
   const waiting = scope.blob_waiting[0]?.upload_id ?? null;
   const target = reserved
-    ? await reserve(h.db, scope, { exp }, reserved, stats, null, blob === null)
-    : unreserved(scope, { exp });
+    ? await reserve(h.db, scope, writer(), reserved, stats, null, blob === null)
+    : unreserved(scope, writer());
   await publish(h.db, target, { key: bytes(key), valueSize, blob, waiting }, stats);
   return stats;
 }
@@ -148,10 +155,10 @@ test('a store reads and writes a fixed number of rows in a namespace of thousand
     // row in the index by use, and the namespace's counters.
     const small = await store(h, 'small', 0);
     within(small, 30, 3, 'a small store with room');
-    // By default no store reserves, so a value of 669 KB costs what a short one does: 19 rows
+    // By default no store reserves, so a value of 669 KB costs what a short one does: 18 rows
     // read, 3 written, 5 queries.
     const large = await store(h, 'large', 0, null, VALUE);
-    within(large, 19, 3, 'a store of a 669 KB value, by default');
+    within(large, 18, 3, 'a store of a 669 KB value, by default');
     assert.equal(large.d1_queries, 5);
     assert.deepEqual(
       [large.d1_rows_read, large.d1_rows_written, large.d1_queries],
@@ -191,11 +198,11 @@ test('an upload writes one row, and the store that takes its bytes charges its e
     assert.equal(fresh.d1_rows_written, small.d1_rows_written + 3);
     within(fresh, 40, 6, 'a small store that takes a waiting blob');
     assert.equal(await count(h, 'uploads'), 0);
-    // By default no store reserves, so a value of 669 KB costs the same again: 33 rows read, 6
+    // By default no store reserves, so a value of 669 KB costs the same again: 32 rows read, 6
     // written, 8 queries.
     await upload(h, 'large', 400);
     const large = await store(h, 'large', 0, 'large', VALUE);
-    within(large, 33, 6, 'a store of a 669 KB value that takes a waiting blob, by default');
+    within(large, 32, 6, 'a store of a 669 KB value that takes a waiting blob, by default');
     assert.equal(large.d1_queries, 8);
     assert.deepEqual(
       [large.d1_rows_read, large.d1_rows_written, large.d1_queries],
@@ -207,7 +214,7 @@ test('an upload writes one row, and the store that takes its bytes charges its e
     await upload(h, 'other', 400);
     within(
       await store(h, 'reserved', 1000, 'other'),
-      46,
+      44,
       8,
       'a store that reserves and takes a waiting blob',
     );
@@ -216,7 +223,7 @@ test('an upload writes one row, and the store that takes its bytes charges its e
     within(await store(h, 'shares', 0, 'archive'), 40, 4, 'a small store that shares a blob');
     // Under a lowered `unreserved` such a store writes the two rows of its reservation more. The
     // reservation checks no limit, so it reads no usage and no other namespace.
-    within(await store(h, 'keeps', 10, 'archive'), 34, 6, 'a store that reserves and shares one');
+    within(await store(h, 'keeps', 10, 'archive'), 33, 6, 'a store that reserves and shares one');
     // New bytes for a name the namespace holds: the blob's row moves to the upload's object, and
     // the old object waits in `garbage`. The counters take the difference in size in the same row.
     await upload(h, 'archive', 300);
@@ -224,13 +231,13 @@ test('an upload writes one row, and the store that takes its bytes charges its e
     assert.equal(await count(h, 'uploads'), 0);
     assert.equal(await count(h, 'garbage'), 1);
     assert.deepEqual(
-      await h.db
-        .prepare(
-          `SELECT charged_bytes - ?1 AS bytes, entry_count - ?2 AS entries FROM scopes WHERE scope_id = 'test'`,
-        )
-        .bind(ENTRIES * 10, ENTRIES)
-        .first(),
-      { bytes: 6 * 10 + VALUE + 300 + 400 + 400, entries: 7 },
+      await rows(
+        h,
+        `SELECT charged_bytes - ?1 AS bytes, entry_count - ?2 AS entries FROM scopes WHERE scope_id = 'test'`,
+        ENTRIES * 10,
+        ENTRIES,
+      ),
+      [{ bytes: 6 * 10 + VALUE + 300 + 400 + 400, entries: 7 }],
     );
     // Two uploads of one name overlap. The store that takes the newer one ends the lease of the
     // other, for Cron to remove: one written row more.
@@ -239,8 +246,7 @@ test('an upload writes one row, and the store that takes its bytes charges its e
     assert.equal(twice.d1_rows_written, fresh.d1_rows_written + 1);
     within(twice, 45, 7, 'a small store that takes the newer of two uploads');
     assert.deepEqual(
-      (await h.db.prepare('SELECT blob, lease_until <= unixepoch() AS ended FROM uploads').all())
-        .results,
+      await rows(h, 'SELECT blob, lease_until <= unixepoch() AS ended FROM uploads'),
       [{ blob: 'twice', ended: 1 }],
     );
     // A store that names a blob with neither held nor waiting bytes ends at the query that reads
@@ -255,7 +261,7 @@ test('an upload writes one row, and the store that takes its bytes charges its e
   }
 });
 
-test('each upload that waits adds two rows to what a write reads that reserves or names a blob, and none to another store', async () => {
+test('each upload that waits adds at most two rows to what a write reads that reserves or names a blob, and none to another store', async () => {
   const h = await harness();
   try {
     await fill(h);
@@ -280,10 +286,10 @@ test('each upload that waits adds two rows to what a write reads that reserves o
     more(
       await store(h, 'reserving-2', 100),
       alone.reserving,
-      2,
+      1,
       'a store that reserves beside waiting uploads',
     );
-    more(await upload(h, 'taken-2', 100), alone.upload, 2, 'an upload beside waiting uploads');
+    more(await upload(h, 'taken-2', 100), alone.upload, 1, 'an upload beside waiting uploads');
     more(
       await store(h, 'takes-2', 0, 'taken-2'),
       alone.takes,
@@ -327,13 +333,13 @@ test('a store in a full namespace drops what it must for a fixed number of rows'
     // At the entry limit: the store adds an entry, and the least recently used one leaves with its
     // blob.
     await h.db.prepare(`UPDATE scopes SET entry_limit = entry_count WHERE scope_id = 'test'`).run();
-    // The entry that leaves takes six written rows with it, its blob's among them. The first
+    // The entry that leaves takes five written rows with it, its blob's among them. The first
     // store reserves, as under a lowered `unreserved`. The second reserves nothing, as every
     // store does by default.
-    within(await store(h, 'at-entry-limit', 100), 150, 11, 'a store at the entry limit');
+    within(await store(h, 'at-entry-limit', 100), 150, 10, 'a store at the entry limit');
     assert.equal(await count(h, 'entries'), ENTRIES);
     assert.equal(await count(h, 'blobs'), ENTRIES - 1);
-    within(await store(h, 'small-at-entry-limit', 0), 150, 9, 'a small store at the entry limit');
+    within(await store(h, 'small-at-entry-limit', 0), 150, 8, 'a small store at the entry limit');
     assert.equal(await count(h, 'entries'), ENTRIES);
     assert.equal(await count(h, 'blobs'), ENTRIES - 2);
     // At the byte limit, for a store that reserves: the reservation needs 50 bytes more than the
@@ -346,12 +352,12 @@ test('a store in a full namespace drops what it must for a fixed number of rows'
         .bind(room)
         .run();
     await tighten(50);
-    within(await store(h, 'at-byte-limit', 100), 400, 11, 'a store at the byte limit');
+    within(await store(h, 'at-byte-limit', 100), 400, 10, 'a store at the byte limit');
     assert.equal(await count(h, 'entries'), ENTRIES);
     // A store that reserves nothing: its value is 5 bytes more than the namespace has left, and
     // an entry leaves after its publication.
     await tighten(5);
-    within(await store(h, 'small-at-byte-limit', 0), 400, 9, 'a small store at the byte limit');
+    within(await store(h, 'small-at-byte-limit', 0), 400, 8, 'a small store at the byte limit');
     assert.equal(await count(h, 'entries'), ENTRIES);
     assert.equal(await count(h, 'uploads'), 0);
   } finally {
@@ -416,20 +422,11 @@ test('a Cron run removes expired entries for two written rows each, and their va
   const h = await harness();
   try {
     await fill(h);
-    // The 16 least recently used entries expired long ago.
-    const expired = await h.db
-      .prepare(
-        `UPDATE entries SET used_at = 0 WHERE scope_id = 'test' AND key > CAST(?1 AS BLOB)
-        RETURNING value_object`,
-      )
-      .bind(`key-${String(ENTRIES - 16).padStart(6, '0')}`)
-      .all<{ value_object: string }>();
-    assert.equal(expired.results.length, 16);
-    for (const { value_object } of expired.results) await h.bucket.put(value_object, 'value');
+    for (const object of await expire(h)) await h.bucket.put(object, 'value');
     // Two rows per entry, the entry and its namespace's count, and two for the run.
     within(await cron(h), 400, 16 * 2 + 2, 'a Cron run that removes 16 entries');
     assert.equal(await count(h, 'entries'), ENTRIES - 16);
-    assert.equal((await h.bucket.list()).objects.length, 0);
+    assert.deepEqual(await objects(h), []);
     assert.equal(await count(h, 'garbage'), 0);
   } finally {
     await h.close();
@@ -457,21 +454,19 @@ test('an entry that leaves with its blob writes its namespace once', async () =>
       .run();
     await recount(h.db);
     const shared = await usage(h);
-    const held = () =>
-      h.db.prepare(`SELECT count(*) AS n FROM blobs WHERE name = 'blob-7'`).first<{ n: number }>();
     const first = await h.db
       .prepare(`DELETE FROM entries WHERE scope_id = 'test' AND key = CAST('key-000007' AS BLOB)`)
       .run();
     // The entry, its value object in `garbage`, and the counters.
     assert.equal(first.meta.rows_written, 3);
     assert.deepEqual(await usage(h), { entries: shared.entries - 1, bytes: shared.bytes - 10 });
-    assert.equal((await held())!.n, 1);
+    assert.equal(await count(h, 'blobs', `name = 'blob-7'`), 1);
     const last = await h.db
       .prepare(`DELETE FROM entries WHERE scope_id = 'test' AND key = CAST('shares' AS BLOB)`)
       .run();
     assert.equal(last.meta.rows_written, 5);
     assert.deepEqual(await usage(h), { entries: shared.entries - 2, bytes: shared.bytes - 120 });
-    assert.equal((await held())!.n, 0);
+    assert.equal(await count(h, 'blobs', `name = 'blob-7'`), 0);
   } finally {
     await h.close();
   }
@@ -482,14 +477,7 @@ test('a Cron run removes expired entries with a blob of their own for four writt
   try {
     await fill(h, ENTRIES, true);
     const before = await usage(h);
-    const expired = await h.db
-      .prepare(
-        `UPDATE entries SET used_at = 0 WHERE scope_id = 'test' AND key > CAST(?1 AS BLOB)
-        RETURNING value_object`,
-      )
-      .bind(`key-${String(ENTRIES - 16).padStart(6, '0')}`)
-      .all<{ value_object: string }>();
-    assert.equal(expired.results.length, 16);
+    await expire(h);
     // Four rows per entry: the entry, its blob, the blob's object in `garbage`, and its
     // namespace's counters once. Two for the run.
     within(await cron(h), 600, 16 * 4 + 2, 'a Cron run that removes 16 entries with blobs');
@@ -532,10 +520,7 @@ test('a fetch reads rows for the entries it returns, and recording their use wri
       entries.map((entry) => `${entry.key}:${entry.seq}`),
     );
     within(use, 64 * 7, 64 * 2, 'recording the use of 64 entries');
-    const fresh = await h.db
-      .prepare(`SELECT count(*) AS n FROM entries WHERE used_at > unixepoch() - 60`)
-      .first<{ n: number }>();
-    assert.equal(fresh!.n, 64);
+    assert.equal(await count(h, 'entries', 'used_at > unixepoch() - 60'), 64);
     // A fetch that finds no value object for its entries drops them.
     const drop = new Observations();
     await dropEntries(

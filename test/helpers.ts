@@ -1,16 +1,44 @@
+import assert from 'node:assert/strict';
 import { readdir, readFile } from 'node:fs/promises';
 import { fileURLToPath, URL } from 'node:url';
 import { Miniflare, convertV4MiniflareOptions } from 'miniflare';
 import { exportJWK, generateKeyPair, SignJWT } from 'jose';
 import { encode, decode } from 'cborg';
-import { parse } from 'jsonc-parser';
 import { build } from 'vite-plus/pack';
+import { readTemplate } from '../scripts/operator.ts';
 import { ISSUER, JWKS_URL } from '../src/auth.ts';
+import { getScope, reserve } from '../src/database.ts';
 
-export const endpoint = 'https://cache.example.com/projects/test';
+export type Harness = Awaited<ReturnType<typeof harness>>;
+// The harness Worker's answer to a request.
+export type Reply = Awaited<ReturnType<Harness['fetch']>>;
+
+// The endpoint of the namespace `scope`.
+export const endpointOf = (scope: string) => `https://cache.example.com/projects/${scope}`;
+export const endpoint = endpointOf('test');
+export const otherEndpoint = endpointOf('other');
 export const bytes = (value: string) => new TextEncoder().encode(value);
 export const decodeResponse = async (response: Pick<Response, 'arrayBuffer'>) =>
   decode(new Uint8Array(await response.arrayBuffer()));
+// A request that must succeed. A failure shows the server's message.
+export async function ok(pending: Promise<Pick<Response, 'status' | 'text'>>): Promise<void> {
+  const response = await pending;
+  assert.equal(response.status, 200, await response.text());
+}
+// The status of a request, with its body read to the end, so the request is over.
+export async function statusOf(
+  pending: Promise<Pick<Response, 'status' | 'arrayBuffer'>>,
+): Promise<number> {
+  const response = await pending;
+  await response.arrayBuffer();
+  return response.status;
+}
+// The bytes a download of the blob `name` returns.
+export async function download(h: Harness, name: string): Promise<Uint8Array> {
+  const response = await h.blob(name);
+  assert.equal(response.status, 200);
+  return new Uint8Array(await response.arrayBuffer());
+}
 
 // The header every request of a version 2 client carries.
 export const protocol = { 'VP-Remote-Cache-Protocol': '2' };
@@ -65,6 +93,62 @@ export async function eventually(check: () => Promise<boolean>, what: string): P
   throw new Error(`Timed out waiting for ${what}`);
 }
 
+// The rows of a query.
+export async function rows<T = Record<string, unknown>>(
+  h: Harness,
+  sql: string,
+  ...values: unknown[]
+): Promise<T[]> {
+  return (
+    await h.db
+      .prepare(sql)
+      .bind(...values)
+      .all<T>()
+  ).results;
+}
+// The first row of a query, or null when it has none.
+export async function one<T = Record<string, unknown>>(
+  h: Harness,
+  sql: string,
+  ...values: unknown[]
+): Promise<T | null> {
+  return h.db
+    .prepare(sql)
+    .bind(...values)
+    .first<T>();
+}
+// How many rows of `table` match `where`.
+export async function count(h: Harness, table: string, where = '1'): Promise<number> {
+  return (await one<{ n: number }>(h, `SELECT count(*) AS n FROM ${table} WHERE ${where}`))!.n;
+}
+// The keys of the bucket's objects.
+export async function objects(h: Harness): Promise<string[]> {
+  return (await h.bucket.list()).objects.map((object) => object.key).sort();
+}
+// Every row that a publication can change, to compare before and after one.
+export const snapshot = async (h: Harness) => ({
+  entries: await rows(h, 'SELECT * FROM entries ORDER BY scope_id, key, seq'),
+  blobs: await rows(h, 'SELECT * FROM blobs ORDER BY scope_id, name'),
+  uploads: await rows(h, 'SELECT * FROM uploads ORDER BY upload_id'),
+  garbage: await rows(h, 'SELECT * FROM garbage ORDER BY object'),
+  counters: await rows(
+    h,
+    'SELECT scope_id, entry_count, charged_bytes FROM scopes ORDER BY scope_id',
+  ),
+});
+
+// What a verified token gives a write: its expiry and its repository.
+export const writer = () => ({ exp: Math.floor(Date.now() / 1000) + 300, repository_id: '123' });
+// Reserve `size` bytes for a write of `scope`, as the Worker does: for a store's value, or for an
+// upload of the blob `name`.
+export async function reserved(
+  h: Harness,
+  size: number,
+  { name, scope = 'test' }: { name?: string; scope?: string } = {},
+) {
+  return reserve(h.db, await getScope(h.db, scope), writer(), size, undefined, name);
+}
+
 // The publication of a store counts what it adds: no trigger counts an inserted row. A test that
 // inserts entries or blobs itself brings every namespace's counters up to date with this.
 export async function recount(db: {
@@ -114,7 +198,7 @@ export default {
 // What a deployment of version 1 left in D1: its schema, and three namespaces at `origin`. `one`
 // takes pull request uploads, `two` has the default policy, and `three` was withdrawn.
 export async function versionOne(
-  h: Pick<Awaited<ReturnType<typeof harness>>, 'db' | 'migrate'>,
+  h: Pick<Harness, 'db' | 'migrate'>,
   origin: string,
 ): Promise<void> {
   await h.migrate((name) => name < '0004');
@@ -131,9 +215,7 @@ export async function versionOne(
       .run();
 }
 // Every namespace's registration and policy, in the columns that versions 1 and 2 share.
-export async function policies(
-  h: Pick<Awaited<ReturnType<typeof harness>>, 'db'>,
-): Promise<Record<string, unknown>[]> {
+export async function policies(h: Pick<Harness, 'db'>): Promise<Record<string, unknown>[]> {
   const { results } = await h.db
     .prepare(`SELECT scope_id, endpoint, repository, repository_id, repository_owner_id, enabled,
       writes_enabled, pull_requests, policy_version, retention_seconds, byte_limit, entry_limit,
@@ -144,7 +226,7 @@ export async function policies(
 
 // `fetch` for a script that checks its deployment: each request reaches the harness Worker.
 export const reaching =
-  (h: Pick<Awaited<ReturnType<typeof harness>>, 'mf'>): typeof fetch =>
+  (h: Pick<Harness, 'mf'>): typeof fetch =>
   async (input, init) => {
     const request = new Request(input, init);
     const response = await h.mf.dispatchFetch(request.url, {
@@ -198,10 +280,7 @@ export async function harness(
   const worker = bundles[0]?.chunks.find((chunk) => chunk.type === 'chunk' && chunk.isEntry);
   if (worker?.type !== 'chunk') throw new Error('The Worker bundle has no entry chunk');
   let jwksRequests = 0;
-  const template = parse(await readFile(new URL('../wrangler.jsonc', import.meta.url), 'utf8')) as {
-    compatibility_date: string;
-    compatibility_flags: string[];
-  };
+  const template = await readTemplate();
   const mf = new Miniflare(
     convertV4MiniflareOptions({
       // Tests must not discover or restart other local dev sessions.
@@ -310,7 +389,7 @@ export async function harness(
         await db
           .prepare(`INSERT INTO scopes (scope_id, endpoint, repository, repository_id, repository_owner_id)
     VALUES (?, ?, 'owner/repo', '123', '456')`)
-          .bind(name, `https://cache.example.com/projects/${name}`)
+          .bind(name, endpointOf(name))
           .run();
     }
     async function token(claims: Record<string, unknown> = {}, kid = 'test-key') {
@@ -345,19 +424,16 @@ export async function harness(
         unsized?: boolean;
       } = {},
     ) {
-      return mf.dispatchFetch(
-        `https://cache.example.com/projects/${options.scope ?? 'test'}/blob/${name}`,
-        {
-          method: 'PUT',
-          headers: {
-            Authorization: `Bearer ${options.token ?? (await token())}`,
-            ...(options.headers ?? { 'Content-Type': 'application/octet-stream', ...protocol }),
-          },
-          ...(options.unsized
-            ? { body: new Blob([blob]).stream(), duplex: 'half' as const }
-            : { body: blob }),
+      return mf.dispatchFetch(`${endpointOf(options.scope ?? 'test')}/blob/${name}`, {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${options.token ?? (await token())}`,
+          ...(options.headers ?? { 'Content-Type': 'application/octet-stream', ...protocol }),
         },
-      );
+        ...(options.unsized
+          ? { body: new Blob([blob]).stream(), duplex: 'half' as const }
+          : { body: blob }),
+      });
     }
     // A store's body is its value, and its headers state its key and the name of its blob.
     // - With `blob`, the helper first uploads those bytes under the name the client would give
@@ -395,22 +471,19 @@ export async function harness(
         if (uploaded.status !== 200) return uploaded;
         await uploaded.arrayBuffer();
       }
-      return mf.dispatchFetch(
-        `https://cache.example.com/projects/${options.scope ?? 'test'}/store`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: authorization,
-            'VP-Remote-Cache-Key': Buffer.from(key).toString('base64url'),
-            ...(name === null ? {} : { 'VP-Remote-Cache-Blob': name }),
-            ...(options.headers ?? { 'Content-Type': 'application/octet-stream', ...protocol }),
-            ...options.extra,
-          },
-          ...(options.unsized
-            ? { body: new Blob([value]).stream(), duplex: 'half' as const }
-            : { body: value }),
+      return mf.dispatchFetch(`${endpointOf(options.scope ?? 'test')}/store`, {
+        method: 'POST',
+        headers: {
+          Authorization: authorization,
+          'VP-Remote-Cache-Key': Buffer.from(key).toString('base64url'),
+          ...(name === null ? {} : { 'VP-Remote-Cache-Blob': name }),
+          ...(options.headers ?? { 'Content-Type': 'application/octet-stream', ...protocol }),
+          ...options.extra,
         },
-      );
+        ...(options.unsized
+          ? { body: new Blob([value]).stream(), duplex: 'half' as const }
+          : { body: value }),
+      });
     }
     // A fetch names one key or several, the ones it wants most first.
     function fetch(
@@ -418,7 +491,7 @@ export async function harness(
       scope = 'test',
       options: { fields?: Record<string, unknown>; headers?: Record<string, string> } = {},
     ) {
-      return mf.dispatchFetch(`https://cache.example.com/projects/${scope}/fetch`, {
+      return mf.dispatchFetch(`${endpointOf(scope)}/fetch`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/cbor', ...(options.headers ?? protocol) },
         body: encode({ keys: Array.isArray(keys) ? keys : [keys], ...options.fields }),
@@ -426,7 +499,7 @@ export async function harness(
     }
     // Download the blob that `name` names.
     function blob(name: string, scope = 'test', headers: Record<string, string> = protocol) {
-      return mf.dispatchFetch(`https://cache.example.com/projects/${scope}/blob/${name}`, {
+      return mf.dispatchFetch(`${endpointOf(scope)}/blob/${name}`, {
         headers,
       });
     }

@@ -41,9 +41,8 @@ export async function removeDeployment(
             await query(
               io,
               config,
-              `SELECT value_object AS object FROM uploads UNION SELECT blob_object FROM uploads
-              UNION SELECT value_object FROM entries UNION SELECT object FROM blobs
-              UNION SELECT object FROM garbage`,
+              `SELECT object FROM uploads UNION SELECT value_object FROM entries
+              UNION SELECT object FROM blobs UNION SELECT object FROM garbage`,
             )
           ).map((row) => String(row['object'])),
         );

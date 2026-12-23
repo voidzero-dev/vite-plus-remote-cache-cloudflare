@@ -2,7 +2,7 @@ import { authorize, githubKeys, type WriteIdentity } from './auth.ts';
 import { cleanup, dropBlob, getScope, selectBlob } from './database.ts';
 import { errorResponse, HttpError, unavailable } from './errors.ts';
 import { fetchEntries } from './fetch.ts';
-import { limitsFrom, PROTOCOL_HEADER, PROTOCOL_VERSION } from './limits.ts';
+import { BLOB_NAME, limitsFrom, PROTOCOL_HEADER, PROTOCOL_VERSION } from './limits.ts';
 import { readGate } from './reads.ts';
 import { store, storeRequest, upload, uploadRequest } from './store.ts';
 import { Deadline } from './streams.ts';
@@ -12,6 +12,9 @@ import { Observations } from './observations.ts';
 const keys = githubKeys();
 const admission = new Admission();
 const reads = readGate(keys);
+const ROUTE = new RegExp(
+  `^/projects/([a-z0-9][a-z0-9-]{0,62})/(fetch|store|blob/(${BLOB_NAME.source.slice(1, -1)}))$`,
+);
 
 // The protocol version a client states. A request without the header comes from a version 1
 // client, which this server no longer serves: it answers such a request with a message to upgrade.
@@ -45,10 +48,7 @@ async function handle(request: Request, env: Env, ctx: ExecutionContext): Promis
   try {
     const limits = limitsFrom(env.LIMITS);
     const url = new URL(request.url);
-    const route =
-      /^\/projects\/([a-z0-9][a-z0-9-]{0,62})\/(fetch|store|blob\/([A-Za-z0-9][A-Za-z0-9._-]{0,127}))$/.exec(
-        url.pathname,
-      );
+    const route = ROUTE.exec(url.pathname);
     const namespaces: unknown = JSON.parse(env.NAMESPACES);
     if (
       !Array.isArray(namespaces) ||

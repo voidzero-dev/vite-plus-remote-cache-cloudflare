@@ -1,7 +1,8 @@
 import { Buffer } from 'node:buffer';
-import { cborResponse } from './cbor.ts';
+import { emptyMap } from './cbor.ts';
 import {
   abandon,
+  overLimit,
   publish,
   reserve,
   unreserved,
@@ -9,17 +10,13 @@ import {
   type Upload,
   type WaitingUpload,
 } from './database.ts';
-import { badRequest, HttpError, tooLarge, unavailable } from './errors.ts';
-import { BLOB_NAME, type Limits } from './limits.ts';
+import { badRequest, HttpError, Refused, tooLarge, unavailable } from './errors.ts';
+import { BLOB_HEADER, BLOB_NAME, KEY_HEADER, type Limits } from './limits.ts';
 import { mediaType } from './media.ts';
 import { contentLength } from './streams.ts';
 import type { Deadline } from './streams.ts';
 import type { WriteIdentity } from './auth.ts';
 import type { Observations } from './observations.ts';
-
-// A store states its key and its blob's name in these headers, and its body is its value.
-export const KEY_HEADER = 'VP-Remote-Cache-Key';
-export const BLOB_HEADER = 'VP-Remote-Cache-Blob';
 
 // What a store's headers state.
 export interface StoreRequest {
@@ -94,7 +91,8 @@ async function write(
 
 // End the lease of a write that failed after it asked D1 for its reservation. The request can end
 // while D1 answers, and the row is there all the same: the wait for it runs after the response. A
-// reservation that failed left no row.
+// reservation that failed left no row, or one that D1 wrote before its answer was lost: Cron removes
+// that one once its lease has ended.
 function abandoned(
   env: Env,
   ctx: Pick<ExecutionContext, 'waitUntil'>,
@@ -116,8 +114,7 @@ function abandoned(
 // length under `name`, and writes the bytes to an object of its own. They then wait: the next
 // store that names the blob publishes them with its entry. Bytes that no store names within the
 // lease leave with the upload's row, as a failed store's objects do.
-// - The reservation is the one row an upload writes. Nothing marks the row once R2 holds the
-//   bytes: a store that names the blob asks R2 for the object.
+// - The reservation is the one row an upload writes: see `waiting` in `database.ts`.
 // - Nothing reads or lists a waiting blob: a download of `name` answers with the bytes the name
 //   held before, or `404`.
 // - A second upload for a name waits beside the first. A store takes the newest whose bytes R2
@@ -136,9 +133,8 @@ export async function upload(
   const reserved = reserve(env.INDEX, scope, identity, length, stats, name);
   try {
     const target = await deadline.run(reserved);
-    await write(env, target.blob_object, request, length, deadline, stats, []);
-    // An empty map: a later version can add a field, which this version's clients ignore.
-    return cborResponse({});
+    await write(env, target.object, request, length, deadline, stats, []);
+    return emptyMap();
   } catch (error) {
     abandoned(env, ctx, reserved, 'upload');
     throw error;
@@ -205,8 +201,7 @@ export async function store(
   // No entry that leaves makes room for an entry longer than a byte limit: its value, and the
   // blob it names, which stays while the entry does. `publish` refuses such an entry too, after
   // the store has written its value.
-  const bytes = length + (waiting?.size ?? scope.blob_held ?? 0);
-  if (bytes > scope.byte_limit || bytes > scope.deployment_byte_limit) tooLarge();
+  if (overLimit(length + (waiting?.size ?? scope.blob_held ?? 0), scope)) tooLarge();
   let target: Upload | undefined;
   let reserved: Promise<Upload> | undefined;
   // False once a store that reserved nothing has asked D1 to publish and doesn't know the
@@ -223,7 +218,7 @@ export async function store(
       reserved = reserve(env.INDEX, scope, identity, length, stats, null, blob === null);
       target = await deadline.run(reserved);
     }
-    await write(env, target.value_object, request, length, deadline, stats, writes);
+    await write(env, target.object, request, length, deadline, stats, writes);
     deadline.check();
     unpublished = false;
     try {
@@ -236,20 +231,16 @@ export async function store(
         ),
       );
     } catch (error) {
-      // An entry over a byte limit, a missing blob and a guard that failed are answers from D1:
-      // nothing was published.
-      unpublished =
-        error instanceof HttpError &&
-        ['size_limit', 'blob_missing', 'publication_guard'].includes(error.code);
+      unpublished = error instanceof Refused;
       throw error;
     }
-    // An empty map: a later version can add a field, which this version's clients ignore.
-    return cborResponse({});
+    return emptyMap();
   } catch (error) {
     // Publication is never deferred. Only cleanup can continue after the response. A store that
     // failed before it reserved left nothing behind.
-    const failed = target;
-    if (failed?.unreserved) {
+    if (reserved) abandoned(env, ctx, reserved, 'store');
+    else if (target && unpublished) {
+      const { object } = target;
       // No row names the value of a store that reserved nothing, so no Cron run finds it. The
       // store deletes it here when it knows that no entry holds it.
       // - The delete goes out once the write has settled, whether R2 took it or failed it. R2
@@ -257,15 +248,14 @@ export async function store(
       //   nothing, and the `put` then leaves its object. The wait runs after the response.
       // - A delete that fails, or a Worker that stops first, leaves the object to the bucket's
       //   lifecycle rule. A write that never settles does the same: the delete is never sent.
-      if (unpublished)
-        ctx.waitUntil(
-          Promise.allSettled(writes)
-            .then(() => env.ARTIFACTS.delete(failed.value_object))
-            .catch(() => {
-              console.warn(JSON.stringify({ operation: 'store', error: 'delete_failed' }));
-            }),
-        );
-    } else if (reserved) abandoned(env, ctx, reserved, 'store');
+      ctx.waitUntil(
+        Promise.allSettled(writes)
+          .then(() => env.ARTIFACTS.delete(object))
+          .catch(() => {
+            console.warn(JSON.stringify({ operation: 'store', error: 'delete_failed' }));
+          }),
+      );
+    }
     throw error;
   }
 }

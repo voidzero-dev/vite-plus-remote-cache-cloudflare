@@ -14,7 +14,8 @@ ALTER TABLE scopes DROP COLUMN association_count;
 ALTER TABLE scopes DROP COLUMN branch;
 ALTER TABLE deployment DROP COLUMN association_limit;
 ALTER TABLE deployment DROP COLUMN association_count;
--- The deployment's usage is the sum of its namespaces' usage, read when a store needs room.
+-- The deployment's usage is the sum of its namespaces' usage. Each publication reads it, and each
+-- reservation that must fit.
 ALTER TABLE deployment DROP COLUMN charged_bytes;
 ALTER TABLE deployment DROP COLUMN entry_count;
 -- Each namespace has a lifecycle rule of its own, and the operator computes the age of the bucket's
@@ -46,8 +47,9 @@ END;
 --   the table. Of a blob's uploads whose bytes R2 holds, the store that names it takes the one that
 --   reserved last.
 -- - A store's publication adds the entry and deletes the row in one transaction.
--- - The row of an upload of a blob holds the blob's name and length, `blob` and `blob_size`. Once
---   R2 holds the upload's object, the bytes wait for a store to name them, until `lease_until`.
+-- - `object` is the one R2 object the write puts: a store's value, or an upload's blob.
+-- - The row of an upload of a blob holds the blob's name, `blob`, and its length is the bytes it
+--   reserves. Once R2 holds the object, the bytes wait for a store to name them, until `lease_until`.
 --   No statement marks that moment: the store asks R2 for the object. Its publication gives the
 --   name the upload's object and deletes the row, in its transaction. A blob that no store names
 --   leaves with its row, like the objects of a failed store.
@@ -56,13 +58,10 @@ CREATE TABLE uploads (
   scope_id TEXT NOT NULL REFERENCES scopes(scope_id),
   seq INTEGER NOT NULL,
   policy_version INTEGER NOT NULL,
-  token_exp INTEGER NOT NULL,
   lease_until INTEGER NOT NULL,
-  value_object TEXT NOT NULL,
-  blob_object TEXT NOT NULL,
+  object TEXT NOT NULL,
   charged_bytes INTEGER NOT NULL CHECK (charged_bytes >= 0),
-  blob TEXT,
-  blob_size INTEGER CHECK (blob_size >= 0)
+  blob TEXT
 ) WITHOUT ROWID;
 -- A blob under the name its store gave it. `object` is the R2 object that holds its bytes: a store
 -- with bytes for a name that exists writes a new object and moves the name to it. `stored_at` is
@@ -119,8 +118,8 @@ INSERT INTO cleanup (id) VALUES (1);
 --   that leaves with it, in one written row.
 -- - A statement that deletes a blob's row itself uncharges the blob. The Worker has one, for a
 --   blob whose object R2 deleted.
--- - An upload in flight is charged to no counter. A store adds what the uploads reserve to these
---   counters when it checks a limit.
+-- - An upload in flight is charged to no counter. A reservation adds what the rows of `uploads` hold
+--   to these counters when it checks a limit, and a publication leaves them out.
 -- New bytes for a name: the publication charged the difference in size, and the old object goes
 -- after the grace period.
 CREATE TRIGGER replace_blob AFTER UPDATE OF object ON blobs WHEN NEW.object != OLD.object BEGIN

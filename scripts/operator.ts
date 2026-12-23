@@ -6,7 +6,14 @@ import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parse, type ParseError } from 'jsonc-parser';
 import { readJson, readStart } from './http.ts';
-import { GRACE_SECONDS, limitsFrom, OBJECT_AGE_SECONDS, objectAge } from '../src/limits.ts';
+import {
+  GRACE_SECONDS,
+  KEPT,
+  limitsFrom,
+  OBJECT_AGE_SECONDS,
+  OBJECT_PREFIX,
+  objectAge,
+} from '../src/limits.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const configPath = join(root, 'wrangler.operator.json');
@@ -14,7 +21,7 @@ const require = createRequire(import.meta.url);
 // `--mode operator` makes cloudflare.config.ts read wrangler.operator.json. `--force` keeps the
 // `wrangler deploy` behavior: without it a non-interactive `cf deploy` stops when the Worker was
 // last changed in the dashboard or through the API.
-export const deployCommand = ['deploy', '--mode', 'operator', '--force'];
+const deployCommand = ['deploy', '--mode', 'operator', '--force'];
 // `cf` addresses D1 by database ID and applies migrations to the remote database by default.
 const migrateCommand = (config: Config) => {
   const database = config.d1_databases[0]!;
@@ -234,7 +241,7 @@ async function exists(io: OperatorIO, path: string): Promise<boolean> {
 }
 
 // The bucket's rules, from each namespace's retention in seconds. This version's objects live
-// under `v2_/<namespace>/`, and `v2_` is no namespace's name.
+// under `OBJECT_PREFIX` and the namespace's name.
 // - The first rule covers the whole bucket and aborts multipart uploads left unfinished a day ago.
 //   A store starts none: the rule is for those of a Worker of an earlier version.
 // - A namespace's first rule deletes its objects at `objectAge`: 90 days after their creation, or
@@ -265,7 +272,7 @@ export function lifecycleRules(retentions: Record<string, number>) {
       ...namespaces.map((namespace) => ({
         id: `remote-cache-object-age-${namespace}`,
         enabled: true,
-        conditions: { prefix: `v2_/${namespace}/` },
+        conditions: { prefix: `${OBJECT_PREFIX}${namespace}/` },
         deleteObjectsTransition: {
           condition: { type: 'Age', maxAge: objectAge(retentions[namespace]!) },
         },
@@ -303,14 +310,8 @@ export function teardownRules() {
   };
 }
 
-// Install the rules for the namespaces' retentions. `atLeast` names a retention that a namespace
-// is about to get: its rule, and the age limit of the whole bucket, are written for the longer of
-// the two.
-export async function updateLifecycle(
-  io: OperatorIO,
-  config: Config,
-  atLeast?: { namespace: string; retention: number },
-): Promise<void> {
+// The retention of each namespace in seconds.
+async function readRetentions(io: OperatorIO, config: Config): Promise<Record<string, number>> {
   const scopes = await query(
     io,
     config,
@@ -323,9 +324,32 @@ export async function updateLifecycle(
       throw new Error('Invalid retention');
     retentions[text(row['scope_id'])] = retention;
   }
+  return retentions;
+}
+
+// Install the rules for the namespaces' retentions. `atLeast` names a retention that a namespace
+// is about to get: its rule, and the age limit of the whole bucket, are written for the longer of
+// the two.
+async function updateLifecycle(
+  io: OperatorIO,
+  config: Config,
+  atLeast?: { namespace: string; retention: number },
+): Promise<void> {
+  const retentions = await readRetentions(io, config);
   if (atLeast && atLeast.namespace in retentions)
     retentions[atLeast.namespace] = Math.max(retentions[atLeast.namespace]!, atLeast.retention);
   await io.lifecycle(config.r2_buckets[0]!.bucket_name, lifecycleRules(retentions));
+}
+
+// Deploy the Worker with every namespace that the database has. Each one gets its lifecycle rule
+// before the Worker takes a store for it. The file's own list can be empty: a setup that stopped
+// after it wrote the file left it without namespaces.
+export async function deployWorker(io: OperatorIO, config: Config): Promise<void> {
+  const retentions = await readRetentions(io, config);
+  config.vars['NAMESPACES'] = JSON.stringify(Object.keys(retentions));
+  await io.writeConfig(config);
+  await io.lifecycle(config.r2_buckets[0]!.bucket_name, lifecycleRules(retentions));
+  await io.cf(deployCommand);
 }
 
 async function findDatabase(
@@ -401,21 +425,26 @@ function requireOptions(command: string, given: string[]): void {
   );
 }
 
-export async function runOperator(
-  argv: string[],
-  io: OperatorIO,
+// What a script that runs `setup` can state, and the command line can't.
+export interface SetupOptions {
   // Deploy to Cloudflare supplies these bindings; never rediscover them by Worker name.
   resources?: {
     database: Config['d1_databases'][number];
     bucket: Config['r2_buckets'][number];
-  },
+  };
   // The repository of every namespace that the caller sets up, as GitHub answered. Each setup then
   // checks them all against the database before it changes anything, and asks GitHub nothing.
-  repositories: ReadonlyMap<string, Repository> = new Map(),
-  // The switches of a namespace that setup creates. A caller that passes `off` turns it on itself.
-  // The command has no option for this: a repeated setup names the options that an existing
-  // namespace ignores, and would name this one each time.
-  newNamespaces: 'on' | 'off' = 'on',
+  repositories?: ReadonlyMap<string, Repository>;
+  // The switches of a namespace that setup creates, `on` by default. A caller that passes `off`
+  // turns it on itself. The command has no option for this: a repeated setup names the options
+  // that an existing namespace ignores, and would name this one each time.
+  newNamespaces?: 'on' | 'off';
+}
+
+export async function runOperator(
+  argv: string[],
+  io: OperatorIO,
+  { resources, repositories = new Map(), newNamespaces = 'on' }: SetupOptions = {},
 ): Promise<void> {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -558,8 +587,12 @@ export async function runOperator(
       `UPDATE deployment SET byte_limit = coalesce(?, byte_limit), entry_limit = coalesce(?, entry_limit)`,
       [optionalPositive(values['byte-limit']), optionalPositive(values['entry-limit'])],
     );
-    const scopes = await query(io, config, `SELECT scope_id, endpoint, ${columns} FROM scopes`);
-    const registered = scopes.find((row) => row['scope_id'] === namespace);
+    const [registered] = await query(
+      io,
+      config,
+      `SELECT endpoint, ${columns} FROM scopes WHERE scope_id = ?`,
+      [namespace],
+    );
     const ignored = policy.filter(
       ([option, column, value]) => values[option] !== undefined && registered?.[column] !== value,
     );
@@ -567,10 +600,7 @@ export async function runOperator(
       io.print(
         `Namespace ${namespace} exists and keeps its policy. Change it with \`pnpm operator policy\`: ${ignored.map(([option]) => `--${option}`).join(', ')}.`,
       );
-    config.vars['NAMESPACES'] = JSON.stringify(scopes.map((row) => text(row['scope_id'])));
-    await io.writeConfig(config);
-    await updateLifecycle(io, config);
-    await io.cf(deployCommand);
+    await deployWorker(io, config);
     io.print(text(registered?.['endpoint']));
     return;
   }
@@ -597,12 +627,7 @@ export async function runOperator(
           `Added the limit on reads without a token: ${limit} keys a minute for each address and namespace. Setup with --anonymous-reads changes it.`,
         );
     }
-    // A setup that stopped after it wrote the file left it without namespaces.
-    const scopes = await query(io, config, 'SELECT scope_id FROM scopes');
-    config.vars['NAMESPACES'] = JSON.stringify(scopes.map((row) => text(row['scope_id'])));
-    await io.writeConfig(config);
-    await updateLifecycle(io, config);
-    await io.cf(deployCommand);
+    await deployWorker(io, config);
     return;
   }
   // `deployment` and `teardown` also work on the schema of every earlier version, and a `policy`
@@ -634,9 +659,9 @@ export async function runOperator(
       (SELECT coalesce(sum(charged_bytes), 0) FROM uploads) AS reserved_bytes,
       coalesce(sum(entry_count), 0) AS entry_count,
       coalesce(max(0, unixepoch() - (SELECT min(due) FROM (
-        SELECT min(used_at + retention_seconds + retention_seconds / 2,
+        SELECT min(used_at + kept,
           CASE WHEN used_at <= purged_at THEN purged_at ELSE 9e15 END) + ?1 AS due
-        FROM (SELECT retention_seconds, purged_at, (SELECT min(used_at) FROM entries e
+        FROM (SELECT ${KEPT} AS kept, purged_at, (SELECT min(used_at) FROM entries e
           WHERE e.scope_id = s.scope_id) AS used_at FROM scopes s)
         UNION ALL SELECT min(lease_until) + ?1 FROM uploads
         UNION ALL SELECT min(delete_after) FROM garbage
@@ -735,12 +760,7 @@ export async function runOperator(
       );
     }
     // Retry deployment even if an earlier attempt committed the binding first.
-    const all = await query(io, config, 'SELECT scope_id FROM scopes');
-    config.vars['NAMESPACES'] = JSON.stringify(all.map((row) => text(row['scope_id'])));
-    await io.writeConfig(config);
-    // A new namespace gets its rule before it takes a store.
-    await updateLifecycle(io, config);
-    await io.cf(deployCommand);
+    await deployWorker(io, config);
     const scopes = await query(io, config, 'SELECT endpoint FROM scopes WHERE scope_id = ?', [
       namespace,
     ]);

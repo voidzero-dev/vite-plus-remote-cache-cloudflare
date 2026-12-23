@@ -6,11 +6,15 @@ export const LEASE_SECONDS = 15 * 60;
 export const GRACE_SECONDS = 10 * 60;
 // How long an entry exists after its recorded use: its namespace's retention, and half of it
 // again. A fetch leaves a use unrecorded while the recorded one is less than half a retention old,
-// so the half keeps every entry for a whole retention after its last use. The SQL in
-// `database.ts` computes the same number.
-export function keptSeconds(retentionSeconds: number): number {
+// so the half keeps every entry for a whole retention after its last use.
+function keptSeconds(retentionSeconds: number): number {
   return retentionSeconds + Math.floor(retentionSeconds / 2);
 }
+// The same in SQL, for a row `s` of `scopes`.
+export const KEPT = `(s.retention_seconds + s.retention_seconds / 2)`;
+// Objects of this version live under a prefix that no namespace's name can equal, apart from the
+// objects of earlier versions, which the bucket's lifecycle rules delete by namespace prefix.
+export const OBJECT_PREFIX = 'v2_/';
 // R2 deletes an object this long after its creation, whatever names it: the bucket's lifecycle
 // rule for the object's namespace. The rule is the backstop for an object that no row names, which
 // Cron never finds. A namespace whose entries exist for longer keeps its objects two days past
@@ -26,6 +30,9 @@ export function objectAge(retentionSeconds: number): number {
 // The version of the HTTP API in docs/README.md, stated in `VP-Remote-Cache-Protocol`.
 export const PROTOCOL_VERSION = 2;
 export const PROTOCOL_HEADER = 'VP-Remote-Cache-Protocol';
+// A store states its key and its blob's name in these headers, and its body is its value.
+export const KEY_HEADER = 'VP-Remote-Cache-Key';
+export const BLOB_HEADER = 'VP-Remote-Cache-Blob';
 // A fetch reads at most this many keys, the first ones it names. Each is a bound parameter of one
 // D1 statement, which takes 100.
 export const FETCH_KEYS = 64;
