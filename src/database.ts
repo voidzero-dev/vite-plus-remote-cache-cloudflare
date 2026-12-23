@@ -93,11 +93,12 @@ const OBJECT_PREFIX = 'v2_/';
 // name its blob. Each entry it drops costs 3 rows written, and 5 with its blob.
 const EVICTION_SCAN = [16, 64, 256, 1024, 4096];
 // How many rounds drop entries for a write: before it reserves, and after it published. A round is
-// one statement and drops 4,096 entries at most.
+// one statement that drops 4,096 entries at most. For a reservation that lacks room in its
+// namespace and in the deployment it is two, one for each.
 // - Ten rounds for a reservation look at 25,936 entries for its bytes, more than the 20,000 that a
 //   namespace or the deployment holds by default. A write that still doesn't fit gets
 //   `503 (capacity)`, and the next one goes on from there.
-// - Each round drops from one namespace: the write's own, or in a full deployment the one that
+// - Each round drops from the write's own namespace, and in a full deployment from the one that
 //   holds the most. After the deployment's byte limit was lowered far below what many namespaces
 //   hold, a round can empty one of them and free too little, and a write gets `503 (capacity)`
 //   after far fewer than 25,936 drops.
@@ -400,7 +401,8 @@ const HELD = `(${shareable('?2')}
 // `?1` reserve and that all of them do, and the highest `seq`.
 const RESERVED = `(SELECT coalesce(sum(CASE WHEN scope_id = ?1 THEN charged_bytes END), 0) AS own,
     coalesce(sum(charged_bytes), 0) AS every, coalesce(max(seq), 0) AS last FROM uploads)`;
-// The statement that reads the `Usage` of namespace `?1`. `?2` and `?3` are those of `HELD`.
+// The statement that reads the `Usage` of namespace `?1`. `?2` and `?3` are those of `HELD`, and `?4`
+// is the expiry of the token that a reservation runs under.
 // - For a reservation it counts what the rows of `uploads` reserve with what the namespace and the
 //   deployment hold: a reservation must fit beside every other one.
 // - After a publication it leaves the reservations out, and reads none of their rows. Entries and
@@ -409,7 +411,8 @@ const RESERVED = `(SELECT coalesce(sum(CASE WHEN scope_id = ?1 THEN charged_byte
 //   store drop the least recently used entries until none is left, and the namespace would still
 //   be over its limit: no entry that leaves frees a reserved byte.
 const usageOf = (reserving: boolean) => `SELECT s.policy_version,
-    (s.enabled AND s.writes_enabled AND d.enabled AND d.writes_enabled) AS writes,
+    (s.enabled AND s.writes_enabled AND d.enabled AND d.writes_enabled
+      ${reserving ? 'AND ?4 > unixepoch()' : ''}) AS writes,
     s.entry_count, s.entry_limit, s.charged_bytes + u.own AS charged_bytes, s.byte_limit,
     t.entries AS deployment_entries, d.entry_limit AS deployment_entry_limit,
     t.bytes + u.every AS deployment_bytes, d.byte_limit AS deployment_byte_limit,
@@ -506,37 +509,78 @@ function evict(
 // How many entries round `round` looks at when a write needs bytes.
 const scanOf = (round: number) => EVICTION_SCAN[Math.min(round, EVICTION_SCAN.length - 1)]!;
 
-// Round `round` of the eviction for a reservation: it frees the bytes that `bytes` more lack beside
-// what the namespace holds, or the deployment, and beside every reservation.
-// - It drops nothing when the reservations and these bytes pass either limit by themselves. The
-//   write fails then whatever leaves.
-// - A reservation adds no entry, so it drops none for an entry limit.
+// True while namespace `s` and deployment `d` take a write that read the policy `version` and whose
+// token expires at `exp`.
+const admitted = (version: string, exp: string) =>
+  `s.policy_version = ${version} AND ${exp} > unixepoch()
+        AND s.enabled = 1 AND s.writes_enabled = 1 AND d.enabled = 1 AND d.writes_enabled = 1`;
+
+// Round `round` of the eviction for a reservation, by the `usage` that its last try read: the
+// statements that free the bytes which `bytes` more lack beside what the namespace holds, or the
+// deployment, and beside every reservation. They run in the batch of the next try.
+// - The namespace gives up its own entries first, and they count for the deployment too. When the
+//   deployment lacks more than the namespace does, a second statement takes the rest from the
+//   namespace that holds the most.
+// - Each statement computes what is missing when it runs. The second one drops nothing while the
+//   namespace lacks room: the entries of another one wouldn't admit the write.
+// - Other writes can take the namespace's room after the usage was read. Past the first round, the
+//   first statement therefore runs also when the usage left room, so that no write can take the
+//   room of the namespace and of the deployment in turns until the rounds are over. It reads no
+//   entry when the namespace still has room. The first round goes without it: it reads 9
+//   rows all the same, and one more per row of `uploads`.
+// - They drop nothing when the reservations and these bytes pass either limit by themselves, or
+//   when the policy or the token no longer admits the write. The write fails then whatever leaves.
+// - A reservation adds no entry, so they drop none for an entry limit.
 function makeRoom(
   db: D1Database,
-  scope: string,
+  scope: Scope,
+  writer: { exp: number },
   bytes: number,
-  deployment: boolean,
+  usage: Usage,
   round: number,
-): D1PreparedStatement {
-  const over = deployment
-    ? `(SELECT sum(charged_bytes) FROM scopes) + u.every - d.byte_limit`
-    : `s.charged_bytes + u.own - s.byte_limit`;
-  return evict(
-    db,
-    scope,
-    deployment ? fullest('charged_bytes') : '?1',
-    `freed < (SELECT ${over} + ?5 FROM scopes s, deployment d, ${RESERVED} u
-        WHERE s.scope_id = ?1 AND u.own + ?5 <= s.byte_limit AND u.every + ?5 <= d.byte_limit)`,
-    scanOf(round),
-    null,
-    bytes,
-  );
+): D1PreparedStatement[] {
+  // What namespace `s` lacks for the bytes, and what the deployment `d` lacks. 0 or less with room.
+  const lacks = `s.charged_bytes + u.own + ?5 - s.byte_limit`;
+  const deploymentLacks = `(SELECT sum(charged_bytes) FROM scopes) + u.every + ?5 - d.byte_limit`;
+  const statement = (from: string, missing: string, unless = '0') =>
+    evict(
+      db,
+      scope.scope_id,
+      from,
+      `freed < (SELECT ${missing} FROM scopes s, deployment d, ${RESERVED} u
+        WHERE s.scope_id = ?1 AND ${admitted('?6', '?7')}
+          AND u.own + ?5 <= s.byte_limit AND u.every + ?5 <= d.byte_limit AND NOT ${unless})`,
+      scanOf(round),
+      null,
+      bytes,
+      scope.policy_version,
+      writer.exp,
+    );
+  const own = usage.charged_bytes + bytes - usage.byte_limit;
+  const deployment = usage.deployment_bytes + bytes - usage.deployment_byte_limit;
+  const full = `(SELECT s.scope_id FROM scopes s, ${RESERVED} u WHERE s.scope_id = ?1 AND ${lacks} > 0)`;
+  return [
+    ...(own > 0 ? [statement('?1', lacks)] : round > 0 ? [statement(full, lacks)] : []),
+    ...(deployment > Math.max(own, 0)
+      ? [statement(fullest('charged_bytes'), deploymentLacks, `(${lacks} > 0)`)]
+      : []),
+  ];
 }
 
 // Round `round` of the eviction after a publication, by the `usage` read after it: the namespace
 // drops its least recently used entries until what it has published fits its limits. When it fits
 // them and the deployment doesn't fit its own, the namespace that holds the most drops entries.
 // `keep` is the entry that was published. Null when everything fits.
+// - A round for the deployment drops nothing once the store's own namespace is over a limit and has
+//   another entry to give up. Stores that published since the usage was read put it there, or an
+//   operator lowered a limit. The namespace's own entries go first then, and they count for the
+//   deployment too: `publish` reads the usage again and runs the round for them. Without this
+//   condition the round would make room for all of those stores from another namespace: at the
+//   deployment's byte limit, 8 stores at once into a namespace with room for one could take 8
+//   entries there, where one is due.
+// - The condition is about the store's own namespace. Stores of several namespaces that publish at
+//   once can still take more from the fullest one together than one after another: a store whose
+//   namespace has room also drops what the namespaces of the others are about to give up.
 function fit(
   db: D1Database,
   scope: string,
@@ -556,7 +600,9 @@ function fit(
   }
   const over = (held: string, limit: string) =>
     deployment
-      ? `(SELECT sum(${held}) FROM scopes) - (SELECT ${limit} FROM deployment)`
+      ? `(SELECT CASE WHEN NOT max(scope_id = ?1 AND entry_count > 1
+          AND (charged_bytes > byte_limit OR entry_count > entry_limit)) THEN sum(${held}) END
+          FROM scopes) - (SELECT ${limit} FROM deployment)`
       : `(SELECT ${held} - ${limit} FROM scopes WHERE scope_id = ?1)`;
   const drops: string[] = [];
   if (bytes > 0) drops.push(`freed < ${over('charged_bytes', 'byte_limit')}`);
@@ -603,8 +649,9 @@ export function unreserved(scope: Scope, writer: { exp: number }): Upload {
 // fail here when it alone is larger than a limit, or when uploads in flight hold the room it
 // needs: dropping entries wouldn't help then, so none is dropped.
 // - The first try drops nothing. Each later one drops entries and inserts the row in one batch,
-//   which is a transaction, so no other write takes the room that this one made. Writes that
-//   arrive together then drop what they would drop one after another.
+//   which is a transaction. When the round frees enough, no other write takes that room, and
+//   writes that arrive together drop what they would drop one after another. A round that frees too
+//   little keeps its drops without a row, and another write can take what it freed.
 // - No counter holds a reservation. The statement sums the rows of `uploads`, a write in flight
 //   or a blob that waits each, and adds them to the namespace's counter and to the deployment's.
 //   A charge in the counter would be two written rows per store, one to add it and one to take
@@ -620,12 +667,13 @@ export function unreserved(scope: Scope, writer: { exp: number }): Upload {
 // - The lease starts at `NOW`, which is later than the namespace's last purge whatever the clock
 //   says: `waiting` tells an upload that reserved after a purge from one the purge withdrew by
 //   the time its lease started.
-// - `fits` is false for a store that names a blob the namespace holds. Its row is written whatever
-//   the limits leave, and no entry goes for it here: one that goes could be the last to name the
-//   blob, and the blob would go with it. The store's publication names the blob before it drops
-//   entries, as the one of a store that reserves nothing does. Until then what is stored and
-//   reserved can pass the byte limits by that one value. Cron finds the store's object by the row,
-//   and other reservations count its bytes.
+// - `fits` is false for a store that names a blob. Its row is written whatever the limits leave, and
+//   no entry goes for it here: one that goes could be the last to name the blob, and the blob would
+//   go with it. That holds for a store that found waiting bytes too: another store can take them
+//   first, or their lease can end, and this one then shares the blob the name holds. The store's
+//   publication names the blob before it drops entries, as the one of a store that reserves nothing
+//   does. Until then what is stored and reserved can pass the byte limits by the values of such
+//   stores. Cron finds a store's object by its row, and other reservations count its bytes.
 export async function reserve(
   db: D1Database,
   scope: Scope,
@@ -640,8 +688,7 @@ export async function reserve(
     .prepare(`INSERT INTO uploads (upload_id, scope_id, seq, policy_version, token_exp, lease_until, value_object, blob_object, charged_bytes, blob, blob_size)
       SELECT ?2, s.scope_id, u.last + 1, s.policy_version, ?3, ${NOW} + ?4, ?5, ?6, ?7, ?9, CASE WHEN ?9 IS NOT NULL THEN ?7 END
       FROM scopes s, deployment d, ${RESERVED} u
-      WHERE s.scope_id = ?1 AND s.policy_version = ?8 AND ?3 > unixepoch()
-        AND s.enabled = 1 AND s.writes_enabled = 1 AND d.enabled = 1 AND d.writes_enabled = 1
+      WHERE s.scope_id = ?1 AND ${admitted('?8', '?3')}
         ${
           fits
             ? `AND s.charged_bytes + u.own + ?7 <= s.byte_limit
@@ -661,7 +708,7 @@ export async function reserve(
       blob,
     );
   // A row that needn't fit is refused for the policy or the token alone, so it reads no usage.
-  const read = fits ? [db.prepare(usageOf(true)).bind(scope.scope_id, null, null)] : [];
+  const read = fits ? [db.prepare(usageOf(true)).bind(scope.scope_id, null, null, writer.exp)] : [];
   let eviction: D1PreparedStatement[] = [];
   for (let round = 0; ; round++) {
     let results: D1Result[];
@@ -682,11 +729,13 @@ export async function reserve(
       usage.deployment_upload_bytes + bytes > usage.deployment_byte_limit
     )
       throw new HttpError(503, 'capacity');
-    // A full namespace gives up its own entries, whether or not the deployment is full too.
-    const own = usage.charged_bytes + bytes > usage.byte_limit;
-    if (!own && usage.deployment_bytes + bytes <= usage.deployment_byte_limit) unavailable();
+    if (
+      usage.charged_bytes + bytes <= usage.byte_limit &&
+      usage.deployment_bytes + bytes <= usage.deployment_byte_limit
+    )
+      unavailable();
     if (round === RESERVE_ROUNDS) throw new HttpError(503, 'capacity');
-    eviction = [makeRoom(db, scope.scope_id, bytes, !own, round)];
+    eviction = makeRoom(db, scope, writer, bytes, usage, round);
   }
 }
 
@@ -872,7 +921,16 @@ export async function publish(
   try {
     for (let round = 0; usage && round < PUBLISH_ROUNDS; round++) {
       const eviction = fit(db, upload.scope_id, usage, round, keep);
-      if (!eviction || !(await measured(eviction.all(), stats)).results.length) break;
+      if (!eviction) break;
+      const { results: dropped } = await measured(eviction.all(), stats);
+      // A round that drops nothing ends the loop when only the namespace was over a limit: another
+      // store dropped the excess. When the deployment was over one, the store reads the usage again.
+      // The round can have left the turn to the store's namespace, or the store that dropped the
+      // namespace's excess can have run out of rounds before the deployment's.
+      const full =
+        usage.deployment_bytes > usage.deployment_byte_limit ||
+        usage.deployment_entries > usage.deployment_entry_limit;
+      if (!dropped.length && !full) break;
       const read = await measured(
         db.prepare(usageOf(false)).bind(upload.scope_id, null, null).all<Usage>(),
         stats,

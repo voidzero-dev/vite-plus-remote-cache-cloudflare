@@ -3,7 +3,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { decode, encode } from 'cborg';
 import { CLIENT_VERSION_MESSAGE } from '../../src/errors.ts';
-import { defaults, LEASE_SECONDS, MiB } from '../../src/limits.ts';
+import { defaults, MiB } from '../../src/limits.ts';
 import { blobName, bytes, seed, sqlBytes, type Admin } from './fixtures.ts';
 
 export interface Result {
@@ -1028,25 +1028,12 @@ export async function runSuite(options: Options): Promise<Report> {
         );
         assert.deepEqual(await body(await call('e2e', `blob/${name}`, 200)), first);
         assert.deepEqual(await added(), []);
-        // Two uploads of the name wait at once. A store takes the upload whose lease started
-        // last, and leases that start within one second have no order: the second upload goes
-        // up once D1's clock is a second past the start of the first one's lease.
+        // Two uploads of the name, sent one right after the other, both wait. A store takes the
+        // one that reserved last, also when both reserved within one second.
         assert.deepEqual(await envelope(await upload(name, older)), {});
         const waiting = await added();
         assert.equal(waiting.length, 1);
         const left = String(waiting[0]);
-        const until = Date.now() + 30000;
-        while (
-          !(
-            await admin.sql(
-              'SELECT 1 FROM uploads WHERE upload_id = ?1 AND lease_until < unixepoch() + ?2',
-              [left, LEASE_SECONDS],
-            )
-          ).length
-        ) {
-          assert.ok(Date.now() < until, "D1's clock did not pass the start of the lease");
-          await delay(100);
-        }
         assert.deepEqual(await envelope(await upload(name, newer)), {});
         assert.equal((await added()).length, 2);
         // Bytes that wait replace nothing: a download answers the bytes the name holds.

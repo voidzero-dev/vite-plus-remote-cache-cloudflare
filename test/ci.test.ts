@@ -1124,6 +1124,8 @@ test('the staging workflow refuses resources of its own to a commit whose script
   assert.match(steps[guard - 1]!, /^uses: actions\/checkout@/);
   assert.ok(steps.slice(0, guard + 1).every((step) => !step.includes('CLOUDFLARE_API_TOKEN')));
   assert.match(steps[guard]!, /^ {8}if: env\.REMOTE_CACHE_ISOLATED_PR != ''$/m);
+  // The job's `refused` output reads the step by this id.
+  assert.match(steps[guard]!, /^ {8}id: scripts$/m);
   const script = /^ {8}run: \|\n((?: {10}.*\n)+)/m.exec(steps[guard]!)![1]!;
   const directory = await mkdtemp(join(tmpdir(), 'remote-cache-'));
   const check = (cwd: string) =>
@@ -1235,6 +1237,8 @@ test('the staging workflow compares migrations again right before it deploys to 
     deploy!,
     /^ {6}refused: \$\{\{ steps\.current\.outputs\.refused \|\| steps\.scripts\.outputs\.refused \}\}$/m,
   );
+  const comparing = deploy!.split(/^ {6}- /m).find((step) => step.includes("setOutput('refused'"));
+  assert.match(comparing!, /^ {8}id: current$/m);
   assert.match(notify!, /^ {10}DEPLOY_REFUSED: \$\{\{ needs\.deploy\.outputs\.refused \}\}$/m);
   for (const isOwn of ['true', 'false']) {
     const { comment } = await run(scriptOf(notify!), {

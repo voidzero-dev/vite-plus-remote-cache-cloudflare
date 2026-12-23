@@ -621,7 +621,7 @@ export async function runOperator(
     // the sum equals `entries`. Both count the rows that Cron has yet to remove. `charged_bytes`
     // is what entries and blobs hold, which the byte limits bound after each store.
     // `reserved_bytes` is what the rows of `uploads` reserve: a new reservation has to fit a byte
-    // limit beside both.
+    // limit beside both, except for a store that names a blob (see `reserve`).
     // `cleanup_delay_seconds` is how long the oldest work that is due has waited for Cron, 0 when
     // nothing is due. Its three parts are Cron's three jobs. In a namespace, the entry used the
     // longest ago is due first, by its retention as by a purge.

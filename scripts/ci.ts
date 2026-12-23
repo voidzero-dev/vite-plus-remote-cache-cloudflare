@@ -423,7 +423,7 @@ async function remove(settings: Settings): Promise<void> {
         process.env['GITHUB_STEP_SUMMARY'],
         `### Removal of the pull request's own deployment\n\n${
           lines.join('\n') ||
-          'Nothing was removed. A later run of this pull request removes what this one created.'
+          'Nothing was removed. The next run of this pull request that deploys to resources of its own removes what this one created. If no such run follows, a maintainer deletes it by hand.'
         }\n`,
       );
   }

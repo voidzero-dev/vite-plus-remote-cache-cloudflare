@@ -65,7 +65,7 @@ async function upload(h: Harness, name: string, size: number): Promise<Observati
 //   that lowered `unreserved` reserves the length of a longer value, which `reserved` then is.
 // - `blob` names the store's blob: the namespace holds it, or an upload left its bytes waiting.
 //   The store takes the newest upload of the name, the one whose object the Worker finds in R2
-//   first. Without an upload, a store that reserves makes no room before it publishes.
+//   first. A store that reserves and names a blob makes no room before it publishes.
 // - `valueSize` is the length of the value, which the entry records.
 async function store(
   h: Harness,
@@ -78,7 +78,7 @@ async function store(
   const scope = await getScope(h.db, 'test', stats, blob);
   const waiting = scope.blob_waiting[0]?.upload_id ?? null;
   const target = reserved
-    ? await reserve(h.db, scope, { exp }, reserved, stats, null, blob === null || waiting !== null)
+    ? await reserve(h.db, scope, { exp }, reserved, stats, null, blob === null)
     : unreserved(scope, { exp });
   await publish(h.db, target, { key: bytes(key), valueSize, blob, waiting }, stats);
   return stats;
@@ -207,7 +207,7 @@ test('an upload writes one row, and the store that takes its bytes charges its e
     await upload(h, 'other', 400);
     within(
       await store(h, 'reserved', 1000, 'other'),
-      70,
+      46,
       8,
       'a store that reserves and takes a waiting blob',
     );

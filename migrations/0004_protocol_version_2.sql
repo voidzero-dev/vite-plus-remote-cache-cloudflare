@@ -17,8 +17,9 @@ ALTER TABLE deployment DROP COLUMN association_count;
 -- The deployment's usage is the sum of its namespaces' usage, read when a store needs room.
 ALTER TABLE deployment DROP COLUMN charged_bytes;
 ALTER TABLE deployment DROP COLUMN entry_count;
--- Each namespace has a lifecycle rule of its own, and the Worker repairs an entry whose object the
--- rule took, so nothing tracks the longest retention any more.
+-- Each namespace has a lifecycle rule of its own, and the operator computes the age of the bucket's
+-- rule from the namespaces' retentions. The Worker repairs an entry whose object a rule took. No
+-- column holds the longest retention any more.
 ALTER TABLE deployment DROP COLUMN retention_high_water_seconds;
 UPDATE scopes SET charged_bytes = 0, entry_count = 0;
 -- A purge sets `purged_at`. What the namespace stored up to that second is gone, whether or not
@@ -42,7 +43,8 @@ END;
 -- `charged_bytes` reserves the request's length. By default a store reserves nothing and has no
 -- row here: the first row it writes is its entry.
 -- - `seq` numbers the rows in the order in which they reserved: one more than the highest number in
---   the table. Of two uploads of a blob, the store that names it takes the one that reserved last.
+--   the table. Of a blob's uploads whose bytes R2 holds, the store that names it takes the one that
+--   reserved last.
 -- - A store's publication adds the entry and deletes the row in one transaction.
 -- - The row of an upload of a blob holds the blob's name and length, `blob` and `blob_size`. Once
 --   R2 holds the upload's object, the bytes wait for a store to name them, until `lease_until`.
