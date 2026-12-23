@@ -41,6 +41,8 @@ END;
 -- exists before the write puts an object, so cleanup can find every object a failed write left.
 -- `charged_bytes` reserves the request's length. By default a store reserves nothing and has no
 -- row here: the first row it writes is its entry.
+-- - `seq` numbers the rows in the order in which they reserved: one more than the highest number in
+--   the table. Of two uploads of a blob, the store that names it takes the one that reserved last.
 -- - A store's publication adds the entry and deletes the row in one transaction.
 -- - The row of an upload of a blob holds the blob's name and length, `blob` and `blob_size`. Once
 --   R2 holds the upload's object, the bytes wait for a store to name them, until `lease_until`.
@@ -50,6 +52,7 @@ END;
 CREATE TABLE uploads (
   upload_id TEXT PRIMARY KEY,
   scope_id TEXT NOT NULL REFERENCES scopes(scope_id),
+  seq INTEGER NOT NULL,
   policy_version INTEGER NOT NULL,
   token_exp INTEGER NOT NULL,
   lease_until INTEGER NOT NULL,

@@ -67,6 +67,10 @@ export const defaults = {
   // - A deployment that lowers it makes a store of a longer value reserve its length first: the
   //   byte limits then hold while the store is in flight, and Cron finds the object of a store
   //   that failed.
+  // - A store that names a blob the namespace holds, without an upload of its own, reserves the
+  //   length and makes no room for it: the entries that leave could be the last to name the blob.
+  //   Its publication makes the room, as by default. Until then the byte limits can be exceeded
+  //   by that one value.
   unreserved: 4 * MiB,
   deadlineMs: 120_000,
 };

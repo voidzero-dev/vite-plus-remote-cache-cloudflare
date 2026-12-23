@@ -2012,22 +2012,18 @@ test('a store that names a blob whose only upload is still on its way gets 404 a
 
     // A store looks at the 32 newest uploads of a name, and no further: with 33 on their way, it
     // asks R2 32 times.
-    const many = [];
-    for (let i = 0; i < 33; i++) {
+    const many: Scope['blob_waiting'] = [];
+    for (let size = 42; size >= 10; size--) {
       const upload = await reserve(
         h.db,
         await getScope(h.db, 'test'),
         writer(),
-        10 + i,
+        size,
         undefined,
         'many',
       );
-      // Each ten seconds older than the one before.
-      await h.db
-        .prepare('UPDATE uploads SET lease_until = lease_until - ?1 WHERE upload_id = ?2')
-        .bind(10 * i, upload.upload_id)
-        .run();
-      many.push({ upload_id: upload.upload_id, size: 10 + i, object: upload.blob_object });
+      // The one that reserved last comes first.
+      many.unshift({ upload_id: upload.upload_id, size, object: upload.blob_object });
     }
     assert.deepEqual(
       (await getScope(h.db, 'test', undefined, 'many')).blob_waiting,
@@ -2052,8 +2048,6 @@ test('a store takes the newest upload whose bytes R2 holds and passes over a new
     const blob = () =>
       h.db.prepare("SELECT object, size FROM blobs WHERE name = 'archive'").first();
     assert.equal(await statusOf(h.upload('archive', older)), 200);
-    // The first upload reserved a minute before the second: uploads of one second have no order.
-    await h.db.prepare('UPDATE uploads SET lease_until = lease_until - 60').run();
     const first = (await h.db
       .prepare('SELECT upload_id, blob_object FROM uploads')
       .first<{ upload_id: string; blob_object: string }>())!;
@@ -2121,36 +2115,34 @@ test('a store takes the newest upload whose bytes R2 holds and passes over a new
   }
 });
 
-test('a publication ends the leases of the uploads of its blob that reserved before the one it takes or in the same second, and of none that reserved later', async () => {
+test('a publication ends the leases of the uploads of its blob that reserved before the one it takes, and of none that reserved later, whatever the clock said', async () => {
   const h = await harness();
   try {
     const archive = bytes('archive');
+    // An upload whose bytes arrive, among four whose bytes R2 doesn't hold: two of its name that
+    // reserved before it, one that reserved after it, and one of another name.
+    const reserved = async (name: string) =>
+      reserve(h.db, await getScope(h.db, 'test'), writer(), 20, undefined, name);
+    const other = await reserved('other');
+    const before = await reserved('archive');
+    const same = await reserved('archive');
     assert.equal(await statusOf(h.upload('archive', archive)), 200);
-    const taken = (await h.db
-      .prepare('SELECT upload_id, lease_until FROM uploads')
-      .first<{ upload_id: string; lease_until: number }>())!;
-    // Three more uploads of the name, whose bytes R2 doesn't hold: one that reserved a minute
-    // before the first, one in the same second, and one a second after it. A fourth has another
-    // name.
-    const reserved = async (name: string, seconds: number) => {
-      const upload = await reserve(
-        h.db,
-        await getScope(h.db, 'test'),
-        writer(),
-        20,
-        undefined,
-        name,
-      );
+    const after = await reserved('archive');
+    // Their leases end in another order than they reserved: one within the second of the upload
+    // that the store takes, and two a minute off, as after a clock that stepped back.
+    const { lease_until: taken } = (await h.db
+      .prepare('SELECT lease_until FROM uploads WHERE charged_bytes = ?')
+      .bind(archive.length)
+      .first<{ lease_until: number }>())!;
+    for (const [upload, seconds] of [
+      [before, 60],
+      [same, 0],
+      [after, -60],
+    ] as const)
       await h.db
         .prepare('UPDATE uploads SET lease_until = ?1 WHERE upload_id = ?2')
-        .bind(taken.lease_until + seconds, upload.upload_id)
+        .bind(taken + seconds, upload.upload_id)
         .run();
-      return upload;
-    };
-    const before = await reserved('archive', -60);
-    const same = await reserved('archive', 0);
-    const after = await reserved('archive', 1);
-    const other = await reserved('other', -60);
     // The store takes the one upload whose bytes arrived.
     assert.equal(
       await statusOf(h.store(bytes('A'), bytes('value'), undefined, { blobName: 'archive' })),
@@ -2588,6 +2580,339 @@ test('uploads that reserve together in a namespace over a lowered byte limit dro
       reserve(pair, lowered, writer(), 0, undefined, 'f'),
     ]);
     assert.equal(await state(h), 'entries=21 blobs=0 uploads=6 garbage=19 charged=250');
+  } finally {
+    await h.close();
+  }
+});
+
+test('uploads that reserve together drop no more entries than the same uploads one after another', async () => {
+  // Four entries of 100 bytes fill the namespace or the deployment, and four uploads of 10 bytes
+  // need 40. One entry makes the room for all of them.
+  for (const limit of [
+    "UPDATE scopes SET byte_limit = 400 WHERE scope_id = 'test'",
+    'UPDATE deployment SET byte_limit = 400',
+  ])
+    for (const at of ['once', 'a time'] as const) {
+      const h = await harness();
+      try {
+        await fill(h, 'test', 'old', 4, 100, null, 1000);
+        await h.db.prepare(limit).run();
+        const policy = await getScope(h.db, 'test');
+        const names = ['a', 'b', 'c', 'd'];
+        const db = at === 'once' ? together(h.db, names.length) : h.db;
+        const upload = (name: string) => reserve(db, policy, writer(), 10, undefined, name);
+        if (at === 'once') await Promise.all(names.map(upload));
+        else for (const name of names) await upload(name);
+        assert.equal(
+          await state(h),
+          'entries=3 blobs=0 uploads=4 garbage=1 charged=340',
+          `${limit}, ${at}`,
+        );
+        assert.deepEqual(await keysOf(h), ['old-0002', 'old-0003', 'old-0004']);
+      } finally {
+        await h.close();
+      }
+    }
+});
+
+test('more uploads than a write has rounds reserve together in a full namespace, each in the room of one entry', async () => {
+  const h = await harness();
+  try {
+    // 40 entries of 10 bytes fill the namespace, and 32 uploads of 10 bytes arrive at once. An
+    // upload that made room and left it for another to take would run out of rounds.
+    const UPLOADS = 32;
+    await fill(h, 'test', 'old', 40, 10, null, 1000);
+    await h.db.prepare("UPDATE scopes SET byte_limit = 400 WHERE scope_id = 'test'").run();
+    const policy = await getScope(h.db, 'test');
+    const db = together(h.db, UPLOADS);
+    await Promise.all(
+      Array.from({ length: UPLOADS }, (_, i) =>
+        reserve(db, policy, writer(), 10, undefined, `blob-${i}`),
+      ),
+    );
+    assert.equal(await state(h), 'entries=8 blobs=0 uploads=32 garbage=32 charged=400');
+  } finally {
+    await h.close();
+  }
+});
+
+test('an upload that no longer fits beside one that reserved first drops no entry', async () => {
+  const h = await harness();
+  try {
+    // Four entries of 25 bytes fill the namespace. Each upload of 60 bytes fits alone, and the two
+    // don't fit together. The one that reserves needs three entries to go, and the other gets
+    // `503` whatever leaves.
+    await fill(h, 'test', 'old', 4, 25, null, 1000);
+    await h.db.prepare("UPDATE scopes SET byte_limit = 100 WHERE scope_id = 'test'").run();
+    const policy = await getScope(h.db, 'test');
+    const db = together(h.db, 2);
+    const results = await Promise.allSettled(
+      ['a', 'b'].map((name) => reserve(db, policy, writer(), 60, undefined, name)),
+    );
+    assert.deepEqual(results.map((result) => result.status).sort(), ['fulfilled', 'rejected']);
+    const refused = results.find((result) => result.status === 'rejected')!;
+    assert.equal((refused.reason as HttpError).code, 'capacity');
+    assert.equal(await state(h), 'entries=1 blobs=0 uploads=1 garbage=3 charged=85');
+    assert.deepEqual(await keysOf(h), ['old-0004']);
+  } finally {
+    await h.close();
+  }
+});
+
+test('an upload into a full namespace drops no entry when an upload elsewhere took the room of the deployment first', async () => {
+  const h = await harness();
+  try {
+    // `test` holds two entries of 25 bytes and is full. An upload of 45 bytes into it and one of 60
+    // into `other` fit the deployment's 100 bytes one at a time. The second to arrive gets `503`
+    // whatever leaves: the reservations alone pass the deployment's limit.
+    await fill(h, 'test', 'old', 2, 25, null, 1000);
+    await h.db.prepare("UPDATE scopes SET byte_limit = 50 WHERE scope_id = 'test'").run();
+    await h.db.prepare('UPDATE deployment SET byte_limit = 100').run();
+    const policies = [await getScope(h.db, 'other'), await getScope(h.db, 'test')];
+    const db = together(h.db, 2);
+    const [elsewhere, here] = await Promise.allSettled([
+      reserve(db, policies[0]!, writer(), 60, undefined, 'a'),
+      reserve(db, policies[1]!, writer(), 45, undefined, 'b'),
+    ]);
+    assert.deepEqual([elsewhere.status, here.status].sort(), ['fulfilled', 'rejected']);
+    // The upload of 60 needs 10 bytes, one entry. The one of 45 needs both.
+    assert.equal(
+      await state(h),
+      elsewhere.status === 'fulfilled'
+        ? 'entries=1 blobs=0 uploads=1 garbage=1 charged=85'
+        : 'entries=0 blobs=0 uploads=1 garbage=2 charged=45',
+    );
+  } finally {
+    await h.close();
+  }
+});
+
+test('more uploads than a write has rounds reserve together in a full deployment of many namespaces, each in the room of one entry', async () => {
+  const h = await harness();
+  try {
+    // 40 namespaces of one entry of 10 bytes fill the deployment, and 32 uploads of 10 bytes
+    // arrive at once. Each takes the entry of a namespace that the others left one.
+    const UPLOADS = 32;
+    await h.db
+      .prepare(`WITH RECURSIVE numbers(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM numbers WHERE i < 40)
+        INSERT INTO scopes (scope_id, endpoint, repository, repository_id, repository_owner_id)
+        SELECT 'many-' || i, 'https://cache.example.com/projects/many-' || i, 'owner/repo', '123', '456'
+        FROM numbers`)
+      .run();
+    await h.db
+      .prepare(`INSERT INTO entries (scope_id, key, seq, value_object, value_size, used_at)
+        SELECT scope_id, CAST('old' AS BLOB), 1, 'v2_/' || scope_id || '/old/value', 10, unixepoch() - 1000
+        FROM scopes WHERE scope_id LIKE 'many-%'`)
+      .run();
+    await recount(h.db);
+    await h.db.prepare('UPDATE deployment SET byte_limit = 400').run();
+    const policy = await getScope(h.db, 'test');
+    const db = together(h.db, UPLOADS);
+    await Promise.all(
+      Array.from({ length: UPLOADS }, (_, i) =>
+        reserve(db, policy, writer(), 10, undefined, `blob-${i}`),
+      ),
+    );
+    assert.equal(await state(h), 'entries=8 blobs=0 uploads=32 garbage=32 charged=400');
+  } finally {
+    await h.close();
+  }
+});
+
+test('an upload into a namespace over a lowered entry limit drops the entries whose bytes it needs, and the next store drops the excess', async () => {
+  const h = await harness();
+  try {
+    await fill(h, 'test', 'old', 40, 10, null, 1000);
+    await h.db
+      .prepare("UPDATE scopes SET entry_limit = 10, byte_limit = 400 WHERE scope_id = 'test'")
+      .run();
+    // The upload adds no entry, so the entry limit asks nothing of it.
+    await reserve(h.db, await getScope(h.db, 'test'), writer(), 20, undefined, 'a');
+    assert.equal(await state(h), 'entries=38 blobs=0 uploads=1 garbage=2 charged=400');
+    // An upload whose token expired drops none either.
+    await assert.rejects(reserve(h.db, await getScope(h.db, 'test'), { exp: 1 }, 0), {
+      status: 503,
+      code: 'unavailable',
+    });
+    assert.equal(await state(h), 'entries=38 blobs=0 uploads=1 garbage=2 charged=400');
+    await publish(h.db, unreserved(await getScope(h.db, 'test'), writer()), {
+      key: bytes('new'),
+      valueSize: 1,
+      blob: null,
+      waiting: null,
+    });
+    assert.equal(await state(h), 'entries=10 blobs=0 uploads=1 garbage=31 charged=111');
+  } finally {
+    await h.close();
+  }
+});
+
+test('a store that reserves and names a blob the namespace holds has its row at once, drops no entry before it publishes, and is not refused for room', async () => {
+  const h = await harness();
+  try {
+    const original = await bindings(h);
+    const limits = { ...defaults, unreserved: 1 };
+    const archive = new Uint8Array(1000).fill(7);
+    // The namespace is full with an entry of 100 bytes, and one of 100 with a blob of 1,000.
+    await h.store(bytes('plain'), new Uint8Array(100));
+    await h.store(bytes('A'), new Uint8Array(100), archive, { blobName: 'shared' });
+    await h.db.prepare('UPDATE entries SET used_at = used_at - 100').run();
+    await h.db.prepare("UPDATE scopes SET byte_limit = 1200 WHERE scope_id = 'test'").run();
+    const full = 'entries=2 blobs=1 uploads=0 garbage=0 charged=1200';
+    assert.equal(await state(h), full);
+    // The store as its value arrives, and what else happens then.
+    let during = '';
+    const sharing = (key: string, then?: () => Promise<unknown>) =>
+      run(
+        h,
+        {
+          ...original,
+          ARTIFACTS: replaced(original.ARTIFACTS, {
+            put: async (object: string, body: ReadableStream<Uint8Array>) => {
+              during = await state(h);
+              const written = await original.ARTIFACTS.put(object, body);
+              await then?.();
+              return written;
+            },
+          }),
+        },
+        storing(bytes(key), new Uint8Array(150), 'shared'),
+        { limits },
+      );
+    // Its row reserves the value's 150 bytes past the limit, for Cron and for other writes. The
+    // publication then takes the bytes of both older entries, and the blob stays.
+    assert.equal((await sharing('B')).status, 200);
+    assert.equal(during, 'entries=2 blobs=1 uploads=1 garbage=0 charged=1350');
+    assert.deepEqual(await keysOf(h), ['B']);
+    assert.equal(await state(h), 'entries=1 blobs=1 uploads=0 garbage=2 charged=1150');
+    assert.deepEqual(await download(h, 'shared'), archive);
+
+    // An upload in flight holds all the room that entries can leave, and refuses another
+    // reservation. The store that shares the blob is taken beside it.
+    const upload = await reserve(h.db, await getScope(h.db, 'test'), writer(), 50, undefined, 'x');
+    await h.db.prepare("UPDATE uploads SET charged_bytes = 1200 WHERE blob = 'x'").run();
+    await assert.rejects(reserve(h.db, await getScope(h.db, 'test'), writer(), 150), {
+      status: 503,
+      code: 'capacity',
+    });
+    assert.equal((await sharing('C')).status, 200);
+    assert.deepEqual(await keysOf(h), ['C']);
+    await h.db.prepare('DELETE FROM uploads WHERE upload_id = ?').bind(upload.upload_id).run();
+    assert.equal(await state(h), 'entries=1 blobs=1 uploads=0 garbage=3 charged=1150');
+
+    // The policy changes while the value arrives. The store fails, and Cron finds its object by
+    // the row it left.
+    const before = await objects(h);
+    await assert.rejects(
+      sharing('D', () =>
+        h.db
+          .prepare("UPDATE scopes SET policy_version = policy_version + 1 WHERE scope_id = 'test'")
+          .run(),
+      ),
+      { status: 503, code: 'publication_guard' },
+    );
+    assert.equal((await objects(h)).length, before.length + 1);
+    assert.deepEqual(await uploadRows(h), [
+      { published: 0, named: 0, charged_bytes: 150, ended: 1 },
+    ]);
+    await h.db.prepare('UPDATE uploads SET lease_until = unixepoch() - 600').run();
+    await h.cron();
+    assert.deepEqual(await objects(h), before);
+
+    // An entry that another writer drops meanwhile was the last to name the blob.
+    await assert.rejects(
+      sharing('E', () => h.db.prepare('DELETE FROM entries').run()),
+      { status: 404, code: 'blob_missing' },
+    );
+    assert.equal((await counts(h)).entries, 0);
+    // A policy that changed since the store read it refuses the reservation.
+    const scope = await getScope(h.db, 'test');
+    await h.db.prepare("UPDATE scopes SET writes_enabled = 0 WHERE scope_id = 'test'").run();
+    const { uploads } = await counts(h);
+    await assert.rejects(reserve(h.db, scope, writer(), 150, undefined, null, false), {
+      status: 503,
+      code: 'unavailable',
+    });
+    assert.equal((await counts(h)).uploads, uploads);
+  } finally {
+    await h.close();
+  }
+});
+
+test('the number of an upload can come back, and still orders the uploads that wait together', async () => {
+  const h = await harness();
+  try {
+    const reserved = async () =>
+      (await reserve(h.db, await getScope(h.db, 'test'), writer(), 5, undefined, 'archive'))
+        .upload_id;
+    const numbers = async () =>
+      (
+        await h.db
+          .prepare('SELECT upload_id, seq FROM uploads ORDER BY seq')
+          .all<{ upload_id: string; seq: number }>()
+      ).results.map((row) => [row.upload_id, row.seq]);
+    const listed = async () =>
+      (await getScope(h.db, 'test', undefined, 'archive')).blob_waiting.map((row) => row.upload_id);
+    const leaves = (id: string) =>
+      h.db.prepare('DELETE FROM uploads WHERE upload_id = ?').bind(id).run();
+    const [first, second, third] = [await reserved(), await reserved(), await reserved()];
+    assert.deepEqual(await numbers(), [
+      [first, 1],
+      [second, 2],
+      [third, 3],
+    ]);
+    assert.deepEqual(await listed(), [third, second, first]);
+    // The newest two leave, and the next upload gets the number that the second had.
+    await leaves(second);
+    await leaves(third);
+    const fourth = await reserved();
+    assert.deepEqual(await numbers(), [
+      [first, 1],
+      [fourth, 2],
+    ]);
+    assert.deepEqual(await listed(), [fourth, first]);
+    // The oldest leaves, and no number changes.
+    await leaves(first);
+    const fifth = await reserved();
+    assert.deepEqual(await numbers(), [
+      [fourth, 2],
+      [fifth, 3],
+    ]);
+    assert.deepEqual(await listed(), [fifth, fourth]);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a store into a full deployment drops entries of another namespace when its own holds only the new entry', async () => {
+  const h = await harness();
+  try {
+    const add = async (scope: string, key: string, valueSize: number) =>
+      publish(h.db, unreserved(await getScope(h.db, scope), writer()), {
+        key: bytes(key),
+        valueSize,
+        blob: null,
+        waiting: null,
+      });
+    // By bytes: `test` holds the most, in the entry that the store just added.
+    await h.db.prepare('UPDATE deployment SET byte_limit = 1000000').run();
+    await add('other', 'older', 400_000);
+    await add('test', 'newer', 900_000);
+    assert.deepEqual([await keysOf(h, 'other'), await keysOf(h, 'test')], [[], ['newer']]);
+    assert.equal(await state(h), 'entries=1 blobs=0 uploads=0 garbage=1 charged=900000');
+    // By count: each namespace holds one entry, and the limit takes one.
+    await h.db.prepare('UPDATE deployment SET byte_limit = 10000000, entry_limit = 1').run();
+    await add('other', 'newest', 10);
+    assert.deepEqual([await keysOf(h, 'other'), await keysOf(h, 'test')], [['newest'], []]);
+    // Beside the new entry, `test` holds an older one of a byte. It goes first, and `other`
+    // gives up its entry after it.
+    await h.db.prepare('UPDATE deployment SET byte_limit = 1000000, entry_limit = 100').run();
+    await h.db.prepare('DELETE FROM entries').run();
+    await add('other', 'older', 400_000);
+    await add('test', 'small', 1);
+    await add('test', 'newer', 900_000);
+    assert.deepEqual([await keysOf(h, 'other'), await keysOf(h, 'test')], [[], ['newer']]);
+    assert.equal((await counts(h)).charged, 900_000);
   } finally {
     await h.close();
   }
@@ -3189,19 +3514,13 @@ test('a store takes the newest of two uploads that wait under one name, and Cron
   try {
     const [older, newer] = [bytes('older bytes'), bytes('the newer bytes')];
     const names = ['one', 'two', 'three', 'four'];
-    // Uploads that reserve within one second have no order, so the first one is made a minute
-    // old. Four names: an order that followed the uploads' random IDs would pass for one name in
-    // two.
+    // Four names: an order that followed the uploads' random IDs would pass for one name in two.
     for (const name of names) {
       assert.equal(await statusOf(h.upload(name, older)), 200, name);
-      await h.db
-        .prepare('UPDATE uploads SET lease_until = lease_until - 60 WHERE blob = ?')
-        .bind(name)
-        .run();
       assert.equal(await statusOf(h.upload(name, newer)), 200, name);
       const waiting = await h.db
         .prepare(`SELECT upload_id, blob_object, blob_size FROM uploads WHERE blob = ?
-          ORDER BY lease_until`)
+          ORDER BY seq`)
         .bind(name)
         .all<{ upload_id: string; blob_object: string; blob_size: number }>();
       const [left, taken] = waiting.results;

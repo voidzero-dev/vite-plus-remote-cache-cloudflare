@@ -710,8 +710,8 @@ test('retirement ends the lease of an upload in flight in the namespaces of the 
       ['kept', 'test', 'unixepoch() + 900'],
     ] as const)
       await h.db
-        .prepare(`INSERT INTO uploads (upload_id, scope_id, policy_version, token_exp, lease_until, value_object, blob_object, charged_bytes)
-        SELECT ?1, scope_id, policy_version, unixepoch() + 300, ${lease}, ?1 || '/value', ?1 || '/blob', 0
+        .prepare(`INSERT INTO uploads (upload_id, scope_id, seq, policy_version, token_exp, lease_until, value_object, blob_object, charged_bytes)
+        SELECT ?1, scope_id, (SELECT coalesce(max(seq), 0) + 1 FROM uploads), policy_version, unixepoch() + 300, ${lease}, ?1 || '/value', ?1 || '/blob', 0
         FROM scopes WHERE scope_id = ?2`)
         .bind(id, scope)
         .run();

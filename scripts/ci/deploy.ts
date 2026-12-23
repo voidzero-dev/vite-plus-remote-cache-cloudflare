@@ -55,6 +55,9 @@ export interface Target {
   // Namespace to public GitHub owner/repository.
   bindings: Readonly<Record<string, string>>;
   setupArgs?: string[];
+  // The switches of a namespace that setup creates, `on` by default. With `off`, `prepare` turns it
+  // on, and a run that stops before that serves and stores nothing under it.
+  newNamespaces?: 'on' | 'off';
   // Runs once, right before setup changes anything. Throw to stop the deployment.
   verify?(): Promise<void>;
   // Runs after every namespace is set up, before the Worker deployment.
@@ -127,6 +130,7 @@ export async function deployTarget(
       setupIO,
       undefined,
       repositories,
+      target.newNamespaces,
     );
   const config = await io.readConfig();
   await target.prepare?.(config, io);

@@ -1746,6 +1746,76 @@ test('two uploads of one name wait side by side: a store takes the newer bytes, 
   }
 });
 
+test('of two uploads of one name, a store takes the one that reserved last, within one second and under a clock that stepped back too', async () => {
+  const h = await harness();
+  try {
+    // Seconds by which the first upload's lease ends later than the second's.
+    for (const later of [0, 5])
+      for (let i = 0; i < 6; i++) {
+        const name = `named-${later}-${i}`;
+        await ok(h.upload(name, bytes('first')));
+        const [first] = await rows<{ upload_id: string }>(
+          h,
+          'SELECT upload_id FROM uploads WHERE blob = ?',
+          name,
+        );
+        await ok(h.upload(name, bytes('second')));
+        await h.db
+          .prepare(
+            `UPDATE uploads SET lease_until = (SELECT max(lease_until) FROM uploads)
+              + CASE WHEN upload_id = ?2 THEN ?3 ELSE 0 END WHERE blob = ?1`,
+          )
+          .bind(name, first!.upload_id, later)
+          .run();
+        // The first store takes the second upload's bytes, and the next one keeps them: the first
+        // upload's lease ended with that publication.
+        for (const key of ['A', 'B']) {
+          await ok(h.store(bytes(key), bytes('value'), undefined, { blobName: name }));
+          assert.equal(await (await h.blob(name)).text(), 'second', `${name} ${key}`);
+        }
+        assert.deepEqual(
+          await rows(
+            h,
+            'SELECT upload_id, lease_until <= unixepoch() AS ended FROM uploads WHERE blob = ?',
+            name,
+          ),
+          [{ upload_id: first!.upload_id, ended: 1 }],
+          name,
+        );
+      }
+    await audit(h);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a store that names a blob of the last entry in a full namespace keeps the blob, whether or not it reserves', async () => {
+  for (const options of [{}, lowered]) {
+    const h = await harness(options);
+    try {
+      // A value of 100,000 bytes and its blob of 1,000,000 fill the namespace.
+      const value = (fill: number) => new Uint8Array(100_000).fill(fill);
+      await h.db.prepare("UPDATE scopes SET byte_limit = 1100000 WHERE scope_id = 'test'").run();
+      const archive = new Uint8Array(1_000_000).fill(7);
+      await ok(h.store(bytes('A'), value(1), archive, { blobName: 'shared' }));
+      // B has a value as long and names the blob without an upload. A makes the room, and the blob
+      // stays: B names it before A leaves.
+      await ok(h.store(bytes('B'), value(2), undefined, { blobName: 'shared' }));
+      assert.equal(await statusOf(h.fetch(bytes('A'))), 404);
+      assert.equal(await statusOf(h.fetch(bytes('B'))), 200);
+      const download = await h.blob('shared');
+      assert.equal(download.status, 200);
+      assert.deepEqual(new Uint8Array(await download.arrayBuffer()), archive);
+      assert.equal(await count(h, 'blobs'), 1);
+      assert.equal(await count(h, 'uploads'), 0);
+      assert.deepEqual(await counters(h), { charged_bytes: 1_100_000, entry_count: 1 });
+      await audit(h);
+    } finally {
+      await h.close();
+    }
+  }
+});
+
 test('a blob is stored under the name its upload and its store give, whatever its bytes', async () => {
   const h = await harness();
   try {
@@ -4543,6 +4613,7 @@ test('migration 0004 upgrades a populated version 1 database, keeps its policy a
       [
         'upload_id',
         'scope_id',
+        'seq',
         'policy_version',
         'token_exp',
         'lease_until',

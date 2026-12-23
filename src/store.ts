@@ -182,6 +182,9 @@ async function waitingBytes(
 // - A value longer than `unreserved` reserves room before the store writes it. A shorter one
 //   reserves nothing and writes no row before its entry. `unreserved` is the value limit unless
 //   the deployment lowered it, so by default no store reserves.
+// - A store that reserves and names a blob the namespace holds, with no upload whose bytes it
+//   takes, drops no entry before it publishes. Its value can exceed the byte limits until then.
+//   Another writer can still drop the blob's last entry meanwhile, and the store then gets `404`.
 export async function store(
   request: Request,
   env: Env,
@@ -214,7 +217,10 @@ export async function store(
   try {
     if (length <= limits.unreserved) target = unreserved(scope, identity);
     else {
-      reserved = reserve(env.INDEX, scope, identity, length, stats);
+      // The entries that leave to make room could be the last to name the blob that the namespace
+      // holds. The store's publication names the blob first, and then drops entries.
+      const shares = blob !== null && waiting === null;
+      reserved = reserve(env.INDEX, scope, identity, length, stats, null, !shares);
       target = await deadline.run(reserved);
     }
     await write(env, target.value_object, request, length, deadline, stats, writes);

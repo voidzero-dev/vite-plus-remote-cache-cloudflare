@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
-import { readdir, readFile } from 'node:fs/promises';
-import { URL } from 'node:url';
+import { execFile } from 'node:child_process';
+import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath, URL } from 'node:url';
+import { promisify } from 'node:util';
+import { runInNewContext } from 'node:vm';
 import { test, vi } from 'vite-plus/test';
 import { cloudflareAdmin, settingsFrom, stagingTarget } from '../scripts/ci.ts';
 import { deployTarget, runContext, type Target } from '../scripts/ci/deploy.ts';
@@ -302,6 +307,183 @@ test('a production deployment moves version 1 to this version and keeps its poli
     assert.equal(deployed!.ratelimits![0]!.name, 'READS');
     assert.deepEqual(deployed!.ratelimits![0]!.simple, { limit: 6000, period: 60 });
     assert.deepEqual(JSON.parse(deployed!.vars['NAMESPACES']!).sort(), ['one', 'three', 'two']);
+  } finally {
+    await h.close();
+  }
+});
+
+test('a production deployment turns a new namespace on only after it read that main still points to its commit', async () => {
+  const other = 'b'.repeat(40);
+  for (const [last, enabled] of [
+    [async () => sha, 1],
+    [async () => other, 0],
+    [
+      async () => {
+        throw new Error('GitHub is unreachable');
+      },
+      0,
+    ],
+  ] as const) {
+    const h = await harness({ namespaces: ['test', 'other', 'added'], deploymentId: deployment });
+    let config: Config | undefined;
+    const switches = async () =>
+      (
+        await h.db
+          .prepare('SELECT scope_id, enabled, writes_enabled FROM scopes ORDER BY scope_id')
+          .all()
+      ).results;
+    // The new namespace's switches when the run reads main the second time.
+    let created: unknown;
+    let reads = 0;
+    const io: OperatorIO = {
+      async api(path, _method, body) {
+        if (path === '/workers/subdomain') return { subdomain: 'team' };
+        if (path.startsWith('/d1/database?')) return [{ name: production.name, uuid: database }];
+        if (!path.endsWith('/query')) return { domains: [], enabled: false };
+        const { sql, params } = body as { sql: string; params: (string | number | null)[] };
+        return [
+          await h.db
+            .prepare(sql)
+            .bind(...params)
+            .all(),
+        ];
+      },
+      async github(repository) {
+        return {
+          id: 123,
+          full_name: repository,
+          owner: { id: 456 },
+          private: false,
+          visibility: 'public',
+        };
+      },
+      async cf() {},
+      async readConfig() {
+        return structuredClone(config!);
+      },
+      async writeConfig(value) {
+        config = structuredClone(value);
+      },
+      async lifecycle() {},
+      print() {},
+    };
+    try {
+      const origin = `https://${production.name}.team.workers.dev`;
+      await h.db
+        .prepare("UPDATE scopes SET endpoint = ? || '/projects/' || scope_id")
+        .bind(origin)
+        .run();
+      const { endpoints } = await deployTarget(
+        productionTarget(
+          dispatch,
+          production,
+          '{ "test": "owner/repo", "other": "owner/repo", "added": "owner/repo" }',
+          async () => {
+            if (++reads === 1) return sha;
+            created = (await switches()).find((row) => row['scope_id'] === 'added');
+            return last();
+          },
+        ),
+        { deployment },
+        io,
+        reaching(h),
+        async () => {},
+      );
+      assert.deepEqual(created, { scope_id: 'added', enabled: 0, writes_enabled: 0 });
+      assert.deepEqual(await switches(), [
+        { scope_id: 'added', enabled, writes_enabled: enabled },
+        { scope_id: 'other', enabled: 1, writes_enabled: 1 },
+        { scope_id: 'test', enabled: 1, writes_enabled: 1 },
+      ]);
+      assert.equal(
+        endpoints.find((endpoint) => endpoint.namespace === 'added')!.enabled,
+        enabled === 1,
+      );
+    } finally {
+      await h.close();
+    }
+  }
+});
+
+test('a new namespace of a production deployment that stopped, or that main moved past, stays off until the next one turns it on', async () => {
+  const h = await harness({ namespaces: ['test', 'added'], deploymentId: deployment });
+  let config: Config | undefined;
+  let stop = false;
+  const printed: string[] = [];
+  const io: OperatorIO = {
+    async api(path, _method, body) {
+      if (path === '/workers/subdomain') return { subdomain: 'team' };
+      if (path.startsWith('/d1/database?')) return [{ name: production.name, uuid: database }];
+      if (!path.endsWith('/query')) return { domains: [], enabled: false };
+      const { sql, params } = body as { sql: string; params: (string | number | null)[] };
+      return [
+        await h.db
+          .prepare(sql)
+          .bind(...params)
+          .all(),
+      ];
+    },
+    async github(repository) {
+      return {
+        id: 123,
+        full_name: repository,
+        owner: { id: 456 },
+        private: false,
+        visibility: 'public',
+      };
+    },
+    async cf() {},
+    async readConfig() {
+      return structuredClone(config!);
+    },
+    async writeConfig(value) {
+      config = structuredClone(value);
+    },
+    // Setup writes the rules right after it created the namespace.
+    async lifecycle(_bucket, rules) {
+      if (stop && JSON.stringify(rules).includes('v2_/added/')) throw new Error('Injected');
+    },
+    print: (message) => printed.push(message),
+  };
+  const added = async () =>
+    h.db
+      .prepare("SELECT enabled, writes_enabled, pull_requests FROM scopes WHERE scope_id = 'added'")
+      .first();
+  const run = async (heads: string[]) => {
+    printed.length = 0;
+    return deployTarget(
+      productionTarget(
+        dispatch,
+        production,
+        '{ "test": "owner/repo", "added": { "repository": "owner/repo", "pullRequests": true } }',
+        async () => heads.shift()!,
+      ),
+      { deployment },
+      io,
+      reaching(h),
+      async () => {},
+    );
+  };
+  const off = { enabled: 0, writes_enabled: 0, pull_requests: 0 };
+  try {
+    await h.db
+      .prepare("UPDATE scopes SET endpoint = ? || '/projects/' || scope_id")
+      .bind(`https://${production.name}.team.workers.dev`)
+      .run();
+    // The run stops before `prepare`.
+    stop = true;
+    await assert.rejects(run([sha]), /Injected/);
+    assert.deepEqual(await added(), off);
+    // Main moves after `verify`. The run finishes, and says what it left off.
+    stop = false;
+    await run([sha, 'b'.repeat(40)]);
+    assert.deepEqual(await added(), off);
+    assert.match(printed.join('\n'), /a new namespace stays off: run the workflow again/);
+    // Neither run left anything that keeps the next one from turning the namespace on.
+    await run([sha, sha]);
+    assert.deepEqual(await added(), { enabled: 1, writes_enabled: 1, pull_requests: 1 });
+    // A repeated setup has nothing to say about the switches of a namespace that exists.
+    assert.doesNotMatch(printed.join('\n'), /keeps its policy|stays off/);
   } finally {
     await h.close();
   }
@@ -830,4 +1012,238 @@ test('the staging workflow keeps a pull request that changes migrations away fro
   );
   const order = steps.map((step) => /^ +run: (vp run [\w:]+)/m.exec(step)?.[1]).filter(Boolean);
   assert.deepEqual(order.slice(-3), ['vp run ci:deploy', 'vp run e2e', 'vp run ci:remove']);
+});
+
+test('the staging workflow gives a pull request resources of its own when its migrations differ from the ones on main, whatever its own diff lists', async () => {
+  const workflow = await readFile(
+    new URL('../.github/workflows/remote-cache-deploy.yml', import.meta.url),
+    'utf8',
+  );
+  // The script of the step that decides, as the workflow runs it.
+  const step = workflow.split(/^ {6}- /m).find((text) => /^ {8}id: staging$/m.test(text))!;
+  const script = /^ {10}script: \|\n((?: {12}.*\n|\n)+)/m.exec(step)![1]!;
+  const run = (globals: Record<string, unknown>) =>
+    runInNewContext(`(async () => {${script}})()`, globals) as Promise<void>;
+  const main = 'c'.repeat(40);
+  const child = 'd'.repeat(40);
+  const decide = async (options: {
+    event?: string;
+    // The hash of `migrations/` at the pull request's commit, and on main. None without the directory.
+    migrations?: string;
+    onMain?: string;
+    // What GitHub lists as the pull request's own diff against its base.
+    files?: string[];
+    // The commit or the branch that GitHub refuses to read.
+    refuse?: string;
+  }) => {
+    const outputs: Record<string, string> = {};
+    const summary = { addHeading: () => summary, addRaw: () => summary, write: async () => {} };
+    const listFiles = () => {};
+    await run({
+      github: {
+        rest: {
+          pulls: { listFiles },
+          git: {
+            async getTree({ tree_sha: at }: { tree_sha: string }) {
+              const hash = {
+                [child]: options.migrations,
+                [main]: options.onMain,
+                main: options.onMain,
+              }[at];
+              assert.ok(at === child || at === main || at === 'main', at);
+              if (at === options.refuse) throw new Error('GitHub API failed');
+              return {
+                data: {
+                  truncated: false,
+                  tree: [
+                    { path: 'docs', type: 'tree', sha: 'docs' },
+                    ...(hash === undefined
+                      ? []
+                      : [{ path: 'migrations', type: 'tree', sha: hash }]),
+                  ],
+                },
+              };
+            },
+          },
+        },
+        paginate: async (method: unknown) => {
+          assert.equal(method, listFiles);
+          return (options.files ?? []).map((filename) => ({ filename }));
+        },
+      },
+      context: {
+        eventName: options.event ?? 'pull_request',
+        repo: { owner: 'owner', repo: 'repo' },
+        issue: { number: 61 },
+        sha: main,
+        payload: { repository: { default_branch: 'main' } },
+      },
+      core: { summary, setOutput: (name: string, value: string) => (outputs[name] = value) },
+      process: { env: { REMOTE_CACHE_SOURCE_SHA: child, REMOTE_CACHE_DEFAULT_BRANCH: 'main' } },
+    });
+    return outputs['own'];
+  };
+  // A pull request onto main that adds a migration, and one that changes none.
+  assert.equal(
+    await decide({ migrations: 'four', onMain: 'three', files: ['migrations/0004.sql'] }),
+    'true',
+  );
+  assert.equal(
+    await decide({ migrations: 'three', onMain: 'three', files: ['docs/a.md'] }),
+    'false',
+  );
+  // A pull request stacked on the one that adds the migration changes documents only. Its commit
+  // holds the parent's migration all the same, and main doesn't.
+  assert.equal(await decide({ migrations: 'four', onMain: 'three', files: ['docs/a.md'] }), 'true');
+  // Once main has the migration, both use shared staging, and a branch that lacks it doesn't.
+  assert.equal(await decide({ migrations: 'four', onMain: 'four', files: ['docs/a.md'] }), 'false');
+  assert.equal(await decide({ migrations: 'three', onMain: 'four', files: ['docs/a.md'] }), 'true');
+  // Without an answer about either, the run stays away from shared staging.
+  assert.equal(await decide({ onMain: 'three' }), 'true');
+  assert.equal(await decide({ migrations: 'three' }), 'true');
+  assert.equal(await decide({}), 'true');
+  // A request that fails fails the step, so the deploy job doesn't run.
+  for (const refuse of [child, 'main'])
+    await assert.rejects(
+      decide({ migrations: 'three', onMain: 'three', refuse }),
+      /GitHub API failed/,
+    );
+  // Main's own runs use shared staging.
+  for (const event of ['push', 'workflow_dispatch'])
+    assert.equal(await decide({ event, migrations: 'four', onMain: 'three' }), 'false', event);
+});
+
+test('the staging workflow refuses resources of its own to a commit whose scripts would deploy to shared staging', async () => {
+  const workflow = await readFile(
+    new URL('../.github/workflows/remote-cache-deploy.yml', import.meta.url),
+    'utf8',
+  );
+  const steps = workflow.split(/^ {6}- /m).slice(1);
+  const guard = steps.findIndex((step) => step.includes('grep -q REMOTE_CACHE_ISOLATED_PR'));
+  // It reads the commit's own scripts, and nothing before it has the Cloudflare credentials.
+  assert.match(steps[guard - 1]!, /^uses: actions\/checkout@/);
+  assert.ok(steps.slice(0, guard + 1).every((step) => !step.includes('CLOUDFLARE_API_TOKEN')));
+  assert.match(steps[guard]!, /^ {8}if: env\.REMOTE_CACHE_ISOLATED_PR != ''$/m);
+  const script = /^ {8}run: \|\n((?: {10}.*\n)+)/m.exec(steps[guard]!)![1]!;
+  const directory = await mkdtemp(join(tmpdir(), 'remote-cache-'));
+  const check = (cwd: string) =>
+    promisify(execFile)('bash', ['-e', '-c', script], {
+      cwd,
+      env: {
+        ...process.env,
+        REMOTE_CACHE_DEFAULT_BRANCH: 'main',
+        GITHUB_STEP_SUMMARY: join(directory, 'summary.md'),
+        GITHUB_OUTPUT: join(directory, 'output.txt'),
+      },
+    });
+  try {
+    // This version's scripts read the number.
+    await check(fileURLToPath(new URL('..', import.meta.url)));
+    await mkdir(join(directory, 'scripts'));
+    await writeFile(join(directory, 'scripts/ci.ts'), 'const name = `${prefix}-staging`;\n');
+    await assert.rejects(check(directory), { code: 1 });
+    assert.match(
+      await readFile(join(directory, 'summary.md'), 'utf8'),
+      /Nothing was deployed\. Merge main into the branch\./,
+    );
+    assert.match(
+      await readFile(join(directory, 'output.txt'), 'utf8'),
+      /^refused=.*Merge main into the branch\.\n$/,
+    );
+  } finally {
+    await rm(directory, { recursive: true });
+  }
+});
+
+test('the staging workflow compares migrations again right before it deploys to shared staging, and says why it refused a commit', async () => {
+  const workflow = await readFile(
+    new URL('../.github/workflows/remote-cache-deploy.yml', import.meta.url),
+    'utf8',
+  );
+  const [, deploy, notify] = workflow.split(/^ {2}(?:deploy|notify):$/m);
+  const scriptOf = (job: string) => /^ {10}script: \|\n((?: {12}.*\n|\n)+)/m.exec(job)![1]!;
+  const commit = 'd'.repeat(40);
+  const pull = { state: 'open', head: { sha: commit }, number: 61 };
+  const run = async (
+    script: string,
+    env: Record<string, string>,
+    options: { state?: string; migrations?: string; onMain?: string } = {},
+  ) => {
+    const outputs: Record<string, string> = {};
+    const failures: string[] = [];
+    let comment = '';
+    await runInNewContext(`(async () => {${script}})()`, {
+      github: {
+        rest: {
+          pulls: { get: async () => ({ data: { ...pull, state: options.state ?? 'open' } }) },
+          git: {
+            getTree: async ({ tree_sha: at }: { tree_sha: string }) => {
+              assert.ok(at === commit || at === 'main', at);
+              const hash = at === commit ? options.migrations : options.onMain;
+              return { data: { tree: [{ path: 'migrations', type: 'tree', sha: hash }] } };
+            },
+          },
+          issues: {
+            listComments: () => {},
+            createComment: async ({ body }: { body: string }) => (comment = body),
+          },
+        },
+        paginate: async () => [],
+      },
+      context: {
+        repo: { owner: 'owner', repo: 'repo' },
+        issue: { number: 61 },
+        serverUrl: 'https://github.com',
+        runId: 42,
+      },
+      core: {
+        setOutput: (name: string, value: string) => (outputs[name] = value),
+        setFailed: (message: string) => failures.push(message),
+      },
+      process: {
+        env: { REMOTE_CACHE_SOURCE_SHA: commit, REMOTE_CACHE_DEFAULT_BRANCH: 'main', ...env },
+      },
+    });
+    return { outputs, failures, comment };
+  };
+
+  // The check job said that the migrations are the same. "Re-run failed jobs" keeps that answer
+  // after main gained a migration.
+  const shared = { REMOTE_CACHE_ISOLATED_PR: '' };
+  const same = await run(scriptOf(deploy!), shared, { migrations: 'three', onMain: 'three' });
+  assert.deepEqual(same, { outputs: {}, failures: [], comment: '' });
+  const moved = await run(scriptOf(deploy!), shared, { migrations: 'three', onMain: 'four' });
+  assert.equal(moved.failures.length, 1);
+  assert.match(moved.failures[0]!, /Nothing was deployed\. Re-run all jobs/);
+  assert.equal(moved.outputs['refused'], moved.failures[0]);
+  // A deployment of its own works with any migrations, and an obsolete commit gets one message.
+  const own = await run(
+    scriptOf(deploy!),
+    { REMOTE_CACHE_ISOLATED_PR: '61' },
+    { migrations: 'three', onMain: 'four' },
+  );
+  assert.deepEqual(own.failures, []);
+  const closed = await run(scriptOf(deploy!), shared, {
+    state: 'closed',
+    migrations: 'three',
+    onMain: 'four',
+  });
+  assert.deepEqual(closed.failures, ['This PR deployment is obsolete.']);
+
+  // Both refusals reach the comment, which then names no resources that the run never created.
+  assert.match(
+    deploy!,
+    /^ {6}refused: \$\{\{ steps\.current\.outputs\.refused \|\| steps\.scripts\.outputs\.refused \}\}$/m,
+  );
+  assert.match(notify!, /^ {10}DEPLOY_REFUSED: \$\{\{ needs\.deploy\.outputs\.refused \}\}$/m);
+  for (const isOwn of ['true', 'false']) {
+    const { comment } = await run(scriptOf(notify!), {
+      DEPLOY_RESULT: 'failure',
+      CHECK_RESULT: 'success',
+      OWN_DEPLOYMENT: isOwn,
+      DEPLOY_REFUSED: 'Nothing was deployed. Merge main into the branch.',
+    });
+    assert.match(comment, /Nothing was deployed\. Merge main into the branch\./);
+    assert.doesNotMatch(comment, /a database and a bucket of its own|verification failed/);
+  }
 });

@@ -29,17 +29,19 @@ jobs:
     name: Check deployment source
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    permissions:
-      contents: read
-      pull-requests: read
     outputs:
       own: ${{ steps.staging.outputs.own }}
     steps:
-      # Staging has one database, and main's code must keep working with it. A migration reaches
-      # staging from main only: a pull request that changes one deploys to a Worker, a database and
-      # a bucket of its own, which its run removes.
-      # The deploy job runs only when this step says `true` or `false`, so a failure here deploys
-      # nothing.
+      # Staging has one database, and main's code must keep working with it, so it takes the
+      # migrations that main has and no others. A pull request whose migrations/ differs from
+      # main's deploys to a Worker, a database and a bucket of its own, which its run removes.
+      # - The step compares the directory at the commit to deploy with the one on main. The files
+      #   that a pull request lists are its diff against its base branch: one that is stacked on a
+      #   pull request with a migration deploys that migration and doesn't list it.
+      # - A branch that lacks a migration of main's differs too. Its code can't use a database that
+      #   has the migration.
+      # The deploy job runs only when this step says `true` or `false`, so a failure here, such as a
+      # request that GitHub doesn't answer, deploys nothing.
       - name: Decide whether this run deploys to shared staging or to resources of its own
         id: staging
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
@@ -47,17 +49,21 @@ jobs:
           script: |
             let own = false;
             if (context.eventName === 'pull_request') {
-              const files = await github.paginate(github.rest.pulls.listFiles, {
-                ...context.repo, pull_number: context.issue.number, per_page: 100,
-              });
-              // GitHub lists at most 3000 files of a pull request. Past that the list may be cut.
-              own = files.length >= 3000 || files.some((file) =>
-                [file.filename, file.previous_filename].some((name) => name?.startsWith('migrations/')));
+              const branch = process.env.REMOTE_CACHE_DEFAULT_BRANCH;
+              // Git's hash of migrations/ at a commit or a branch, from the names and the contents of
+              // its files. None when the directory is missing.
+              const migrations = async (at) => {
+                const { data } = await github.rest.git.getTree({ ...context.repo, tree_sha: at });
+                return data.tree.find((item) => item.path === 'migrations' && item.type === 'tree')?.sha;
+              };
+              const deployed = await migrations(process.env.REMOTE_CACHE_SOURCE_SHA);
+              own = !deployed || deployed !== (await migrations(branch));
               if (own) {
                 await core.summary.addHeading('Remote cache staging').addRaw(
-                  'This pull request changes migrations/. Staging has one database, shared by main and every pull request, ' +
-                  'so a migration reaches it from main only. This run deploys to a Worker, a database and a bucket of its own, ' +
-                  'runs the smoke tests there and removes them.'
+                  `migrations/ at this commit differs from migrations/ on ${branch}. The difference comes from this pull request, ` +
+                  `from a pull request that it is stacked on, or from a migration on ${branch} that this branch lacks. Staging has ` +
+                  `one database, shared by ${branch} and every pull request, and takes the migrations of ${branch} only. A deployment ` +
+                  'by this run goes to a Worker, a database and a bucket of its own, and the run removes them after the smoke tests.'
                 ).write();
               }
             }
@@ -107,12 +113,17 @@ jobs:
       pull-requests: read
     outputs:
       endpoint: ${{ steps.deploy.outputs.endpoint }}
+      # Why the job stopped before it deployed anything, for the comment. Empty otherwise.
+      refused: ${{ steps.current.outputs.refused || steps.scripts.outputs.refused }}
     env:
       # The number of a pull request that deploys to resources of its own, named after it. Empty
       # for every other run, which uses shared staging.
       REMOTE_CACHE_ISOLATED_PR: ${{ needs.check.outputs.own == 'true' && github.event.pull_request.number || '' }}
     steps:
-      - name: Check that the PR still selects this commit
+      # "Re-run failed jobs" keeps what the check job said about migrations/, also when main has gained
+      # a migration since. A commit that lacks it must not replace the Worker of shared staging.
+      - name: Check that the PR still selects this commit and may deploy it
+        id: current
         if: github.event_name == 'pull_request'
         uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
         with:
@@ -120,11 +131,37 @@ jobs:
             const { data: pr } = await github.rest.pulls.get({ ...context.repo, pull_number: context.issue.number });
             if (pr.state !== 'open' || pr.head.sha !== process.env.REMOTE_CACHE_SOURCE_SHA) {
               core.setFailed('This PR deployment is obsolete.');
+              return;
+            }
+            if (process.env.REMOTE_CACHE_ISOLATED_PR) return;
+            const branch = process.env.REMOTE_CACHE_DEFAULT_BRANCH;
+            const migrations = async (at) => {
+              const { data } = await github.rest.git.getTree({ ...context.repo, tree_sha: at });
+              return data.tree.find((item) => item.path === 'migrations' && item.type === 'tree')?.sha;
+            };
+            if ((await migrations(process.env.REMOTE_CACHE_SOURCE_SHA)) !== (await migrations(branch))) {
+              const refused = `migrations/ on ${branch} changed after this run compared it with this commit's. ` +
+                'Nothing was deployed. Re-run all jobs of the workflow.';
+              core.setOutput('refused', refused);
+              core.setFailed(refused);
             }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           ref: ${{ env.REMOTE_CACHE_SOURCE_SHA }}
           persist-credentials: false
+      # The deployment runs the commit's own scripts. Scripts that don't read the number would deploy
+      # to shared staging: those of a branch that is older than resources for one pull request, and
+      # so lacks migrations that main has.
+      - name: Check that this commit can deploy to resources of its own
+        id: scripts
+        if: env.REMOTE_CACHE_ISOLATED_PR != ''
+        run: |
+          if ! grep -q REMOTE_CACHE_ISOLATED_PR scripts/ci.ts; then
+            refused="The scripts of this branch can deploy to shared staging only, and its migrations/ differs from the one on $REMOTE_CACHE_DEFAULT_BRANCH. Nothing was deployed. Merge $REMOTE_CACHE_DEFAULT_BRANCH into the branch."
+            echo "refused=$refused" >> "$GITHUB_OUTPUT"
+            echo "$refused" | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
       - uses: voidzero-dev/setup-vp@18364cd6654b7cbd8e66ce9e864c858e19681f28 # v1.23.1
         with:
           node-version-file: .node-version
@@ -179,6 +216,7 @@ jobs:
           CHECK_RESULT: ${{ needs.check.result }}
           OWN_DEPLOYMENT: ${{ needs.check.outputs.own }}
           DEPLOY_ENDPOINT: ${{ needs.deploy.outputs.endpoint }}
+          DEPLOY_REFUSED: ${{ needs.deploy.outputs.refused }}
         with:
           script: |
             // Reuse the marker so existing PR comments are updated.
@@ -189,8 +227,10 @@ jobs:
             const docs = `${context.serverUrl}/${context.repo.owner}/${context.repo.repo}/blob/${pr.head.sha}/docs/e2e-plan.md`;
             const passed = process.env.DEPLOY_RESULT === 'success';
             const own = process.env.OWN_DEPLOYMENT === 'true';
-            const why = `This pull request changes \`migrations/\`. Staging has one database, shared by main and every pull request, ` +
-              `so a migration reaches it from main only. `;
+            const branch = process.env.REMOTE_CACHE_DEFAULT_BRANCH;
+            const why = `\`migrations/\` at this commit differs from \`migrations/\` on \`${branch}\`. The difference comes from this pull request, ` +
+              `from a pull request that it is stacked on, or from a migration on \`${branch}\` that this branch lacks. ` +
+              `Staging has one database, shared by \`${branch}\` and every pull request, and takes the migrations of \`${branch}\` only. `;
             let status;
             if (passed && own) {
               status = why + `This run deployed to a Worker, a database and a bucket of its own, and removed them after the smoke tests passed there. ` +
@@ -213,9 +253,11 @@ jobs:
             } else if (process.env.DEPLOY_RESULT === 'skipped') {
               status = `Cloudflare deployment is disabled. Configure the repository secrets and variables described in the [e2e plan](${docs}), ` +
                 `then set \`REMOTE_CACHE_DEPLOY_ENABLED=true\` and rerun this workflow. No live deployment passed verification.`;
+            } else if (process.env.DEPLOY_REFUSED) {
+              status = `${process.env.DEPLOY_REFUSED} See the [workflow run](${run}). Shared staging is unchanged.`;
             } else if (own) {
-              status = why + `This run deployed to a Worker, a database and a bucket of its own. The deployment, the smoke tests or the removal of those resources failed. ` +
-                `See the [workflow run](${run}): its summary says what the removal left. Shared staging is unchanged.`;
+              status = why + `This run deploys to a Worker, a database and a bucket of its own. The deployment, the smoke tests or the removal of those resources failed. ` +
+                `See the [workflow run](${run}): its log says what failed, and its summary what the removal left. Shared staging is unchanged.`;
             } else {
               status = `Cloudflare deployment or e2e verification failed. The staging deployment is not marked ready. See the [workflow run](${run}).`;
             }

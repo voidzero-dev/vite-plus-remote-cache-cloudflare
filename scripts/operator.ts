@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parse, type ParseError } from 'jsonc-parser';
 import { readJson, readStart } from './http.ts';
-import { GRACE_SECONDS, limitsFrom, objectAge } from '../src/limits.ts';
+import { GRACE_SECONDS, limitsFrom, OBJECT_AGE_SECONDS, objectAge } from '../src/limits.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const configPath = join(root, 'wrangler.operator.json');
@@ -235,8 +235,8 @@ async function exists(io: OperatorIO, path: string): Promise<boolean> {
 
 // The bucket's rules, from each namespace's retention in seconds. This version's objects live
 // under `v2_/<namespace>/`, and `v2_` is no namespace's name.
-// - The bucket's rule aborts multipart uploads left unfinished a day ago. A store starts none:
-//   the rule is for those of a Worker of an earlier version.
+// - The first rule covers the whole bucket and aborts multipart uploads left unfinished a day ago.
+//   A store starts none: the rule is for those of a Worker of an earlier version.
 // - A namespace's first rule deletes its objects at `objectAge`: 90 days after their creation, or
 //   two days past the time an unused entry exists when that is longer, which is a retention and a
 //   half: past 90 days from a retention of 59 days. Cron deletes the objects of entries that leave, and this
@@ -245,8 +245,15 @@ async function exists(io: OperatorIO, path: string): Promise<boolean> {
 //   writes it again.
 // - A namespace's second rule deletes the day-old objects of earlier versions, whose keys were
 //   `<namespace>/<id>/...`. The migration emptied their records.
+// - The last rule covers the whole bucket, at the longest age that a namespace's first rule gives,
+//   or 90 days without a namespace. It is for the objects of a namespace that the database doesn't
+//   name, such as one registered after the point that D1 was restored to: no other rule matches
+//   them, and no row leads Cron to them. R2 deletes an object at the earliest age of the rules that
+//   match it, and a namespace's own rules never give a later one, so this rule changes nothing for
+//   a namespace that the database names.
 export function lifecycleRules(retentions: Record<string, number>) {
   const namespaces = Object.keys(retentions);
+  const longest = Math.max(OBJECT_AGE_SECONDS, ...Object.values(retentions).map(objectAge));
   return {
     rules: [
       {
@@ -269,6 +276,12 @@ export function lifecycleRules(retentions: Record<string, number>) {
         conditions: { prefix: `${namespace}/` },
         deleteObjectsTransition: { condition: { type: 'Age', maxAge: 86400 } },
       })),
+      {
+        id: 'remote-cache-object-age',
+        enabled: true,
+        conditions: { prefix: '' },
+        deleteObjectsTransition: { condition: { type: 'Age', maxAge: longest } },
+      },
     ],
   };
 }
@@ -291,7 +304,8 @@ export function teardownRules() {
 }
 
 // Install the rules for the namespaces' retentions. `atLeast` names a retention that a namespace
-// is about to get: its rule is written for the longer of the two.
+// is about to get: its rule, and the age limit of the whole bucket, are written for the longer of
+// the two.
 export async function updateLifecycle(
   io: OperatorIO,
   config: Config,
@@ -398,6 +412,10 @@ export async function runOperator(
   // The repository of every namespace that the caller sets up, as GitHub answered. Each setup then
   // checks them all against the database before it changes anything, and asks GitHub nothing.
   repositories: ReadonlyMap<string, Repository> = new Map(),
+  // The switches of a namespace that setup creates. A caller that passes `off` turns it on itself.
+  // The command has no option for this: a repeated setup names the options that an existing
+  // namespace ignores, and would name this one each time.
+  newNamespaces: 'on' | 'off' = 'on',
 ): Promise<void> {
   const { values, positionals } = parseArgs({
     args: argv,
@@ -522,14 +540,15 @@ export async function runOperator(
     await query(
       io,
       config,
-      `INSERT INTO scopes (scope_id, endpoint, repository, repository_id, repository_owner_id, ${columns})
-      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(scope_id) DO NOTHING`,
+      `INSERT INTO scopes (scope_id, endpoint, repository, repository_id, repository_owner_id, enabled, writes_enabled, ${columns})
+      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6, ?7, ?8, ?9, ?10, ?11) ON CONFLICT(scope_id) DO NOTHING`,
       [
         namespace,
         `${origin.origin}/projects/${namespace}`,
         repo.name,
         repo.id,
         repo.owner,
+        toggle(newNamespaces),
         ...policy.map(([, , value]) => value),
       ],
     );

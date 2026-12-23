@@ -86,8 +86,8 @@ async function status(
 // A store in flight: it reserved 100 bytes and wrote its value object, and its lease still runs.
 async function uploadInFlight(h: Harness, scope: string, id: string) {
   await h.db
-    .prepare(`INSERT INTO uploads (upload_id, scope_id, policy_version, token_exp, lease_until, value_object, blob_object, charged_bytes)
-    SELECT ?1, scope_id, policy_version, unixepoch() + 300, unixepoch() + 900, ?3, ?4, 100 FROM scopes WHERE scope_id = ?2`)
+    .prepare(`INSERT INTO uploads (upload_id, scope_id, seq, policy_version, token_exp, lease_until, value_object, blob_object, charged_bytes)
+    SELECT ?1, scope_id, (SELECT coalesce(max(seq), 0) + 1 FROM uploads), policy_version, unixepoch() + 300, unixepoch() + 900, ?3, ?4, 100 FROM scopes WHERE scope_id = ?2`)
     .bind(id, scope, `v2_/${scope}/${id}/value`, `v2_/${scope}/${id}/blob`)
     .run();
   await h.bucket.put(`v2_/${scope}/${id}/value`, 'value');
@@ -558,9 +558,15 @@ test('lifecycle rules delete a namespace objects at their age limit, and the obj
         conditions: { prefix: 'other/' },
         deleteObjectsTransition: { condition: { type: 'Age', maxAge: day } },
       },
+      {
+        id: 'remote-cache-object-age',
+        enabled: true,
+        conditions: { prefix: '' },
+        deleteObjectsTransition: { condition: { type: 'Age', maxAge: 122 * day } },
+      },
     ],
   });
-  // The age at which the rules delete an object, or `undefined` for one that no rule deletes.
+  // The age at which the first rule that matches an object deletes it.
   const age = (object: string) =>
     rules.rules.find(
       (rule) => 'deleteObjectsTransition' in rule && object.startsWith(rule.conditions.prefix),
@@ -568,8 +574,8 @@ test('lifecycle rules delete a namespace objects at their age limit, and the obj
   // An earlier version kept a namespace's objects under the namespace's name.
   assert.equal(age('test/5f0c0a4e-6d0b-4c53-9a39-3f6f5b8e1c2d/value'), day);
   assert.equal(age('other/5f0c0a4e-6d0b-4c53-9a39-3f6f5b8e1c2d/blob'), day);
-  // An object of a namespace without a rule stays.
-  assert.equal(age('v2_/unknown/5f0c0a4e-6d0b-4c53-9a39-3f6f5b8e1c2d/value'), undefined);
+  // An object of a namespace without a rule leaves at the longest of the namespaces' ages.
+  assert.equal(age('v2_/unknown/5f0c0a4e-6d0b-4c53-9a39-3f6f5b8e1c2d/value'), 122 * day);
   const h = await harness();
   try {
     assert.equal(await status(h.store(bytes('key'), bytes('value'), bytes('archive'))), 200);
@@ -577,6 +583,62 @@ test('lifecycle rules delete a namespace objects at their age limit, and the obj
     assert.equal(objects.length, 2);
     // What a store writes leaves 90 days later at the latest, and never after a day.
     for (const object of objects) assert.equal(age(object), 90 * day, object);
+  } finally {
+    await h.close();
+  }
+});
+
+test('every object keeps an age limit when the database no longer names its namespace', async () => {
+  const day = 86400;
+  // R2 deletes an object at the first of the ages that a matching rule gives.
+  const age = (rules: ReturnType<typeof lifecycleRules>, object: string) =>
+    Math.min(
+      ...rules.rules.flatMap((rule) =>
+        'deleteObjectsTransition' in rule &&
+        rule.deleteObjectsTransition &&
+        object.startsWith(rule.conditions.prefix)
+          ? [rule.deleteObjectsTransition.condition.maxAge]
+          : [],
+      ),
+    );
+  // The database held `test` and `other`, and a restore took it back to a point before `other`.
+  const before = lifecycleRules({ test: 7 * day, other: 80 * day });
+  assert.equal(age(before, 'v2_/test/id/value'), 90 * day);
+  assert.equal(age(before, 'v2_/other/id/value'), 122 * day);
+  const after = lifecycleRules({ test: 7 * day });
+  assert.equal(age(after, 'v2_/test/id/value'), 90 * day);
+  for (const object of ['v2_/other/id/value', 'v2_/other/id/blob', 'other/id/value'])
+    assert.equal(age(after, object), 90 * day, object);
+  // The limit on what no namespace claims is never below a registered namespace's own.
+  const long = lifecycleRules({ test: 80 * day });
+  assert.equal(age(long, 'v2_/test/id/value'), 122 * day);
+  assert.equal(age(long, 'v2_/other/id/value'), 122 * day);
+  // A database that lost every namespace too.
+  assert.equal(age(lifecycleRules({}), 'v2_/other/id/value'), 90 * day);
+
+  // A change of a retention writes the rules for the longer one before the policy holds it, and
+  // for the new one after. The limit on the whole bucket follows both times.
+  const h = await harness();
+  try {
+    const { io, rules, steps } = await deployedOperator(h);
+    for (const [days, first, last] of [
+      ['80', 122, 122],
+      ['7', 122, 90],
+    ] as const) {
+      rules.length = steps.length = 0;
+      await runOperator(['policy', '--namespace', 'test', '--retention-days', days], io);
+      const installed = rules as ReturnType<typeof lifecycleRules>[];
+      for (const object of ['v2_/test/id/value', 'v2_/lost/id/value'])
+        assert.deepEqual(
+          installed.map((set) => age(set, object)),
+          [first * day, last * day],
+          object,
+        );
+      assert.deepEqual(
+        steps.map((step) => step.split(' ')[0]),
+        ['lifecycle', 'UPDATE', 'lifecycle'],
+      );
+    }
   } finally {
     await h.close();
   }

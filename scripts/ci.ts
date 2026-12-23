@@ -29,9 +29,11 @@ interface Settings extends RunContext {
   writes: boolean;
   profile: 'free' | 'paid';
   // The number of the pull request whose run deploys to a Worker, a database and a bucket of its
-  // own, and removes them. The workflow sets it for a pull request that changes `migrations/`:
-  // staging has one database, shared by the default branch and every pull request, so such a
-  // pull request must not migrate it.
+  // own, and removes them. The workflow sets it for a pull request whose `migrations/` differs
+  // from the default branch's: the pull request changes the directory, one that it is stacked on
+  // does, or the default branch has a migration that this branch lacks. Staging has one database,
+  // shared by the default branch and every pull request, and takes the default branch's
+  // migrations only.
   isolated?: number;
 }
 
