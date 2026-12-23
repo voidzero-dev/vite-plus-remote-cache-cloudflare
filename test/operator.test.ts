@@ -903,6 +903,68 @@ test('--anonymous-reads on any command but setup is refused before any call', as
   assert.equal(calls(), 0);
 });
 
+test('setup refuses a template whose LIMITS the Worker refuses before any call but the lookup of the repository', async () => {
+  const { io, calls } = idleOperator();
+  const read = fs.promises.readFile;
+  fs.promises.readFile = (async (path: string, ...rest: [never]) => {
+    const file = await read(path, ...rest);
+    return path.endsWith('wrangler.jsonc')
+      ? String(file).replace(/"LIMITS": "[^\n]*"/, '"LIMITS": "{\\"store\\":75497472}"')
+      : file;
+  }) as typeof fs.promises.readFile;
+  syncBuiltinESMExports();
+  try {
+    assert.equal((await readTemplate()).vars['LIMITS'], '{"store":75497472}');
+    const args = ['setup', '--name', 'cache', '--namespace', 'test', '--repo', 'owner/repo'];
+    await assert.rejects(
+      runOperator([...args, '--origin', 'https://cache.example.com'], {
+        ...io,
+        github: async () => publicRepository,
+      }),
+      /This version refuses the `LIMITS` variable/,
+    );
+    assert.equal(calls(), 0);
+  } finally {
+    fs.promises.readFile = read;
+    syncBuiltinESMExports();
+  }
+});
+
+test('a command refuses the options it does not read, before any call', async () => {
+  const { io, calls } = idleOperator();
+  const setup = ['setup', '--name', 'cache', '--namespace', 'test', '--repo', 'owner/repo'];
+  const bind = ['bind', '--namespace', 'test', '--repo', 'owner/repo'];
+  for (const [args, options, hint] of [
+    // `policy` sets what these would have set.
+    [[...setup, '--origin', 'https://cache.example.com', '--writes', 'off'], '--writes', true],
+    [[...bind, '--entry-limit', '5000'], '--entry-limit', true],
+    [[...bind, '--writes', 'off', '--enabled', 'off'], '--writes, --enabled', true],
+    [[...bind, '--entries-per-key', '3'], '--entries-per-key', true],
+    [['deployment', '--pull-requests', 'off'], '--pull-requests', true],
+    [[...bind, '--profile', 'paid'], '--profile', false],
+    [['deployment', '--namespace', 'test', '--writes', 'off'], '--namespace', false],
+    [['policy', '--namespace', 'test', '--confirm', 'test'], '--confirm', false],
+    [['status', '--namespace', 'test'], '--namespace', false],
+    [['upgrade', '--retention-days', '30', '--name', 'cache'], '--retention-days, --name', false],
+    [['purge', '--namespace', 'test', '--confirm', 'test', '--repo', 'o/r'], '--repo', false],
+    [['teardown', '--confirm', 'cache', '--name', 'cache'], '--name', false],
+  ] as const)
+    await assert.rejects(
+      runOperator([...args], io),
+      {
+        message:
+          `\`${args[0]}\` doesn't take ${options}. Nothing changed.` +
+          (hint ? " `pnpm operator policy` changes a namespace's settings." : ''),
+      },
+      args.join(' '),
+    );
+  // A name without its option: the command would act on the whole deployment.
+  await assert.rejects(runOperator(['deployment', 'docs', '--enabled', 'off'], io), {
+    message: "`deployment` doesn't take docs. Nothing changed.",
+  });
+  assert.equal(calls(), 0);
+});
+
 test('teardown resumes after a step failed', async () => {
   const config = await readTemplate();
   // The resources that are gone, and the ones whose next deletion fails, by the first word of
@@ -1270,7 +1332,9 @@ test('status reports the policies and what the cache tables hold', async () => {
     );
     assert.equal(await status(h.store(bytes('key'), bytes('d'), undefined, other)), 200);
     await uploadInFlight(h, 'test', 'running');
-    await runOperator(['deployment', '--writes', 'off', '--entry-limit', '5000'], io);
+    const limits = ['--entry-limit', '5000', '--byte-limit', '7000000000'];
+    await runOperator(['deployment', '--writes', 'off', ...limits], io);
+    await runOperator(['policy', '--namespace', 'other', ...limits], io);
 
     await runOperator(['status'], io);
     const report = JSON.parse(printed[0]!);
@@ -1281,7 +1345,7 @@ test('status reports the policies and what the cache tables hold', async () => {
         id: 1,
         enabled: 1,
         writes_enabled: 0,
-        byte_limit: 8000000000,
+        byte_limit: 7000000000,
         entry_limit: 5000,
         near_limit_at: 0,
       },
@@ -1291,10 +1355,13 @@ test('status reports the policies and what the cache tables hold', async () => {
       Object.fromEntries(
         report.scopes.map((scope: Record<string, unknown>) => [
           scope['scope_id'],
-          [scope['charged_bytes'], scope['entry_count']],
+          [scope['charged_bytes'], scope['entry_count'], scope['byte_limit'], scope['entry_limit']],
         ]),
       ),
-      { test: [2 + 3 + 4 + 7, 3], other: [1, 1] },
+      {
+        test: [2 + 3 + 4 + 7, 3, 8000000000, 20000],
+        other: [1, 1, 7000000000, 5000],
+      },
     );
     // The deployment's usage is the sum over its namespaces. What the upload in flight reserves
     // is in no namespace's counter.
@@ -1306,6 +1373,8 @@ test('status reports the policies and what the cache tables hold', async () => {
       charged_bytes: 17,
       reserved_bytes: 100,
       entry_count: 4,
+      // The replaced blob's object and the upload are not due yet.
+      cleanup_delay_seconds: 0,
     });
     assert.equal(report.database_bytes, 123);
     assert.equal(report.warning, undefined);
@@ -1313,6 +1382,65 @@ test('status reports the policies and what the cache tables hold', async () => {
     databaseBytes = 400000000;
     await runOperator(['status'], io);
     assert.equal(JSON.parse(printed[1]!).warning, 'D1 storage is at or above 400 MB');
+  } finally {
+    await h.close();
+  }
+});
+
+test('status reports how long the oldest work that is due has waited for Cron', async () => {
+  const h = await harness({ namespaces: ['test', 'other'] });
+  const { io, printed } = await deployedOperator(h);
+  // The delay that `status` prints now, against the one a test expects: the clock moves on between
+  // the statement that ages a row and the report.
+  const waits = async (seconds: number, what: string) => {
+    await runOperator(['status'], io);
+    const { usage } = JSON.parse(printed.pop()!);
+    const late = usage.cleanup_delay_seconds - seconds;
+    assert.ok(late >= 0 && late < (seconds ? 30 : 1), `${what}: ${usage.cleanup_delay_seconds}`);
+  };
+  // Cron removes what is due, and the delay is gone.
+  const cleaned = async (what: string) => {
+    await h.cron();
+    await waits(0, `${what}, after Cron`);
+  };
+  const run = (sql: string) => h.db.prepare(sql).run();
+  // An entry expires a retention and a half after its last use, and leaves ten minutes later.
+  const gone = 1.5 * 7 * 86400 + 600;
+  try {
+    await waits(0, 'an empty cache');
+    assert.equal(await status(h.store(bytes('A'), bytes('value'))), 200);
+    assert.equal(await status(h.store(bytes('B'), bytes('value'))), 200);
+
+    await run(`UPDATE entries SET used_at = unixepoch() - ${gone - 60} WHERE key = X'41'`);
+    await waits(0, 'an entry inside its grace period');
+    await run(`UPDATE entries SET used_at = unixepoch() - ${gone + 1000} WHERE key = X'41'`);
+    await waits(1000, 'an expired entry');
+    await cleaned('an expired entry');
+
+    await run('UPDATE scopes SET purged_at = unixepoch() - 540');
+    await run('UPDATE entries SET used_at = unixepoch() - 5000');
+    await waits(0, 'a purge inside its grace period');
+    await run('UPDATE scopes SET purged_at = unixepoch() - 2600');
+    await waits(2000, 'a purged entry');
+    await cleaned('a purged entry');
+
+    await uploadInFlight(h, 'other', 'stopped');
+    await run('UPDATE uploads SET lease_until = unixepoch() - 540');
+    await waits(0, 'an upload inside its grace period');
+    await run('UPDATE uploads SET lease_until = unixepoch() - 3600');
+    await waits(3000, 'an upload whose lease ended');
+    await cleaned('an upload whose lease ended');
+
+    await run("INSERT INTO garbage (delete_after, object) VALUES (unixepoch() + 60, 'later')");
+    await waits(0, 'an object inside its grace period');
+    await run("INSERT INTO garbage (delete_after, object) VALUES (unixepoch() - 4000, 'due')");
+    await waits(4000, 'an object');
+
+    // The oldest of several counts.
+    await uploadInFlight(h, 'other', 'older');
+    await run('UPDATE uploads SET lease_until = unixepoch() - 5600');
+    await waits(5000, 'an upload older than an object');
+    await cleaned('several');
   } finally {
     await h.close();
   }

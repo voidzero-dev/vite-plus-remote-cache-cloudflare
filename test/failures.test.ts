@@ -3594,6 +3594,49 @@ test('a small store keeps its value when it cannot know whether it published, an
   }
 });
 
+test('a store or an upload that fails to clean up after itself logs that under its own operation', async () => {
+  const h = await harness();
+  const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+  try {
+    const original = await bindings(h);
+    const env = {
+      ...original,
+      INDEX: failingStatements(original.INDEX, (sql) => sql.startsWith('UPDATE uploads')),
+      ARTIFACTS: replaced(original.ARTIFACTS, {
+        put: async () => {
+          throw new Error('Injected PUT failure');
+        },
+        delete: async () => {
+          throw new Error('Injected deletion failure');
+        },
+      }),
+    };
+    // The warning of a write that fails, without the ID of its upload.
+    const warned = async (request: Request, options?: Run) => {
+      await assert.rejects(run(h, env, request, options), { status: 503, code: 'unavailable' });
+      const lines = warn.mock.calls.splice(0).map(([line]) => JSON.parse(String(line)));
+      assert.equal(lines.length, 1);
+      const { operation, error } = lines[0];
+      return { operation, error };
+    };
+    const value = () => storing(bytes('A'), bytes('value'));
+    // A small store deletes its value, and a write that reserved ends its lease. `cleanup` is the
+    // operation of a Cron run.
+    assert.deepEqual(await warned(value()), { operation: 'store', error: 'delete_failed' });
+    assert.deepEqual(await warned(value(), { limits: { ...defaults, unreserved: 0 } }), {
+      operation: 'store',
+      error: 'abandon_failed',
+    });
+    assert.deepEqual(await warned(uploading('archive', bytes('archive'))), {
+      operation: 'upload',
+      error: 'abandon_failed',
+    });
+  } finally {
+    warn.mockRestore();
+    await h.close();
+  }
+});
+
 test('isolate admission bounds the writes and the reads it serves at once, each by its own count', async () => {
   const admission = new Admission({ writes: 3, reads: 4, writeWaitMs: 0, readWaitMs: 0 });
   const refused = { status: 503, code: 'concurrency_limit' };

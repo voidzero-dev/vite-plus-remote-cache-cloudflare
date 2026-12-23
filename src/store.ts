@@ -255,10 +255,10 @@ export async function store(
           Promise.allSettled(writes)
             .then(() => env.ARTIFACTS.delete(failed.value_object))
             .catch(() => {
-              console.warn(JSON.stringify({ operation: 'cleanup', error: 'delete_failed' }));
+              console.warn(JSON.stringify({ operation: 'store', error: 'delete_failed' }));
             }),
         );
-    } else if (reserved) abandoned(env, ctx, reserved, 'cleanup');
+    } else if (reserved) abandoned(env, ctx, reserved, 'store');
     throw error;
   }
 }

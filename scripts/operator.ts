@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL, URL } from 'node:url';
 import { parseArgs } from 'node:util';
 import { parse, type ParseError } from 'jsonc-parser';
 import { readJson, readStart } from './http.ts';
-import { limitsFrom, objectAge } from '../src/limits.ts';
+import { GRACE_SECONDS, limitsFrom, objectAge } from '../src/limits.ts';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const configPath = join(root, 'wrangler.operator.json');
@@ -339,6 +339,54 @@ async function ensurePrivateBucket(io: OperatorIO, name: string, create = true):
   await io.api(`/r2/buckets/${name}/domains/managed`, 'PUT', { enabled: false });
 }
 
+// The options that each command reads. One that a command would ignore is refused: `bind` with
+// `--writes off` would otherwise register a namespace that takes writes.
+const OPTIONS: Record<string, readonly string[]> = {
+  setup: [
+    'name',
+    'namespace',
+    'repo',
+    'origin',
+    'profile',
+    'retention-days',
+    'byte-limit',
+    'entry-limit',
+    'entries-per-key',
+    'pull-requests',
+    'anonymous-reads',
+  ],
+  bind: ['namespace', 'repo'],
+  policy: [
+    'namespace',
+    'enabled',
+    'writes',
+    'pull-requests',
+    'retention-days',
+    'byte-limit',
+    'entry-limit',
+    'entries-per-key',
+  ],
+  deployment: ['enabled', 'writes', 'byte-limit', 'entry-limit'],
+  status: [],
+  upgrade: [],
+  purge: ['namespace', 'confirm'],
+  teardown: ['confirm'],
+};
+function requireOptions(command: string, given: string[]): void {
+  const known = OPTIONS[command]!;
+  const unknown = given.filter((option) => !known.includes(option));
+  if (!unknown.length) return;
+  if (unknown.includes('anonymous-reads'))
+    throw new Error('--anonymous-reads belongs to setup: the limit is part of the deployment');
+  const settings = OPTIONS['policy']!.filter((option) => option !== 'namespace');
+  throw new Error(
+    `\`${command}\` doesn't take ${unknown.map((option) => `--${option}`).join(', ')}. Nothing changed.` +
+      (unknown.every((option) => settings.includes(option))
+        ? " `pnpm operator policy` changes a namespace's settings."
+        : ''),
+  );
+}
+
 export async function runOperator(
   argv: string[],
   io: OperatorIO,
@@ -379,12 +427,11 @@ export async function runOperator(
     );
     return;
   }
-  if (
-    !['setup', 'bind', 'policy', 'deployment', 'status', 'upgrade', 'purge', 'teardown'].includes(
-      command,
-    )
-  )
-    throw new Error('Unknown command');
+  if (!Object.hasOwn(OPTIONS, command)) throw new Error('Unknown command');
+  const extra = positionals.slice(1);
+  if (extra.length)
+    throw new Error(`\`${command}\` doesn't take ${extra.join(', ')}. Nothing changed.`);
+  requireOptions(command, Object.keys(values));
   for (const name of ['retention-days', 'byte-limit', 'entry-limit'] as const) {
     if (values[name] !== undefined) positive(values[name], 1);
   }
@@ -395,8 +442,6 @@ export async function runOperator(
   toggle(values.writes);
   toggle(values['pull-requests']);
   const reads = anonymousReads(values['anonymous-reads']);
-  if (reads !== undefined && command !== 'setup')
-    throw new Error('--anonymous-reads belongs to setup: the limit is part of the deployment');
   if (command === 'setup') {
     const name = identifier(values.name);
     if (name.length < 3 || name.endsWith('-'))
@@ -421,6 +466,8 @@ export async function runOperator(
       throw new Error('Use the deployment name and account subdomain in the workers.dev origin');
     const profile = values.profile ?? 'free';
     if (profile !== 'free' && profile !== 'paid') throw new Error('Use free or paid');
+    const config = await readTemplate();
+    requireLimits(config);
     let db = resources
       ? object(await io.api(`/d1/database/${resources.database.database_id}`))
       : await findDatabase(io, name);
@@ -429,8 +476,6 @@ export async function runOperator(
       db = await findDatabase(io, name);
     }
     if (!db) throw new Error('D1 creation did not return the database');
-    const config = await readTemplate();
-    requireLimits(config);
     config.name = name;
     config.d1_databases[0] = {
       binding: 'INDEX',
@@ -558,6 +603,9 @@ export async function runOperator(
     // is what entries and blobs hold, which the byte limits bound after each store.
     // `reserved_bytes` is what the rows of `uploads` reserve: a new reservation has to fit a byte
     // limit beside both.
+    // `cleanup_delay_seconds` is how long the oldest work that is due has waited for Cron, 0 when
+    // nothing is due. Its three parts are Cron's three jobs. In a namespace, the entry used the
+    // longest ago is due first, by its retention as by a purge.
     const usage = await query(
       io,
       config,
@@ -565,8 +613,17 @@ export async function runOperator(
       (SELECT count(*) FROM uploads) AS uploads, (SELECT count(*) FROM garbage) AS garbage,
       coalesce(sum(charged_bytes), 0) AS charged_bytes,
       (SELECT coalesce(sum(charged_bytes), 0) FROM uploads) AS reserved_bytes,
-      coalesce(sum(entry_count), 0) AS entry_count
+      coalesce(sum(entry_count), 0) AS entry_count,
+      coalesce(max(0, unixepoch() - (SELECT min(due) FROM (
+        SELECT min(used_at + retention_seconds + retention_seconds / 2,
+          CASE WHEN used_at <= purged_at THEN purged_at ELSE 9e15 END) + ?1 AS due
+        FROM (SELECT retention_seconds, purged_at, (SELECT min(used_at) FROM entries e
+          WHERE e.scope_id = s.scope_id) AS used_at FROM scopes s)
+        UNION ALL SELECT min(lease_until) + ?1 FROM uploads
+        UNION ALL SELECT min(delete_after) FROM garbage
+      ))), 0) AS cleanup_delay_seconds
       FROM scopes`,
+      [GRACE_SECONDS],
     );
     const db = object(await io.api(`/d1/database/${config.d1_databases[0]!.database_id}`));
     io.print(
