@@ -3,12 +3,13 @@ import { appendFile } from 'node:fs/promises';
 import { setTimeout } from 'node:timers/promises';
 import { namespaceEnabled, waitForDeployment } from '../deploy.ts';
 import {
-  deployCommand,
+  deployWorker,
   operatorIO,
-  query,
+  resolveRepository,
   runOperator,
   type Config,
   type OperatorIO,
+  type Repository,
 } from '../operator.ts';
 
 export interface RunContext {
@@ -52,7 +53,10 @@ export interface Target {
   // Namespace to public GitHub owner/repository.
   bindings: Readonly<Record<string, string>>;
   setupArgs?: string[];
-  // Runs before setup changes anything and again just before prepare. Throw to stop the deployment.
+  // The switches of a namespace that setup creates, `on` by default. With `off`, `prepare` turns it
+  // on, and a run that stops before that serves and stores nothing under it.
+  newNamespaces?: 'on' | 'off';
+  // Runs once, right before setup changes anything. Throw to stop the deployment.
   verify?(): Promise<void>;
   // Runs after every namespace is set up, before the Worker deployment.
   prepare?(config: Config, io: OperatorIO): Promise<void>;
@@ -94,6 +98,16 @@ export async function deployTarget(
       await io.writeConfig(config);
     },
   };
+  // The first setup migrates the database, and the Worker is deployed after the last one. A run
+  // that stops in between leaves the earlier Worker on the new schema, which can break all its
+  // requests until a run finishes. Whatever can refuse this run therefore comes before the first
+  // setup: the lookup of each repository, `verify`, and setup's own check of every namespace.
+  // `verify` doesn't run again after the migration. A commit that reaches the branch during the run
+  // needs a run of its own either way, and the workflow starts that one when this one has ended.
+  // Production's `prepare` reads the branch again and stops nothing: see there.
+  const repositories = new Map<string, Repository>();
+  for (const namespace of namespaces)
+    repositories.set(namespace, await resolveRepository(io, target.bindings[namespace]!));
   await target.verify?.();
   for (const namespace of namespaces)
     await runOperator(
@@ -112,14 +126,12 @@ export async function deployTarget(
         ...(target.setupArgs ?? []),
       ],
       setupIO,
+      { repositories, newNamespaces: target.newNamespaces },
     );
   const config = await io.readConfig();
-  await target.verify?.();
   await target.prepare?.(config, io);
-  const scopes = await query(io, config, 'SELECT scope_id FROM scopes');
-  config.vars['NAMESPACES'] = JSON.stringify(scopes.map((scope) => String(scope['scope_id'])));
-  await io.writeConfig(config);
-  await io.cf(deployCommand);
+  // `prepare` may add namespaces that setup never saw.
+  await deployWorker(io, config);
   const bucket = config.r2_buckets[0]!.bucket_name;
   const managed = (await io.api(`/r2/buckets/${bucket}/domains/managed`)) as { enabled: boolean };
   const custom = (await io.api(`/r2/buckets/${bucket}/domains/custom`)) as { domains: unknown[] };

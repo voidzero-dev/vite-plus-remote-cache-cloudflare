@@ -37,7 +37,7 @@ const repositoriesFile = new URL('../../.github/production-repositories.jsonc', 
 
 export interface ProductionRepository {
   repository: string;
-  // Also accept uploads from same-repository `pull_request` runs that target the default branch.
+  // Also accept uploads from same-repository `pull_request` runs, whatever their base branch.
   pullRequests: boolean;
 }
 
@@ -97,27 +97,45 @@ export function productionTarget(
     bindings: Object.fromEntries(
       entries.map(([namespace, entry]) => [namespace, entry.repository]),
     ),
+    // A commit that reaches main after `verify` read it can take a new namespace off the list again.
+    // Setup therefore creates the namespace off, and `prepare` turns it on once it has read main too.
+    newNamespaces: 'off',
     // A re-run deploys its original commit, and prepare applies that commit's list. Deploy only the
-    // commit main points to now, checked again right before the policy changes.
+    // commit main points to when the run is about to change production.
     async verify() {
       const current = await head();
       if (current !== context.sha)
         throw new Error(
           `${config.ref} is at ${current}, but this run would deploy ${context.sha}. ` +
-            'To roll back, revert the change on main and run the workflow again.',
+            'To roll back, revert the change on main and run the workflow again. ' +
+            "A revert can't go back past a migration that changes the schema, such as 0004: " +
+            'see docs/e2e-plan.md, "Production deployment".',
         );
     },
     // The list decides which namespaces serve reads, accept uploads, and accept pull request
     // uploads, overriding `pnpm operator policy`. Only changed rows are updated: the changed_policy
     // trigger bumps policy_version on any switch update, which stops in-flight uploads from publishing.
     async prepare(deployed, io) {
-      await query(
-        io,
-        deployed,
-        `UPDATE scopes SET enabled = 1, writes_enabled = 1
-        WHERE scope_id IN (SELECT value FROM json_each(?)) AND (enabled = 0 OR writes_enabled = 0)`,
-        [listed],
+      // A commit that reached main since `verify` can withdraw a namespace or its opt-in, which an
+      // operator may have switched off by hand already. This run must finish, as it may have
+      // migrated the database, so it leaves every such switch off, and a namespace that setup
+      // created stays off too. The commit's own run follows.
+      const current = await head().then(
+        (commit) => commit === context.sha,
+        () => false,
       );
+      if (current)
+        await query(
+          io,
+          deployed,
+          `UPDATE scopes SET enabled = 1, writes_enabled = 1
+          WHERE scope_id IN (SELECT value FROM json_each(?)) AND (enabled = 0 OR writes_enabled = 0)`,
+          [listed],
+        );
+      else
+        io.print(
+          `${config.ref} no longer points to ${context.sha}, or could not be read. This run switches no namespace or pull request opt-in back on, and a new namespace stays off: run the workflow again.`,
+        );
       const disabled = await query(
         io,
         deployed,
@@ -134,9 +152,9 @@ export function productionTarget(
         io,
         deployed,
         `UPDATE scopes SET pull_requests = (scope_id IN (SELECT value FROM json_each(?)))
-        WHERE pull_requests != (scope_id IN (SELECT value FROM json_each(?)))
+        WHERE pull_requests != (scope_id IN (SELECT value FROM json_each(?))) AND (pull_requests = 1 OR ?)
         RETURNING scope_id, pull_requests`,
-        [pullRequests, pullRequests],
+        [pullRequests, pullRequests, Number(current)],
       );
       for (const scope of switched)
         io.print(
