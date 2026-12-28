@@ -5,7 +5,7 @@ This guide deploys the service in your Cloudflare account and gives your reposit
 <!-- README.md, docs/README.md and docs/self-hosting.md hold this same block. Delete it from all three when a released Vite+ speaks protocol version 2. -->
 
 > [!WARNING]
-> This server speaks protocol version 2, and as of December 2026 no released Vite+ does (the latest is 1.11.1). `vp run` gets `400` for each request, runs its tasks and stores nothing in this cache. Keep a deployment that is in use at commit [`2fc6309`](https://github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/tree/2fc6309a496099d743a14c3d032d5511b1fa7da8), and don't run `pnpm operator upgrade` or `pnpm operator setup` for it from a newer checkout before a release speaks version 2.
+> This server speaks protocol version 2, and as of December 2026 no released Vite+ does (the latest is 1.12.0). `vp run` gets `400` for each request, runs its tasks and stores nothing in this cache. Keep a deployment that is in use at commit [`2fc6309`](https://github.com/voidzero-dev/vite-plus-remote-cache-cloudflare/tree/2fc6309a496099d743a14c3d032d5511b1fa7da8), and don't run `pnpm operator upgrade` or `pnpm operator setup` for it from a newer checkout before a release speaks version 2.
 
 **Status:** Experimental. This repository provides the Cloudflare remote cache server and operator CLI for Vite+ (`vp run`), which shares task outputs across CI runs through a remote cache. See the [Vite+ Remote Caching guide](https://viteplus.dev/guide/remote-caching) for full client setup details.
 
@@ -205,7 +205,7 @@ An empty cache also returns `404` for a valid lookup until an authorized client 
 
 ## 5. Connect your application build
 
-`vp run` needs the complete namespace endpoint and a remote cache mode (`off`, `read`, or `read-write`). Pull request and other read-only CI jobs can read without credentials. For uploads, the job must run in the bound public repository on a `push` to one of its branches. Grant that job `id-token: write`; GitHub documents this [OIDC permission and custom audiences](https://docs.github.com/en/actions/reference/security/oidc). The server speaks protocol version 2 and refuses older clients with a message to upgrade Vite+. Vite+ 1.11.1 shows that message only in `vp run -v` and `vp run --last-details`.
+`vp run` needs the complete namespace endpoint and a remote cache mode (`off`, `read`, or `read-write`). Pull request and other read-only CI jobs can read without credentials. For uploads, the job must run in the bound public repository on a `push` to one of its branches. Grant that job `id-token: write`; GitHub documents this [OIDC permission and custom audiences](https://docs.github.com/en/actions/reference/security/oidc). The server speaks protocol version 2 and refuses older clients with a message to upgrade Vite+. Vite+ 1.12.0 shows that message only in `vp run -v` and `vp run --last-details`.
 
 `vp run` requests a GitHub OIDC token whose audience is the endpoint (without a trailing slash), then sends the token as `Authorization: Bearer <token>` with each write. In protocol version 2 the writes are the upload of a blob (`PUT /blob/<name>`) and `/store`. `GITHUB_TOKEN`, personal access tokens, and Cloudflare API tokens are not accepted as cache upload credentials. Tag, merge queue, scheduled and `workflow_dispatch` tokens cannot upload, and neither can a `push` to a merge queue's `gh-readonly-queue/` branch. PR tokens cannot upload unless the namespace [allows pull request uploads](#allow-pull-request-uploads).
 
