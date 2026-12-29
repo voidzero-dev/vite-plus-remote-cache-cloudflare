@@ -4,6 +4,8 @@ Status: Draft design.
 
 Updated: 2026-11-06. Changes the fetch and store behavior of [RFC 0001](0001-remote-cache.md) and nothing else. Writes keep RFC 0001's policy: protected pushes to the registered branch, and pull requests only where a namespace opts in. Scoped selectors, with per-PR scopes, remain a possible later design. Remote caching hasn't shipped, so this RFC keeps no compatibility with RFC 0001 clients or data.
 
+[RFC 0004](0004-protocol-version-2.md) replaces this RFC's fetch and store with protocol version 2. A key still keeps `entries_per_key` entries there, the most recently used ones.
+
 ## 1. Motivation
 
 A namespace keeps one entry per key, and a store with the same key replaces it. A run hits only if its state is the last one stored.

@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import { syncBuiltinESMExports } from 'node:module';
 import { test } from 'vite-plus/test';
 import { deploy, checkDeployment } from '../scripts/deploy.ts';
-import { ApiError, readTemplate, type OperatorIO } from '../scripts/operator.ts';
-import { harness } from './helpers.ts';
+import { ApiError, readTemplate, type Config, type OperatorIO } from '../scripts/operator.ts';
+import { harness, policies, reaching, versionOne } from './helpers.ts';
 
 test('button deployment uses provisioned bindings and preserves policies on a fresh-checkout retry', async () => {
   const h = await harness({
@@ -60,7 +62,6 @@ test('button deployment uses provisioned bindings and preserves policies on a fr
         owner: { id: 456 },
         private: false,
         visibility: 'public',
-        default_branch: 'main',
       };
     },
     async cf(args) {
@@ -120,13 +121,14 @@ test('button deployment uses provisioned bindings and preserves policies on a fr
     assert.equal(config.d1_databases[0]!.database_name, 'custom-index');
     assert.equal(config.r2_buckets[0]!.bucket_name, 'custom-artifacts');
     assert.equal(config.vars['GC_BATCH_SIZE'], '16');
+    // The profile sets the cleanup batch alone.
+    assert.ok(!('FETCH_ENTRY_LIMIT' in config.vars));
     assert.equal(config.vars['DEPLOYMENT_ID'], 'button-test');
     assert.deepEqual(JSON.parse(config.vars['NAMESPACES']!), ['cache']);
     assert.equal(commands.at(-1)![0], 'deploy');
     const scope = await h.db.prepare('SELECT * FROM scopes').first();
     assert.equal(scope!.endpoint, 'https://custom-worker.team.workers.dev/projects/cache');
     assert.equal(scope!.repository_id, '123');
-    assert.equal(scope!.branch, 'refs/heads/main');
 
     await h.db
       .prepare(
@@ -137,6 +139,7 @@ test('button deployment uses provisioned bindings and preserves policies on a fr
     config = structuredClone(template); // A new Workers Build has no wrangler.operator.json.
     await run('paid');
     assert.equal(config.vars['GC_BATCH_SIZE'], '256');
+    assert.ok(!('FETCH_ENTRY_LIMIT' in config.vars));
     assert.deepEqual(await h.db.prepare('SELECT * FROM scopes').first(), withdrawn);
 
     mutations.length = 0;
@@ -147,6 +150,211 @@ test('button deployment uses provisioned bindings and preserves policies on a fr
     bucketMissing = true;
     await assert.rejects(run(), /Cloudflare API failed/);
     assert.deepEqual(mutations, []);
+  } finally {
+    await h.close();
+  }
+});
+
+test('button deployment takes the limit on anonymous reads from CACHE_ANONYMOUS_READS, else from the template variable', async () => {
+  const h = await harness({
+    initializeDatabase: false,
+    namespaces: ['cache'],
+    deploymentId: 'button-test',
+  });
+  const database = '12345678-1234-1234-1234-123456789abc';
+  const template = await readTemplate();
+  template.name = 'custom-worker';
+  template.vars['CACHE_REPOSITORY'] = 'owner/repo';
+  template.d1_databases[0]!.database_id = database;
+  template.r2_buckets[0]!.bucket_name = 'custom-artifacts';
+  let config = structuredClone(template);
+  let migrated = false;
+  const writes: string[] = [];
+  const io: OperatorIO = {
+    async api(path, _method, body) {
+      if (path === '/workers/subdomain') return { subdomain: 'example' };
+      if (path === `/d1/database/${database}`) return { uuid: database, name: 'custom-index' };
+      if (path.endsWith('/query')) {
+        const { sql, params } = body as { sql: string; params: (string | number | null)[] };
+        if (!sql.startsWith('SELECT')) writes.push(sql);
+        return [
+          await h.db
+            .prepare(sql)
+            .bind(...params)
+            .all(),
+        ];
+      }
+      if (path.endsWith('/domains/custom')) return { domains: [] };
+      return {};
+    },
+    async github() {
+      return {
+        id: 123,
+        full_name: 'owner/repo',
+        owner: { id: 456 },
+        private: false,
+        visibility: 'public',
+      };
+    },
+    async cf(args) {
+      writes.push(args[0]!);
+      if (args[1] === 'migrations' && !migrated) {
+        await h.migrate();
+        migrated = true;
+      }
+    },
+    async readConfig() {
+      return structuredClone(config);
+    },
+    async writeConfig(value) {
+      config = structuredClone(value);
+      writes.push('config');
+    },
+    async lifecycle() {},
+    print() {},
+  };
+  const request: typeof fetch = async (input, init) => {
+    const req = new Request(input, init);
+    const response = await h.mf.dispatchFetch(req.url, {
+      method: req.method,
+      headers: Object.fromEntries(req.headers),
+      body: await req.arrayBuffer(),
+    });
+    return new Response(await response.arrayBuffer(), {
+      status: response.status,
+      headers: Object.fromEntries(response.headers),
+    });
+  };
+  // The limit a deployment writes, given the build's variable and the template's.
+  const deployed = async (variable?: string, templated?: string) => {
+    const source = structuredClone(template);
+    if (templated === undefined) delete source.vars['CACHE_ANONYMOUS_READS'];
+    else source.vars['CACHE_ANONYMOUS_READS'] = templated;
+    await deploy(
+      source,
+      io,
+      {
+        WORKERS_CI_BUILD_UUID: 'button-test',
+        ...(variable === undefined ? {} : { CACHE_ANONYMOUS_READS: variable }),
+      },
+      request,
+      async () => {},
+    );
+    return {
+      limit: config.ratelimits?.map((limit) => ({ ...limit, namespace_id: 'own' })),
+      variable: config.vars['CACHE_ANONYMOUS_READS'],
+    };
+  };
+  const limit = (keys: number) => ({
+    limit: [{ name: 'READS', namespace_id: 'own', simple: { limit: keys, period: 60 } }],
+    variable: String(keys),
+  });
+  try {
+    // The setup page writes the variable it shows back to the template: 6000 unless changed.
+    assert.equal(template.vars['CACHE_ANONYMOUS_READS'], '6000');
+    assert.deepEqual(await deployed(undefined, '6000'), limit(6000));
+    const namespace = config.ratelimits![0]!.namespace_id;
+    assert.match(namespace, /^[1-9][0-9]*$/);
+    assert.notEqual(namespace, template.ratelimits![0]!.namespace_id);
+    assert.deepEqual(await deployed(undefined, '1200'), limit(1200));
+    // The build's variable goes before the template's.
+    assert.deepEqual(await deployed('250', '1200'), limit(250));
+    assert.equal(config.ratelimits![0]!.namespace_id, namespace);
+    assert.deepEqual(await deployed('off', '1200'), { limit: undefined, variable: 'off' });
+    assert.deepEqual(await deployed(undefined, 'off'), { limit: undefined, variable: 'off' });
+    // Without either, setup keeps the limit of the template file.
+    assert.deepEqual(await deployed(), limit(6000));
+    // A value that is no limit stops the deployment before it writes anything.
+    writes.length = 0;
+    for (const value of ['many', '0', '1000001'])
+      await assert.rejects(deployed(value, '1200'), /Use off or a number of keys a minute/, value);
+    await assert.rejects(deployed(undefined, 'many'), /Use off or a number of keys a minute/);
+    assert.deepEqual(writes, []);
+  } finally {
+    await h.close();
+  }
+});
+
+// Run `action` in a repository whose `wrangler.jsonc` holds `config`. Setup reads that file itself,
+// and a test must not replace this repository's own.
+async function withTemplate<T>(config: Config, action: () => Promise<T>): Promise<T> {
+  const read = fs.readFile;
+  fs.readFile = (async (path: string, ...rest: [never]) =>
+    String(path).endsWith('/wrangler.jsonc')
+      ? JSON.stringify(config)
+      : read(path, ...rest)) as typeof fs.readFile;
+  syncBuiltinESMExports();
+  try {
+    return await action();
+  } finally {
+    fs.readFile = read;
+    syncBuiltinESMExports();
+  }
+}
+
+test('button deployment of a repository that keeps its version 1 wrangler.jsonc adds the limit on reads and keeps the policies', async () => {
+  const h = await harness({
+    initializeDatabase: false,
+    namespaces: ['one', 'two', 'three'],
+    deploymentId: 'button-test',
+  });
+  const database = '12345678-1234-1234-1234-123456789abc';
+  // The file has no setting of the limit.
+  const copy = await readTemplate();
+  delete copy.ratelimits;
+  delete copy.vars['CACHE_ANONYMOUS_READS'];
+  copy.name = 'custom-worker';
+  copy.vars['CACHE_REPOSITORY'] = 'acme/one';
+  copy.vars['CACHE_NAMESPACE'] = 'one';
+  copy.d1_databases[0]!.database_id = database;
+  let config: Config | undefined;
+  let deployed: Config | undefined;
+  const io: OperatorIO = {
+    async api(path, _method, body) {
+      if (path === '/workers/subdomain') return { subdomain: 'team' };
+      if (path === `/d1/database/${database}`) return { uuid: database, name: 'custom-index' };
+      if (!path.endsWith('/query')) return { domains: [] };
+      const { sql, params } = body as { sql: string; params: (string | number | null)[] };
+      return [
+        await h.db
+          .prepare(sql)
+          .bind(...params)
+          .all(),
+      ];
+    },
+    async github(repository) {
+      return {
+        id: 1,
+        full_name: repository,
+        owner: { id: 456 },
+        private: false,
+        visibility: 'public',
+      };
+    },
+    async cf(args) {
+      if (args[1] === 'migrations') await h.migrate();
+      if (args[0] === 'deploy') deployed = config;
+    },
+    async readConfig() {
+      return structuredClone(config!);
+    },
+    async writeConfig(value) {
+      config = structuredClone(value);
+    },
+    async lifecycle() {},
+    print() {},
+  };
+  try {
+    await versionOne(h, 'https://custom-worker.team.workers.dev');
+    const before = await policies(h);
+    await withTemplate(copy, () =>
+      deploy(copy, io, { WORKERS_CI_BUILD_UUID: 'button-test' }, reaching(h), async () => {}),
+    );
+    assert.equal(deployed!.ratelimits![0]!.name, 'READS');
+    assert.deepEqual(deployed!.ratelimits![0]!.simple, { limit: 6000, period: 60 });
+    assert.equal(deployed!.vars['CACHE_ANONYMOUS_READS'], '6000');
+    assert.deepEqual(JSON.parse(deployed!.vars['NAMESPACES']!).sort(), ['one', 'three', 'two']);
+    assert.deepEqual(await policies(h), before);
   } finally {
     await h.close();
   }

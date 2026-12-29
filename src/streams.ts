@@ -1,4 +1,3 @@
-import { Buffer } from 'node:buffer';
 import { badRequest, HttpError, tooLarge } from './errors.ts';
 
 export class Deadline {
@@ -39,92 +38,28 @@ export class Deadline {
   }
 }
 
-export async function collect(
-  source: AsyncIterable<Uint8Array>,
-  limit: number,
-): Promise<Uint8Array<ArrayBuffer>> {
-  let size = 0;
-  // Fixed-capacity accumulation also bounds bookkeeping for one-byte chunks.
-  const buffer = new Uint8Array(limit);
-  for await (const chunk of source) {
-    if (chunk.length > limit - size) tooLarge();
-    buffer.set(chunk, size);
-    size += chunk.length;
-  }
-  return buffer.subarray(0, size);
-}
-
-export class Input {
-  private reader: ReadableStreamDefaultReader<Uint8Array>;
-  private pending: Uint8Array = new Uint8Array(0);
-  private offset = 0;
-  bytes = 0;
-  ended = false;
-  buffer: Buffer = Buffer.alloc(0);
-  constructor(
-    body: ReadableStream<Uint8Array> | null,
-    private max: number,
-    private deadline: Deadline,
-  ) {
-    if (!body) badRequest();
-    this.reader = body.getReader();
-  }
-  async fill(): Promise<boolean> {
-    if (this.ended) return false;
-    if (this.offset === this.pending.length) {
-      const result = await this.deadline.run(this.reader.read());
-      if (result.done) {
-        this.ended = true;
-        return false;
-      }
-      this.bytes += result.value.length;
-      if (this.bytes > this.max) tooLarge();
-      this.pending = result.value;
-      this.offset = 0;
-    }
-    const next = this.pending.subarray(this.offset, this.offset + 64 * 1024);
-    this.offset += next.length;
-    this.buffer = Buffer.concat([this.buffer, next]);
-    return true;
-  }
-  take(size: number): Buffer {
-    const result = this.buffer.subarray(0, size);
-    this.buffer = this.buffer.subarray(size);
-    return result;
-  }
-  async until(delimiter: Buffer, limit: number): Promise<Buffer> {
-    while (true) {
-      const index = this.buffer.indexOf(delimiter);
-      if (index >= 0) {
-        if (index > limit) tooLarge();
-        const value = this.take(index);
-        this.take(delimiter.length);
-        return value;
-      }
-      if (this.buffer.length > limit + delimiter.length) tooLarge();
-      if (!(await this.fill())) badRequest();
-    }
-  }
-  async *rest(): AsyncGenerator<Uint8Array> {
-    do {
-      if (this.buffer.length) yield this.take(this.buffer.length);
-    } while (await this.fill());
-  }
-  close(): void {
-    void this.reader.cancel().catch(() => {});
-  }
-}
-
+// Read a small body whole: a fetch's request, or a response the Worker asked for. A body longer
+// than `limit` is `413`. The buffer has the limit's size from the start, which also bounds the
+// bookkeeping for a body that arrives a byte at a time.
 export async function readBody(
   body: ReadableStream<Uint8Array> | null,
   limit: number,
   deadline: Deadline,
 ): Promise<Uint8Array<ArrayBuffer>> {
-  const input = new Input(body, limit, deadline);
+  if (!body) badRequest();
+  const reader = body.getReader();
+  const buffer = new Uint8Array(limit);
+  let size = 0;
   try {
-    return await collect(input.rest(), limit);
+    for (;;) {
+      const { done, value } = await deadline.run(reader.read());
+      if (done) return buffer.subarray(0, size);
+      if (value.length > limit - size) tooLarge();
+      buffer.set(value, size);
+      size += value.length;
+    }
   } finally {
-    input.close();
+    void reader.cancel().catch(() => {});
   }
 }
 

@@ -21,6 +21,8 @@ export default defineConfig(({ mode }) => {
   const config = read(mode);
   const database = config.d1_databases[0]!;
   const text = (name: string) => bindings.text(config.vars[name] ?? '');
+  // The operator leaves the limit out for a deployment that limits no read.
+  const reads = config.ratelimits?.find((limit) => limit.name === 'READS');
   return {
     worker: {
       name: config.name,
@@ -40,6 +42,7 @@ export default defineConfig(({ mode }) => {
         CACHE_REPOSITORY: text('CACHE_REPOSITORY'),
         CACHE_NAMESPACE: text('CACHE_NAMESPACE'),
         CACHE_PROFILE: text('CACHE_PROFILE'),
+        CACHE_ANONYMOUS_READS: text('CACHE_ANONYMOUS_READS'),
         DEPLOYMENT_ID: text('DEPLOYMENT_ID'),
         NAMESPACES: text('NAMESPACES'),
         LIMITS: text('LIMITS'),
@@ -47,6 +50,9 @@ export default defineConfig(({ mode }) => {
         LOG_SAMPLE_RATE: text('LOG_SAMPLE_RATE'),
         INDEX: bindings.d1({ name: database.database_name, id: database.database_id }),
         ARTIFACTS: bindings.r2({ name: config.r2_buckets[0]!.bucket_name }),
+        ...(reads
+          ? { READS: bindings.rateLimit({ namespace: reads.namespace_id, simple: reads.simple }) }
+          : {}),
       },
     },
   };
